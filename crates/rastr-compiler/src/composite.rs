@@ -71,6 +71,12 @@ pub struct TextAnimator {
     pub scale: [f64; 2],
     /// Vertical offset range `[from, to]` in pixels.
     pub y_offset: [f64; 2],
+    /// Optional replacement fill color applied to selected characters
+    /// (Keyflow AE text animator color sweep).
+    pub selector_color: Option<Rgb>,
+    /// Optional selector start in `[0, 1]`: characters at or after this
+    /// normalized position receive `selector_color`.
+    pub selector_start: Option<AnimScalar>,
 }
 
 /// Horizontal alignment for text layers.
@@ -95,6 +101,15 @@ pub enum ShapeSpec {
     },
     /// Ellipse inscribed in the element's `dim` box.
     Ellipse,
+    /// Ellipse filled with a linear gradient across the element box.
+    GradientEllipse {
+        /// Color at gradient start.
+        start: Rgb,
+        /// Color at gradient end.
+        end: Rgb,
+        /// Gradient direction in degrees (0 = +X, 90 = down).
+        angle: f64,
+    },
     /// Circle with diameter `min(dim[0], dim[1])`, centered in the box.
     Circle,
     /// Polygon with explicit local-space points (origin at element top-left).
@@ -194,6 +209,14 @@ impl ShapeSpec {
                 Ok(())
             }
             Self::Ellipse | Self::Circle => Ok(()),
+            Self::GradientEllipse { angle, .. } => {
+                if !angle.is_finite() {
+                    return Err(err(format!(
+                        "gradient_ellipse angle must be finite, found {angle}"
+                    )));
+                }
+                Ok(())
+            }
             Self::Polygon { points } => {
                 if points.len() < 3 {
                     return Err(err(format!(
@@ -314,6 +337,45 @@ impl ShapeSpec {
                             }
                         }
                         AnimScalar::Static(_) => {}
+                    }
+                    if animator.selector_color.is_some() != animator.selector_start.is_some() {
+                        return Err(err(format!(
+                            "text animator[{index}] must specify both color and selector_start"
+                        )));
+                    }
+                    if let Some(selector) = &animator.selector_start {
+                        match selector {
+                            AnimScalar::Static(v) if !v.is_finite() => {
+                                return Err(err(format!(
+                                    "text animator[{index}] selector_start must be finite"
+                                )));
+                            }
+                            AnimScalar::Tween { from, to, curve } => {
+                                if !from.is_finite() || !to.is_finite() {
+                                    return Err(err(format!(
+                                        "text animator[{index}] selector_start must be finite"
+                                    )));
+                                }
+                                curve.validate().map_err(|m| {
+                                    err(format!("text animator[{index}] selector_start curve: {m}"))
+                                })?;
+                            }
+                            AnimScalar::Track(track) => {
+                                for key in &track.keyframes {
+                                    if !key.value.is_finite() {
+                                        return Err(err(format!(
+                                            "text animator[{index}] selector_start keyframe must be finite"
+                                        )));
+                                    }
+                                    key.ease_out.validate().map_err(|m| {
+                                        err(format!(
+                                            "text animator[{index}] selector_start curve: {m}"
+                                        ))
+                                    })?;
+                                }
+                            }
+                            AnimScalar::Static(_) => {}
+                        }
                     }
                 }
                 Ok(())
@@ -440,6 +502,7 @@ fn parse_shape(value: &serde_yaml_ng::Value) -> Result<ShapeSpec, String> {
                 reject_unknown_keys(map, &["type"])?;
                 Ok(ShapeSpec::Ellipse)
             }
+            "gradient_ellipse" => parse_gradient_ellipse_shape(map),
             "circle" => {
                 reject_unknown_keys(map, &["type"])?;
                 Ok(ShapeSpec::Circle)
@@ -633,6 +696,28 @@ fn parse_linear_gradient_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec
     Ok(ShapeSpec::LinearGradient { start, end, angle })
 }
 
+fn parse_gradient_ellipse_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(map, &["type", "start_color", "end_color", "angle"])?;
+    let parse_col = |key: &str| -> Result<Rgb, String> {
+        let value = map
+            .get(serde_yaml_ng::Value::String(key.to_string()))
+            .ok_or_else(|| format!("gradient_ellipse requires `{key}`"))?
+            .as_str()
+            .ok_or_else(|| format!("gradient_ellipse `{key}` must be a `#rrggbb` string"))?;
+        parse_color(&format!("shape.gradient_ellipse.{key}"), value)
+            .map_err(|error| error.to_string())
+    };
+    let start = parse_col("start_color")?;
+    let end = parse_col("end_color")?;
+    let angle = match map.get(serde_yaml_ng::Value::String("angle".to_string())) {
+        None => 90.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "gradient_ellipse `angle` must be a number".to_string())?,
+    };
+    Ok(ShapeSpec::GradientEllipse { start, end, angle })
+}
+
 fn parse_image_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
     reject_unknown_keys(map, &["type", "path", "fit"])?;
     let path = map
@@ -768,10 +853,17 @@ fn parse_text_animator(value: &serde_yaml_ng::Value) -> Result<TextAnimator, Str
         };
         if !matches!(
             name,
-            "unit" | "progress" | "stagger" | "opacity" | "scale" | "y_offset"
+            "unit"
+                | "progress"
+                | "stagger"
+                | "opacity"
+                | "scale"
+                | "y_offset"
+                | "color"
+                | "selector_start"
         ) {
             return Err(format!(
-                "unknown text animator field `{name}`; expected unit, progress, stagger, opacity, scale, y_offset"
+                "unknown text animator field `{name}`; expected unit, progress, stagger, opacity, scale, y_offset, color, selector_start"
             ));
         }
     }
@@ -825,6 +917,22 @@ fn parse_text_animator(value: &serde_yaml_ng::Value) -> Result<TextAnimator, Str
             }
         }
     };
+    let selector_color = match map.get(serde_yaml_ng::Value::String("color".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "text animator `color` must be a `#rrggbb` string".to_string())?;
+            Some(parse_color("text animator.color", text).map_err(|error| error.to_string())?)
+        }
+    };
+    let selector_start = match map.get(serde_yaml_ng::Value::String("selector_start".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(
+            serde_yaml_ng::from_value::<AnimScalar>(value.clone())
+                .map_err(|error| format!("invalid text animator `selector_start`: {error}"))?,
+        ),
+    };
     Ok(TextAnimator {
         unit,
         progress,
@@ -832,6 +940,8 @@ fn parse_text_animator(value: &serde_yaml_ng::Value) -> Result<TextAnimator, Str
         opacity: parse_range("opacity", [1.0, 1.0])?,
         scale: parse_range("scale", [1.0, 1.0])?,
         y_offset: parse_range("y_offset", [0.0, 0.0])?,
+        selector_color,
+        selector_start,
     })
 }
 
@@ -1425,6 +1535,7 @@ pub fn shape_local_bounds(shape: &ShapeSpec, dim: [f64; 2]) -> ([f64; 2], [f64; 
     match shape {
         ShapeSpec::Rect { .. }
         | ShapeSpec::Ellipse
+        | ShapeSpec::GradientEllipse { .. }
         | ShapeSpec::Text { .. }
         | ShapeSpec::LinearGradient { .. }
         | ShapeSpec::Image { .. }
@@ -1488,7 +1599,7 @@ pub fn shape_contains(shape: &ShapeSpec, local: [f64; 2], dim: [f64; 2]) -> bool
             let dy = y - cy;
             dx * dx + dy * dy <= r * r
         }
-        ShapeSpec::Ellipse => {
+        ShapeSpec::Ellipse | ShapeSpec::GradientEllipse { .. } => {
             let rx = w * 0.5;
             let ry = h * 0.5;
             if rx <= 0.0 || ry <= 0.0 {

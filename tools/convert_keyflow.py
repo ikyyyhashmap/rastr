@@ -9,16 +9,19 @@ stable float formatting. It copies embedded fonts/media only when missing.
 import json
 import math
 import os
+import subprocess
 import sys
 import zipfile
+from fractions import Fraction
 from pathlib import Path
 
 import yaml
 
 FPS = 90
 CANVAS = 1080
+CURRENT_FPS = FPS
 TEXT_PX_PER_UNIT = 2.75
-CAMERA_DISTANCE = 1500.0
+CAMERA_DISTANCE = 1483.5
 
 BLEND_MAP = {
     "Normal": "normal",
@@ -58,7 +61,7 @@ def argb_alpha(value):
 
 
 def frame_of(ms):
-    return int(round(float(ms) * FPS / 1000.0))
+    return int(round(float(ms) * CURRENT_FPS / 1000.0))
 
 
 def number(v):
@@ -103,7 +106,9 @@ def convert_track(kfs):
     return cleaned
 
 
-def evaluate_keys(kfs, frame, fps=FPS):
+def evaluate_keys(kfs, frame, fps=None):
+    if fps is None:
+        fps = CURRENT_FPS
     """Evaluates a Keyflow scalar keyframe list at continuous time.
 
     Keyframe timestamps are kept as continuous frames (ms * fps / 1000) so
@@ -185,8 +190,8 @@ def convert_pos_track(project, lid, offset):
     if not kx and not ky:
         return None
     times = sorted(
-        {float(kf["t"]) * FPS / 1000.0 for kf in (kx or [])}
-        | {float(kf["t"]) * FPS / 1000.0 for kf in (ky or [])}
+        {float(kf["t"]) * CURRENT_FPS / 1000.0 for kf in (kx or [])}
+        | {float(kf["t"]) * CURRENT_FPS / 1000.0 for kf in (ky or [])}
     )
     base_x = float(project.get("transformX", {}).get(lid, 0.0))
     base_y = float(project.get("transformY", {}).get(lid, 0.0))
@@ -257,26 +262,51 @@ def layer_size(content):
     return 1.0, 1.0
 
 
-def fx_map(entry):
+def fx_map(entry, adjustment=False):
     """Maps one Keyflow fx instance to a rastr effect mapping, or None."""
     spec = entry.get("specId", "")
     vals = entry.get("values", {}) or {}
     if not entry.get("enabled", True):
         return None
     if spec == "glow":
-        threshold = float(vals.get("threshold", 1.0))
-        radius = float(vals.get("radius", 1.0))
-        softness = float(vals.get("softness", 1.0))
-        falloff = float(vals.get("falloff", 0.0))
-        exposure = float(vals.get("exposure", 1.0))
-        # Keyflow threshold is normalized 0..1; keep bright pass visible.
-        thr = max(0.05, min(0.9, threshold * 0.75))
+        threshold = float(vals.get("threshold", 0.4))
+        radius_norm = float(vals.get("radius", 0.6))
+        softness = float(vals.get("softness", 0.4))
+        falloff = float(vals.get("falloff", 0.15))
+        spread = float(vals.get("spread", 0.2))
+        exposure = float(vals.get("exposure", 1.4))
+        # Keyflow glow radius is normalized to 25% of the composition side
+        # (see merbN6e.java: radius = pixels / (frame * 0.25)).
+        # rastr applies layer effects in canvas pixels, so map it directly.
+        thr = max(0.0, min(1.0, threshold))
+        radius_px = radius_norm * 0.10 * CANVAS
+        if radius_px <= 0.0:
+            radius_px = 0.5
+        # Keyflow's glow denominator is max(1 - 0.95*spread, 0.05); its halo
+        # color defaults to the Tint RGB (white) rather than source colour.
+        spread_gain = 1.0 / max(1.0 - 0.95 * max(0.0, min(1.0, spread)), 0.05)
+        color_mode = int(float(vals.get("colorMode", 0.0) or 0.0))
         out = {
             "type": "glow",
             "threshold": number(thr),
-            "radius": number(max(0.5, radius * 4.0 * (0.5 + 0.5 * softness))),
-            "intensity": number(max(0.1, exposure * (0.65 + 0.35 * (1.0 - falloff)))),
+            "softness": number(max(0.0, min(1.0, softness))),
+            "radius": number(max(0.5, min(512.0, radius_px))),
+            "intensity": number(max(0.0, min(10.0, exposure * spread_gain))),
         }
+        if adjustment:
+            # The global adjustment-layer glow operates on the full frame; its
+            # tiny 0.06 exposure is a subtle source-colour lift, not a white layer halo.
+            out["intensity"] = number(max(0.0, min(10.0, exposure * 0.1)))
+            return out
+        if color_mode == 0:
+            tint_enabled = bool(float(vals.get("tintEnabled", 1.0) or 0.0) >= 0.5)
+            if tint_enabled:
+                tr = max(0.0, min(1.0, float(vals.get("tintR", 1.0))))
+                tg = max(0.0, min(1.0, float(vals.get("tintG", 1.0))))
+                tb = max(0.0, min(1.0, float(vals.get("tintB", 1.0))))
+                out["color"] = "#%02x%02x%02x" % (round(tr * 255), round(tg * 255), round(tb * 255))
+            else:
+                out["color"] = "#ffffff"
         return out
     if spec == "gaussian_blur":
         radius = float(vals.get("radius", 1.0))
@@ -286,15 +316,33 @@ def fx_map(entry):
     if spec == "hue_saturation":
         hue = float(vals.get("hue", 0.0))
         sat = float(vals.get("saturation", 0.0))
-        # Keyflow stores hue in radians (0.0722 rad ~= 4.1 deg) with the
-        # opposite sign to our hue-rotate matrix. Convert explicitly so amber
-        # stays amber/orange instead of rotating toward yellow-green.
-        degrees = -math.degrees(hue)
+        # Keyflow's hue shader computes `angle = uHue * pi` radians, so a
+        # stored hue value of 0.0722 rotates by 0.0722 * 180 = 13 degrees.
+        degrees = hue * 180.0
         return {
             "type": "hue_saturation",
             "hue": number(degrees),
             "saturation": number(max(0.0, 1.0 + sat)),
             "lightness": 0.0,
+        }
+    if spec == "haze_flare":
+        # Legacy Keyflow project files omit the frame-admission/blur fields and
+        # were authored against Keyflow's older full-frame haze defaults. These
+        # calibrated legacy defaults reproduce the saved .kf render; explicit
+        # modern Haze Flare values always take precedence.
+        
+        return {
+            "type": "haze_flare",
+            "strength": number(max(0.0, min(2.0, float(vals.get("strength", 0.45))))),
+            "reflection": bool(float(vals.get("reflection", 1.0)) >= 0.5),
+            "tint_r": number(max(0.0, min(2.0, float(vals.get("tintR", 0.98))))),
+            "tint_g": number(max(0.0, min(2.0, float(vals.get("tintG", 0.98))))),
+            "tint_b": number(max(0.0, min(2.0, float(vals.get("tintB", 0.98))))),
+            "spillage": number(max(0.0, min(1.0, float(vals.get("spillage", 0.95))))),
+            "softness": number(max(0.0, min(1.0, float(vals.get("softness", 0.65))))),
+            "reach": number(max(0.0, min(2.0, float(vals.get("reach", 0.5))))),
+            "exposure": number(max(-8.0, min(5.0, float(vals.get("exposure", -0.2))))),
+            "reflection_exposure": number(max(-8.0, min(5.0, float(vals.get("reflectionExposure", -0.2))))),
         }
     if spec == "sharpen":
         return {"type": "sharpen", "amount": number(max(0.0, min(100.0, float(vals.get("amount", 50.0)))))}
@@ -339,20 +387,49 @@ def convert_text_animators(content):
             progress = 1.0
             duration = FPS
         delay_ms = float(anim.get("delayMs", 0.0))
-        stagger = max(0.0, min(0.5, (delay_ms / 1000.0) * (FPS / max(1, duration))))
+        stagger = max(0.0, min(0.5, (delay_ms / 1000.0) * (CURRENT_FPS / max(1, duration))))
         from_opacity = float(anim.get("fromOpacity", 100.0))
         from_scale = float(anim.get("fromScale", 100.0))
         from_y = float(anim.get("fromPositionY", 0.0))
-        animators.append(
-            {
-                "unit": unit,
-                "progress": progress,
-                "stagger": number(stagger),
-                "opacity": [number(max(0.0, min(1.0, from_opacity / 100.0))), 1.0],
-                "scale": [number(max(0.0, from_scale / 100.0)), 1.0],
-                "y_offset": [number(from_y), 0.0],
-            }
-        )
+        entry = {
+            "unit": unit,
+            "progress": progress,
+            "stagger": number(stagger),
+            "opacity": [number(max(0.0, min(1.0, from_opacity / 100.0))), 1.0],
+            "scale": [number(max(0.0, from_scale / 100.0)), 1.0],
+            "y_offset": [number(from_y), 0.0],
+        }
+        extra_values = anim.get("extraValues") or {}
+        selector_kfs = (anim.get("extraKfs") or {}).get("SEL_START") or []
+        if (
+            selector_kfs
+            and all(key in extra_values for key in ("FILL_R", "FILL_G", "FILL_B"))
+        ):
+            color = [
+                max(0.0, min(1.0, float(extra_values[key]) / 255.0))
+                for key in ("FILL_R", "FILL_G", "FILL_B")
+            ]
+            entry["color"] = "#%02x%02x%02x" % tuple(
+                int(round(channel * 255.0)) for channel in color
+            )
+            sel_keys = []
+            for idx, kf in enumerate(selector_kfs):
+                nxt = selector_kfs[idx + 1] if idx + 1 < len(selector_kfs) else None
+                sel_keys.append(
+                    {
+                        "frame": frame_of(kf.get("t", 0)),
+                        "value": number(max(0.0, min(1.0, float(kf.get("v", 0.0)) / 100.0))),
+                        "ease_out": keyframe_ease(kf, nxt),
+                    }
+                )
+            cleaned_sel = []
+            for item in sel_keys:
+                if cleaned_sel and item["frame"] <= cleaned_sel[-1]["frame"]:
+                    item = dict(item)
+                    item["frame"] = cleaned_sel[-1]["frame"] + 1
+                cleaned_sel.append(item)
+            entry["selector_start"] = {"keyframes": cleaned_sel}
+        animators.append(entry)
     return animators
 
 
@@ -392,6 +469,58 @@ def svg_from_contours(content):
     return " ".join(parts)
 
 
+
+_VIDEO_FPS_CACHE = {}
+
+
+def probe_video_fps(path):
+    """Returns the source frame rate of a media asset as an exact Fraction."""
+    key = str(path)
+    cached = _VIDEO_FPS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=r_frame_rate",
+                "-of",
+                "default=nw=1:nk=1",
+                str(path),
+            ],
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError("could not probe video frame rate for %s: %s" % (path, error))
+    parts = raw.split("/")
+    if len(parts) != 2:
+        raise RuntimeError("ffprobe returned invalid frame rate %r for %s" % (raw, path))
+    numerator = int(parts[0])
+    denominator = int(parts[1])
+    if numerator <= 0 or denominator <= 0:
+        raise RuntimeError("invalid video frame rate %r for %s" % (raw, path))
+    fps = Fraction(numerator, denominator)
+    _VIDEO_FPS_CACHE[key] = fps
+    return fps
+
+
+def video_timing(content, assets_dir, asset):
+    """Maps Keyflow VIDEO startOffsetMs and source fps to rastr video shape."""
+    media_path = assets_dir / "media" / asset
+    video_fps = probe_video_fps(media_path)
+    scene_fps = Fraction(CURRENT_FPS, 1)
+    speed = video_fps / scene_fps
+    start_ms = int(round(float(content.get("startOffsetMs", 0.0) or 0.0)))
+    if start_ms < 0:
+        raise RuntimeError("negative VIDEO startOffsetMs is unsupported: %s" % (media_path,))
+    start_frame = (start_ms * video_fps.numerator) // (1000 * video_fps.denominator)
+    return start_frame, "%d/%d" % (speed.numerator, speed.denominator)
+
 HEART_PATH = "M 50 88 C 18 64 6 44 16 28 C 26 12 44 14 50 28 C 56 14 74 12 84 28 C 94 44 82 64 50 88 Z"
 
 
@@ -417,13 +546,26 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
     width, height = layer_size(content)
     anchor_x = float(project.get("anchorX", {}).get(lid, 0.5) or 0.0)
     anchor_y = float(project.get("anchorY", {}).get(lid, 0.5) or 0.0)
-    anchor_px = [width * anchor_x, height * anchor_y] if ltype not in ("GROUP", "NULL") else [0.0, 0.0]
+    group_anchor = None
+    if ltype == "GROUP" and content.get("anchorX") is not None and content.get("anchorY") is not None:
+        group_anchor = [float(content.get("anchorX")), float(content.get("anchorY"))]
+    if ltype == "GROUP":
+        anchor_px = group_anchor if group_anchor is not None else [0.0, 0.0]
+    elif ltype == "NULL":
+        # Keyflow NULL layers are virtual 200x200 boxes with anchor (0.5, 0.5),
+        # so their effective child-space origin is transform + (100, 100).
+        anchor_px = [0.0, 0.0]
+    else:
+        anchor_px = [width * anchor_x, height * anchor_y]
 
     root_offset = [CANVAS * 0.5, CANVAS * 0.5] if not parent else [0.0, 0.0]
     if ltype == "NULL":
         base_offset = [100.0, 100.0]
     elif ltype == "GROUP":
-        base_offset = [0.0, 0.0]
+        # Keyflow composes group children around the group's content anchor:
+        # T(pos) * T(anchor) * R * S * T(-anchor).  rastr has no pre-scale
+        # +anchor translation, so fold it into pos and keep anchor explicit.
+        base_offset = anchor_px
     else:
         base_offset = anchor_px
     offset = [base_offset[0] + root_offset[0], base_offset[1] + root_offset[1]]
@@ -439,13 +581,12 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
     scale_x = float(project.get("scale", {}).get(lid, 100.0) or 100.0) / 100.0
     scale_y_val = project.get("scaleY", {}).get(lid)
     scale_y = (float(scale_y_val) / 100.0) if scale_y_val is not None else scale_x
-    scale_track = convert_scalar_track(project, "kfScale", lid, lambda v: float(v) / 100.0 * (scale_x / max(1e-6, scale_x)))
     if project.get("kfScale", {}).get(lid):
         raw_keys = project["kfScale"][lid]
         scale_track = [
             {
                 "frame": frame_of(kf["t"]),
-                "value": [number(float(kf["v"]) / 100.0), number(scale_y)],
+                "value": [number(float(kf["v"]) / 100.0), number(float(kf["v"]) / 100.0)],
                 "ease_out": keyframe_ease(kf, raw_keys[idx + 1] if idx + 1 < len(raw_keys) else None),
             }
             for idx, kf in enumerate(raw_keys)
@@ -489,6 +630,8 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
         elem["is_3d"] = True
 
     if ltype in ("GROUP", "NULL"):
+        if anchor_px != [0.0, 0.0]:
+            elem["anchor"] = [number(anchor_px[0]), number(anchor_px[1])]
         elem["dim"] = [0.0, 0.0]
         elem["fill"] = "#000000"
         elem["opacity"] = 0.0
@@ -535,12 +678,13 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
 
     if ltype == "VIDEO":
         asset = Path(str(content.get("assetPath", ""))).name
+        start_frame, speed = video_timing(content, assets_dir, asset)
         elem["shape"] = {
             "type": "video",
             "path": "assets/media/" + asset,
-            "start_frame": 0,
-            "speed": "1/1",
-            "loop_clip": True,
+            "start_frame": start_frame,
+            "speed": speed,
+            "loop_clip": False,
         }
         elem["fill"] = "#ffffff"
         if anchor_px != [0.0, 0.0]:
@@ -588,7 +732,18 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
         fill = argb_hex(content.get("fillColor", 0), "#000000")
         stroke = content.get("strokeColor", 0)
         stroke_width = float(content.get("strokeWidth", 0.0) or 0.0)
-        if shape_type == "ELLIPSE":
+        grad = content.get("gradient") or {}
+        if shape_type == "ELLIPSE" and grad.get("enabled"):
+            start_color = argb_hex(grad.get("startColor", content.get("fillColor", 0)), fill)
+            end_color = argb_hex(grad.get("endColor", content.get("fillColor", 0)), fill)
+            elem["shape"] = {
+                "type": "gradient_ellipse",
+                "start_color": start_color,
+                "end_color": end_color,
+                "angle": number(float(grad.get("angle", 90.0))),
+            }
+            fill = start_color
+        elif shape_type == "ELLIPSE":
             elem["shape"] = "ellipse"
         elif shape_type == "HEART":
             shape = {"type": "svg_path", "data": HEART_PATH, "fill": fill}
@@ -638,7 +793,6 @@ def preview_source_times(start_sec, end_sec, preview_fps, source_fps=FPS):
 
 def main():
     import argparse
-    from fractions import Fraction
 
     parser = argparse.ArgumentParser(description="Convert a Keyflow .kf archive to rastr scene.yaml")
     parser.add_argument("input_kf", help="input Keyflow .kf archive")
@@ -677,7 +831,9 @@ def main():
                 if not target.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(zf.read(name))
+    global CURRENT_FPS
     fps = int((manifest.get("project") or {}).get("fps", FPS))
+    CURRENT_FPS = fps
     background = argb_hex(project.get("backgroundColor", 0xFF1A1A1D), "#1a1a1d")
     max_out = max(float(l.get("outPointMs", 0.0)) for l in project["layers"])
     frames = max(1, int(round(max_out * fps / 1000.0)))
@@ -713,7 +869,7 @@ def main():
     for layer in layers:
         if layer["type"] == "ADJUSTMENT":
             for entry in fx_map_data.get(layer["id"], []) or []:
-                fx = fx_map(entry)
+                fx = fx_map(entry, adjustment=True)
                 if fx:
                     post_effects.append(fx)
 
@@ -773,13 +929,13 @@ def main():
             "octaves": 4,
         }
     # Subtle physical thin-lens depth of field focused on the z=0 UI plane
-    # (camera distance 1500). max_coc_px bounds the CPU gather cost.
+    # (camera distance 1483.5). max_coc_px bounds the CPU gather cost.
     camera_block["lens"] = {
         "focal_length_mm": 35.0,
         "sensor_width_mm": 36.0,
         "f_stop": 2.8,
         "focus_distance": number(CAMERA_DISTANCE),
-        "max_coc_px": 6.0,
+        "max_coc_px": 9.0,
     }
     # Tone mapping tuned empirically against the reference: `aces_filmic`
     # shifts this already-sRGB Keyflow grade (measured MAE/PSNR and clipped

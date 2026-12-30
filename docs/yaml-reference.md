@@ -449,7 +449,10 @@ shape:
   size and clip at the box). `animator`/`animators` adds progress-driven
   per-character (`unit: char`) or per-word (`unit: word`) animation with
   `progress` (`AnimScalar`), `stagger`, and `[from, to]` ranges for `opacity`,
-  `scale`, and `y_offset`. An element with a text shape may omit `fill` (the
+  `scale`, and `y_offset`; optional `color` (`#rrggbb`) plus `selector_start`
+  apply Keyflow's AE color-sweep fill to trailing characters at or after the
+  normalized selector position (both fields must be present together). An
+  element with a text shape may omit `fill` (the
   text color is used).
 - `linear_gradient`: `{type: linear_gradient, start_color, end_color, angle?}`
   fills the element box with a deterministic linear gradient (`angle` in

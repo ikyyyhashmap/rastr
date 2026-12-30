@@ -71,6 +71,48 @@ impl TextAnimator {
         let span = 1.0 + self.stagger * (unit_count - 1) as f64;
         (global * span - unit_index as f64 * self.stagger).clamp(0.0, 1.0)
     }
+
+    /// Samples the optional color-sweep selector channel in `[0, 1]`.
+    fn sample_selector_start(&self, time: f64, range: [u64; 2]) -> Option<f64> {
+        let selector = self.selector_start.as_ref()?;
+        let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
+        let raw = match selector {
+            crate::spec::AnimScalar::Static(value) => *value,
+            crate::spec::AnimScalar::Tween { from, to, curve } => {
+                from + (to - from) * curve.apply(u)
+            }
+            crate::spec::AnimScalar::Track(track) => track.sample_f64(time),
+        };
+        Some(raw.clamp(0.0, 1.0))
+    }
+}
+
+fn animator_color(
+    animators: &[TextAnimator],
+    char_index: usize,
+    total_chars: usize,
+    time: f64,
+    range: [u64; 2],
+) -> Option<[f64; 3]> {
+    let total = total_chars.max(1) as f64;
+    let position = (char_index as f64 + 0.5) / total;
+    let mut selected = None;
+    for animator in animators {
+        let (Some(color), Some(start)) = (
+            animator.selector_color,
+            animator.sample_selector_start(time, range),
+        ) else {
+            continue;
+        };
+        if position >= start {
+            selected = Some([
+                f64::from(color.0[0]) / 255.0,
+                f64::from(color.0[1]) / 255.0,
+                f64::from(color.0[2]) / 255.0,
+            ]);
+        }
+    }
+    selected
 }
 
 fn word_indices(text: &str) -> Vec<usize> {
@@ -276,7 +318,15 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                             .collect();
                         combined.push(transformed);
                     }
-                    fill_contours(&mut buffer, &combined, color, opacity);
+                    let glyph_color = animator_color(
+                        params.animators,
+                        global_char_index,
+                        total_chars,
+                        params.local_time,
+                        params.local_range,
+                    )
+                    .unwrap_or(color);
+                    fill_contours(&mut buffer, &combined, glyph_color, opacity);
                 }
                 let _ = (ascent, descent);
                 pen_x += advance + letter_spacing;
@@ -388,10 +438,18 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                                 if glyph[row] & (1_u8 << col) == 0 {
                                     continue;
                                 }
+                                let glyph_color = animator_color(
+                                    params.animators,
+                                    global_char_index,
+                                    total_chars,
+                                    params.local_time,
+                                    params.local_range,
+                                )
+                                .unwrap_or(color);
                                 buffer.blend_pixel_straight(
                                     px as usize,
                                     py as usize,
-                                    color,
+                                    glyph_color,
                                     opacity,
                                 );
                             }
@@ -702,7 +760,33 @@ mod tests {
             opacity: [0.0, 1.0],
             scale: [0.5, 1.0],
             y_offset: [20.0, 0.0],
+            selector_color: None,
+            selector_start: None,
         }
+    }
+
+    #[test]
+    fn color_sweep_selector_colors_trailing_characters() -> Result<(), Box<dyn std::error::Error>> {
+        let sweep = TextAnimator {
+            unit: TextAnimatorUnit::Char,
+            progress: crate::spec::AnimScalar::Static(1.0),
+            stagger: 0.0,
+            opacity: [1.0, 1.0],
+            scale: [1.0, 1.0],
+            y_offset: [0.0, 0.0],
+            selector_color: Some(Rgb([156, 156, 156])),
+            selector_start: Some(crate::spec::AnimScalar::Static(0.75)),
+        };
+        assert_eq!(
+            animator_color(std::slice::from_ref(&sweep), 0, 4, 0.0, [0, 1]),
+            None
+        );
+        let value = animator_color(std::slice::from_ref(&sweep), 3, 4, 0.0, [0, 1])
+            .ok_or("trailing character should be selected")?;
+        assert!((value[0] - 156.0 / 255.0).abs() < 1e-12);
+        assert_eq!(value[0], value[1]);
+        assert_eq!(value[1], value[2]);
+        Ok(())
     }
 
     #[test]

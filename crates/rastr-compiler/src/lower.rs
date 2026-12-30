@@ -892,6 +892,9 @@ fn render_base(
                 ShapeSpec::LinearGradient { start, end, angle } => {
                     Some(render_linear_gradient_rgba(*dim, *start, *end, *angle))
                 }
+                ShapeSpec::GradientEllipse { start, end, angle } => {
+                    Some(render_gradient_ellipse_rgba(*dim, *start, *end, *angle))
+                }
                 ShapeSpec::Image { path, fit } => {
                     Some(render_image(assets, &resolved.id, path, *fit, *dim)?)
                 }
@@ -1030,6 +1033,64 @@ fn render_linear_gradient_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: f
     buffer
 }
 
+fn render_gradient_ellipse_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: f64) -> RgbaBuffer {
+    let out_w = dim[0].round().max(1.0) as usize;
+    let out_h = dim[1].round().max(1.0) as usize;
+    let mut buffer = RgbaBuffer::new(out_w, out_h);
+    let (sin_a, cos_a) = crate::math::sin_cos_deg(angle_deg);
+    let corners = [[0.0, 0.0], [dim[0], 0.0], [dim[0], dim[1]], [0.0, dim[1]]];
+    let mut min_proj = f64::INFINITY;
+    let mut max_proj = f64::NEG_INFINITY;
+    for corner in corners {
+        let proj = corner[0] * cos_a + corner[1] * sin_a;
+        min_proj = min_proj.min(proj);
+        max_proj = max_proj.max(proj);
+    }
+    let span = (max_proj - min_proj).max(1e-9);
+    let c0 = [
+        f64::from(start.0[0]) / 255.0,
+        f64::from(start.0[1]) / 255.0,
+        f64::from(start.0[2]) / 255.0,
+    ];
+    let c1 = [
+        f64::from(end.0[0]) / 255.0,
+        f64::from(end.0[1]) / 255.0,
+        f64::from(end.0[2]) / 255.0,
+    ];
+    let rx = dim[0] * 0.5;
+    let ry = dim[1] * 0.5;
+    for py in 0..out_h {
+        for px in 0..out_w {
+            let mut coverage = 0.0_f64;
+            for sy in [0.25_f64, 0.75_f64] {
+                for sx in [0.25_f64, 0.75_f64] {
+                    let lx = px as f64 + sx;
+                    let ly = py as f64 + sy;
+                    let nx = (lx - rx) / rx.max(1e-9);
+                    let ny = (ly - ry) / ry.max(1e-9);
+                    if nx * nx + ny * ny <= 1.0 {
+                        coverage += 0.25;
+                    }
+                }
+            }
+            if coverage <= 0.0 {
+                continue;
+            }
+            let x = (px as f64 + 0.5) / out_w as f64 * dim[0];
+            let y = (py as f64 + 0.5) / out_h as f64 * dim[1];
+            let proj = x * cos_a + y * sin_a;
+            let t = ((proj - min_proj) / span).clamp(0.0, 1.0);
+            let color = [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+            ];
+            buffer.set_pixel_straight(px, py, color, coverage);
+        }
+    }
+    buffer
+}
+
 fn build_local_rgba_source(
     scene: &NormalizedScene,
     assets: &mut CompileAssets,
@@ -1106,6 +1167,9 @@ fn build_local_rgba_source(
         ShapeSpec::LinearGradient { start, end, angle } => {
             Ok(Some(render_linear_gradient_rgba(dim, *start, *end, *angle)))
         }
+        ShapeSpec::GradientEllipse { start, end, angle } => Ok(Some(render_gradient_ellipse_rgba(
+            dim, *start, *end, *angle,
+        ))),
         ShapeSpec::Model3d { .. } => Ok(None),
         _ => {
             let out_w = dim[0].round().max(1.0) as usize;
@@ -1160,8 +1224,10 @@ fn build_local_rgba_source(
 
 struct MaskApply3d<'a> {
     source: &'a mut RgbaBuffer,
-    dim: [f64; 2],
-    element_world: Affine2D,
+    local_min: [f64; 2],
+    local_size: [f64; 2],
+    element_world_3d: &'a crate::scene3d::Mat4,
+    worlds: &'a BTreeMap<String, crate::scene3d::Mat4>,
     meta: &'a ExpandedElement,
     meta_by_id: &'a BTreeMap<&'a str, &'a ExpandedElement>,
     state_by_id: &'a BTreeMap<&'a str, &'a crate::eval::SimulatedElement>,
@@ -1174,8 +1240,10 @@ struct MaskApply3d<'a> {
 fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
     let MaskApply3d {
         source,
-        dim,
-        element_world,
+        local_min,
+        local_size,
+        element_world_3d,
+        worlds,
         meta,
         meta_by_id,
         state_by_id,
@@ -1203,7 +1271,9 @@ fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
             })?;
     let active = target_state.element.active;
     let target_world_inv = if active {
-        target_state.element.world.inverse()
+        worlds
+            .get(mask.target.as_str())
+            .and_then(crate::scene3d::Mat4::inverse_affine)
     } else {
         None
     };
@@ -1235,12 +1305,13 @@ fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
     for py in 0..source.height {
         for px in 0..source.width {
             let local = [
-                (px as f64 + 0.5) / source.width as f64 * dim[0],
-                (py as f64 + 0.5) / source.height as f64 * dim[1],
+                local_min[0] + (px as f64 + 0.5) / source.width as f64 * local_size[0],
+                local_min[1] + (py as f64 + 0.5) / source.height as f64 * local_size[1],
             ];
-            let canvas_point = element_world.apply_point(local);
-            let (coverage, luma) = if let Some(inverse) = target_world_inv {
-                let target_local = inverse.apply_point(canvas_point);
+            let world_point = element_world_3d.transform_point([local[0], local[1], 0.0]);
+            let (coverage, luma) = if let Some(inverse) = target_world_inv.as_ref() {
+                let target_local_3 = inverse.transform_point(world_point);
+                let target_local = [target_local_3[0], target_local_3[1]];
                 if let Some(texture) = &mask_source_timed {
                     let u = target_local[0] / target_dim[0];
                     let v = target_local[1] / target_dim[1];
@@ -1376,6 +1447,21 @@ fn build_3d_objects(
         else {
             continue;
         };
+        let scale_x = dim[0] / source.width.max(1) as f64;
+        let scale_y = dim[1] / source.height.max(1) as f64;
+        let pad = usize::try_from(effect_padding(&meta.effects)).unwrap_or(0);
+        if pad > 0 {
+            let padded_w = source.width.saturating_add(pad.saturating_mul(2));
+            let padded_h = source.height.saturating_add(pad.saturating_mul(2));
+            let mut padded = RgbaBuffer::new(padded_w, padded_h);
+            for y in 0..source.height {
+                for x in 0..source.width {
+                    padded.pixels[(y + pad) * padded_w + x + pad] =
+                        source.pixels[y * source.width + x];
+                }
+            }
+            source = padded;
+        }
         for effect in &meta.effects {
             if matches!(effect, EffectSpec::MotionBlur { .. }) {
                 continue;
@@ -1387,10 +1473,19 @@ fn build_3d_objects(
                 effect,
             )?;
         }
+        let pad_f = pad as f64;
+        let local_min = [-pad_f * scale_x, -pad_f * scale_y];
+        let local_size = [
+            dim[0] + 2.0 * pad as f64 * scale_x,
+            dim[1] + 2.0 * pad as f64 * scale_y,
+        ];
+        let local_max = [local_min[0] + local_size[0], local_min[1] + local_size[1]];
         apply_mask_to_source_3d(MaskApply3d {
             source: &mut source,
-            dim,
-            element_world: resolved.world,
+            local_min,
+            local_size,
+            element_world_3d: &world,
+            worlds: &worlds,
             meta,
             meta_by_id: &meta_by_id,
             state_by_id: &state_by_id,
@@ -1399,7 +1494,8 @@ fn build_3d_objects(
             time,
             id: &resolved.id,
         })?;
-        let opaque = resolved.local.opacity >= 0.999
+        let opaque = pad == 0
+            && resolved.local.opacity >= 0.999
             && meta.blend == BlendMode::Normal
             && source.pixels.iter().all(|pixel| pixel[3] >= 0.999);
         quads.push(Quad3d {
@@ -1407,6 +1503,8 @@ fn build_3d_objects(
             order,
             world,
             dim,
+            local_min,
+            local_max,
             source,
             opacity: resolved.local.opacity,
             blend: meta.blend,

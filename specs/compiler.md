@@ -160,7 +160,8 @@ geometry, dropping of frames, or fallback defaults.
   parent hierarchies, opaque-first + depth-sorted alpha compositing, and camera
   `dof` blur. Pure 2D scenes keep the affine fast path.
 - Text: `overflow: visible|clip` fits tight boxes with padding; `animators`
-  animate per-character/per-word `opacity`, `scale`, and `y_offset` from a
+  animate per-character/per-word `opacity`, `scale`, and `y_offset` (plus an
+  optional Keyflow color-sweep `color`/`selector_start` fill) from a
   progress channel with optional stagger.
 - Shapes: `linear_gradient {start_color, end_color, angle}`.
 

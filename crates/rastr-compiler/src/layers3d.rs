@@ -30,6 +30,10 @@ pub struct Quad3d {
     pub world: Mat4,
     /// Local texture dimensions in pixels.
     pub dim: [f64; 2],
+    /// Local-space minimum corner of the (possibly padded) texture rectangle.
+    pub local_min: [f64; 2],
+    /// Local-space maximum corner of the (possibly padded) texture rectangle.
+    pub local_max: [f64; 2],
     /// Local premultiplied RGBA texture.
     pub source: RgbaBuffer,
     /// Layer opacity in `[0, 1]`.
@@ -379,20 +383,14 @@ fn edge_function(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
 }
 
 fn quad_corners(quad: &Quad3d) -> [Vec3; 4] {
-    let w = quad.dim[0];
-    let h = quad.dim[1];
+    let [x0, y0] = quad.local_min;
+    let [x1, y1] = quad.local_max;
     [
-        quad.world.transform_point([0.0, 0.0, 0.0]),
-        quad.world.transform_point([w, 0.0, 0.0]),
-        quad.world.transform_point([w, h, 0.0]),
-        quad.world.transform_point([0.0, h, 0.0]),
+        quad.world.transform_point([x0, y0, 0.0]),
+        quad.world.transform_point([x1, y0, 0.0]),
+        quad.world.transform_point([x1, y1, 0.0]),
+        quad.world.transform_point([x0, y1, 0.0]),
     ]
-}
-
-fn average_quad_depth(quad: &Quad3d, camera: &CameraFrame) -> f64 {
-    let corners = quad_corners(quad).map(|p| camera.camera_coords(p)[2]);
-    let sum: f64 = corners.iter().sum();
-    sum / 4.0
 }
 
 struct Frame3d {
@@ -538,18 +536,8 @@ fn rasterize_quad(
                 }
                 let depth = 1.0 / inv_z;
                 let index = py as usize * frame.width + px as usize;
-                if opaque_pass {
-                    if depth > frame.z_buffer[index] + 1e-9 {
-                        continue;
-                    }
-                } else {
-                    let existing = frame.depth_out[index];
-                    if depth > existing + 1e-6 {
-                        continue;
-                    }
-                    if (depth - existing).abs() <= 1e-6 && quad.order < frame.order_out[index] {
-                        continue;
-                    }
+                if opaque_pass && depth > frame.z_buffer[index] + 1e-9 {
+                    continue;
                 }
                 let p0 = (w0 / z0) / inv_z;
                 let p1 = (w1 / z1) / inv_z;
@@ -814,38 +802,27 @@ pub fn render_3d_scene_raw(
 ) -> Result<Raw3dRender, CompileError> {
     let camera = resolve_camera(scene, quads.is_empty(), time, width, height)?;
     let mut frame = Frame3d::new(width, height);
-    // 1. Opaque meshes and opaque quads write the shared Z-buffer in painter order.
+    // Layers composite in painter's order. Opaque quads write the shared
+    // Z-buffer (so opaque 3D geometry still occludes correctly); translucent
+    // quads depth-test against opaque geometry but are never reordered ahead of
+    // later painter-order opaque layers. Keyflow composites its layer stack in
+    // order with 3D transforms, rather than hoisting every opaque quad below
+    // all translucent ones.
     let mut objects: Vec<(usize, bool, usize)> = Vec::new();
     for (i, mesh) in meshes.iter().enumerate() {
         objects.push((mesh.order, true, i));
     }
     for (i, quad) in quads.iter().enumerate() {
-        if quad.opaque {
-            objects.push((quad.order, false, i));
-        }
+        objects.push((quad.order, false, i));
     }
     objects.sort_by_key(|(order, _, _)| *order);
     for (_, is_mesh, index) in objects {
         if is_mesh {
             rasterize_mesh(&mut frame, &meshes[index], &camera, scene)?;
         } else {
-            rasterize_quad(&mut frame, &quads[index], &camera, true)?;
+            let quad = &quads[index];
+            rasterize_quad(&mut frame, quad, &camera, quad.opaque)?;
         }
-    }
-    // 2. Translucent quads are depth-sorted far to near with painter-order tie-break.
-    let mut transparent: Vec<(usize, usize, f64)> = quads
-        .iter()
-        .enumerate()
-        .filter(|(_, quad)| !quad.opaque)
-        .map(|(i, quad)| (quad.order, i, average_quad_depth(quad, &camera)))
-        .collect();
-    transparent.sort_by(|a, b| {
-        b.2.partial_cmp(&a.2)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
-    for (_, index, _) in transparent {
-        rasterize_quad(&mut frame, &quads[index], &camera, false)?;
     }
     Ok(Raw3dRender {
         pixels: frame.pixels,

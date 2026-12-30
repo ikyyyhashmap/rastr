@@ -456,7 +456,8 @@ fn normalize_element_list(
             Some(ShapeSpec::SvgPath { fill, stroke, .. }) => {
                 fill.or_else(|| stroke.map(|stroke| stroke.color))
             }
-            Some(ShapeSpec::LinearGradient { start, .. }) => Some(*start),
+            Some(ShapeSpec::LinearGradient { start, .. })
+            | Some(ShapeSpec::GradientEllipse { start, .. }) => Some(*start),
             Some(ShapeSpec::Model3d { material, .. }) => Some(material.base_color),
             Some(ShapeSpec::Image { .. }) | Some(ShapeSpec::Video { .. }) => {
                 Some(Rgb([255, 255, 255]))

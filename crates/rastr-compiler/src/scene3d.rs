@@ -184,6 +184,56 @@ impl Mat4 {
             self.m[2][0] * p[0] + self.m[2][1] * p[1] + self.m[2][2] * p[2],
         ]
     }
+
+    /// Inverse of an affine 4x4 transform (bottom row `[0, 0, 0, 1]`).
+    /// Returns `None` when the linear part is singular or non-finite.
+    #[must_use]
+    pub fn inverse_affine(&self) -> Option<Self> {
+        if (self.m[3][0]).abs() > 1e-12
+            || (self.m[3][1]).abs() > 1e-12
+            || (self.m[3][2]).abs() > 1e-12
+            || (self.m[3][3] - 1.0).abs() > 1e-12
+        {
+            return None;
+        }
+        let a = self.m[0][0];
+        let b = self.m[0][1];
+        let c = self.m[0][2];
+        let d = self.m[1][0];
+        let e = self.m[1][1];
+        let f = self.m[1][2];
+        let g = self.m[2][0];
+        let h = self.m[2][1];
+        let i = self.m[2][2];
+        let c00 = e * i - f * h;
+        let c01 = -(d * i - f * g);
+        let c02 = d * h - e * g;
+        let det = a * c00 + b * c01 + c * c02;
+        if !det.is_finite() || det.abs() < 1e-18 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let r00 = c00 * inv_det;
+        let r01 = -(b * i - c * h) * inv_det;
+        let r02 = (b * f - c * e) * inv_det;
+        let r10 = c01 * inv_det;
+        let r11 = (a * i - c * g) * inv_det;
+        let r12 = -(a * f - c * d) * inv_det;
+        let r20 = c02 * inv_det;
+        let r21 = -(a * h - b * g) * inv_det;
+        let r22 = (a * e - b * d) * inv_det;
+        let tx = -(r00 * self.m[0][3] + r01 * self.m[1][3] + r02 * self.m[2][3]);
+        let ty = -(r10 * self.m[0][3] + r11 * self.m[1][3] + r12 * self.m[2][3]);
+        let tz = -(r20 * self.m[0][3] + r21 * self.m[1][3] + r22 * self.m[2][3]);
+        Some(Self {
+            m: [
+                [r00, r01, r02, tx],
+                [r10, r11, r12, ty],
+                [r20, r21, r22, tz],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        })
+    }
 }
 
 /// 3D vector animation channel (static, tween, or keyframe track).

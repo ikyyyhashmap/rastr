@@ -45,12 +45,38 @@ pub enum EffectSpec {
     Glow {
         /// Luminance threshold in `[0, 1]`.
         threshold: f64,
+        /// Threshold softness in `[0, 1]` (0 = hard cutoff).
+        softness: f64,
         /// Glow blur radius (`>= 0`).
         radius: f64,
         /// Additive intensity multiplier (`>= 0`).
         intensity: f64,
         /// Optional RGB tint (defaults to the source pixel color).
         color: Option<Rgb>,
+    },
+    /// Deterministic haze/flare glow: blurred luminance-weighted light with
+    /// optional mirror reflection and smooth exponential rolloff.
+    HazeFlare {
+        /// Strength multiplier (`>= 0`, max 4).
+        strength: f64,
+        /// Mirror the bright pass across the horizontal axis before adding.
+        reflection: bool,
+        /// Reflection tint multipliers.
+        tint_r: f64,
+        /// Reflection tint multiplier (green).
+        tint_g: f64,
+        /// Reflection tint multiplier (blue).
+        tint_b: f64,
+        /// Edge spill admission in `[0, 1]` (`1` admits the full frame).
+        spillage: f64,
+        /// Softness in `[0, 1]`, controlling blur reach.
+        softness: f64,
+        /// Normalized horizontal reach in `[0, 2]`.
+        reach: f64,
+        /// Log2 exposure of the direct haze pass in `[-8, 5]`.
+        exposure: f64,
+        /// Log2 exposure of the reflected haze pass in `[-8, 5]`.
+        reflection_exposure: f64,
     },
     /// Hue rotation (degrees), saturation multiplier, and additive lightness.
     HueSaturation {
@@ -177,6 +203,7 @@ impl EffectSpec {
             }
             Self::Glow {
                 threshold,
+                softness,
                 radius,
                 intensity,
                 color: _,
@@ -186,15 +213,71 @@ impl EffectSpec {
                         "glow threshold must be within [0, 1], found {threshold}"
                     )));
                 }
-                if !radius.is_finite() || radius < 0.0 || radius > 128.0 {
+                if !softness.is_finite() || !(0.0..=1.0).contains(&softness) {
                     return Err(err(format!(
-                        "glow radius must be finite and within [0, 128], found {radius}"
+                        "glow softness must be within [0, 1], found {softness}"
+                    )));
+                }
+                if !radius.is_finite() || radius < 0.0 || radius > 512.0 {
+                    return Err(err(format!(
+                        "glow radius must be finite and within [0, 512], found {radius}"
                     )));
                 }
                 if !intensity.is_finite() || intensity < 0.0 || intensity > 10.0 {
                     return Err(err(format!(
                         "glow intensity must be finite and within [0, 10], found {intensity}"
                     )));
+                }
+                Ok(())
+            }
+            Self::HazeFlare {
+                strength,
+                tint_r,
+                tint_g,
+                tint_b,
+                spillage,
+                softness,
+                reach,
+                exposure,
+                reflection_exposure,
+                ..
+            } => {
+                if !strength.is_finite() || strength < 0.0 || strength > 4.0 {
+                    return Err(err(format!(
+                        "haze_flare strength must be finite and within [0, 4], found {strength}"
+                    )));
+                }
+                for (name, value) in [("tint_r", tint_r), ("tint_g", tint_g), ("tint_b", tint_b)] {
+                    if !value.is_finite() || value < 0.0 || value > 4.0 {
+                        return Err(err(format!(
+                            "haze_flare {name} must be finite and within [0, 4], found {value}"
+                        )));
+                    }
+                }
+                if !spillage.is_finite() || !(0.0..=1.0).contains(&spillage) {
+                    return Err(err(format!(
+                        "haze_flare spillage must be finite and within [0, 1], found {spillage}"
+                    )));
+                }
+                if !softness.is_finite() || !(0.0..=1.0).contains(&softness) {
+                    return Err(err(format!(
+                        "haze_flare softness must be finite and within [0, 1], found {softness}"
+                    )));
+                }
+                if !reach.is_finite() || !(0.0..=2.0).contains(&reach) {
+                    return Err(err(format!(
+                        "haze_flare reach must be finite and within [0, 2], found {reach}"
+                    )));
+                }
+                for (name, value) in [
+                    ("exposure", exposure),
+                    ("reflection_exposure", reflection_exposure),
+                ] {
+                    if !value.is_finite() || !(-8.0..=5.0).contains(&value) {
+                        return Err(err(format!(
+                            "haze_flare {name} must be finite and within [-8, 5], found {value}"
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -313,6 +396,7 @@ impl EffectSpec {
             Self::Glow {
                 radius, intensity, ..
             } => *radius > 0.0 || *intensity > 0.0,
+            Self::HazeFlare { strength, .. } => *strength > 0.0,
             Self::HueSaturation { .. }
             | Self::Invert { .. }
             | Self::Sharpen { .. }
@@ -429,21 +513,65 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             };
             // `softness` and `falloff` are accepted for Keyflow compatibility
             // and folded into the glow kernel/intensity deterministically.
-            let softness = optional_f64(map, "softness")?.unwrap_or(1.0);
+            let softness = optional_f64(map, "softness")?.unwrap_or(0.0);
             let falloff = optional_f64(map, "falloff")?.unwrap_or(0.0);
-            if !softness.is_finite() || softness < 0.0 {
-                return Err("glow `softness` must be finite and >= 0".to_string());
+            if !softness.is_finite() || !(0.0..=1.0).contains(&softness) {
+                return Err("glow `softness` must be within [0, 1]".to_string());
             }
             if !falloff.is_finite() || !(0.0..=1.0).contains(&falloff) {
                 return Err("glow `falloff` must be within [0, 1]".to_string());
             }
-            let radius = radius * (0.5 + 0.5 * softness);
-            let intensity = intensity * (1.0 + falloff * 0.5);
             Ok(EffectSpec::Glow {
                 threshold,
+                softness,
                 radius,
                 intensity,
                 color,
+            })
+        }
+        "haze_flare" => {
+            reject_unknown(
+                map,
+                &[
+                    "type",
+                    "strength",
+                    "reflection",
+                    "tint_r",
+                    "tint_g",
+                    "tint_b",
+                    "spillage",
+                    "softness",
+                    "reach",
+                    "exposure",
+                    "reflection_exposure",
+                ],
+            )?;
+            let strength = optional_f64(map, "strength")?.unwrap_or(0.45);
+            let reflection = match get(map, "reflection") {
+                None | Some(serde_yaml_ng::Value::Null) => true,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| "haze_flare `reflection` must be a boolean".to_string())?,
+            };
+            let tint_r = optional_f64(map, "tint_r")?.unwrap_or(0.98);
+            let tint_g = optional_f64(map, "tint_g")?.unwrap_or(0.98);
+            let tint_b = optional_f64(map, "tint_b")?.unwrap_or(0.98);
+            let spillage = optional_f64(map, "spillage")?.unwrap_or(0.5);
+            let softness = optional_f64(map, "softness")?.unwrap_or(0.65);
+            let reach = optional_f64(map, "reach")?.unwrap_or(0.5);
+            let exposure = optional_f64(map, "exposure")?.unwrap_or(-1.0);
+            let reflection_exposure = optional_f64(map, "reflection_exposure")?.unwrap_or(0.0);
+            Ok(EffectSpec::HazeFlare {
+                strength,
+                reflection,
+                tint_r,
+                tint_g,
+                tint_b,
+                spillage,
+                softness,
+                reach,
+                exposure,
+                reflection_exposure,
             })
         }
         "hue_saturation" | "huesaturation" => {
@@ -655,6 +783,7 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
         EffectSpec::Glow {
             radius, intensity, ..
         } => *radius <= 0.0 || *intensity <= 0.0,
+        EffectSpec::HazeFlare { strength, .. } => *strength <= 0.0,
         EffectSpec::HueSaturation {
             hue,
             saturation,
@@ -1011,12 +1140,42 @@ pub fn apply_rgba_effect(
         }
         EffectSpec::Glow {
             threshold,
+            softness,
             radius,
             intensity,
             color,
         } => apply_glow(
-            pixels, width, height, *threshold, *radius, *intensity, *color,
+            pixels, width, height, *threshold, *softness, *radius, *intensity, *color,
         ),
+        EffectSpec::HazeFlare {
+            strength,
+            reflection,
+            tint_r,
+            tint_g,
+            tint_b,
+            spillage,
+            softness,
+            reach,
+            exposure,
+            reflection_exposure,
+        } => {
+            apply_haze_flare(
+                pixels,
+                width,
+                height,
+                crate::effects::HazeFlareParams {
+                    strength: *strength,
+                    reflection: *reflection,
+                    tint: [*tint_r, *tint_g, *tint_b],
+                    spillage: *spillage,
+                    softness: *softness,
+                    reach: *reach,
+                    exposure: *exposure,
+                    reflection_exposure: *reflection_exposure,
+                },
+            );
+            Ok(())
+        }
         EffectSpec::HueSaturation {
             hue,
             saturation,
@@ -1119,11 +1278,128 @@ pub fn gaussian_blur_premultiplied(
     Ok(())
 }
 
+/// Parameters for the Keyflow-compatible haze/flare effect.
+pub(crate) struct HazeFlareParams {
+    pub(crate) strength: f64,
+    pub(crate) reflection: bool,
+    pub(crate) tint: [f64; 3],
+    pub(crate) spillage: f64,
+    pub(crate) softness: f64,
+    pub(crate) reach: f64,
+    pub(crate) exposure: f64,
+    pub(crate) reflection_exposure: f64,
+}
+
+fn smoothstep01(edge0: f64, edge1: f64, value: f64) -> f64 {
+    let denom = edge1 - edge0;
+    if denom.abs() <= 1e-15 {
+        return if value >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((value - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn apply_haze_flare(pixels: &mut [[f64; 4]], width: usize, height: usize, params: HazeFlareParams) {
+    if width == 0 || height == 0 || params.strength <= 0.0 {
+        return;
+    }
+    let spill = params.spillage.clamp(0.0, 1.0);
+    let band = 0.015 + 0.65 * spill;
+    let spill4 = spill * spill * spill * spill;
+    let mut emission = vec![[0.0_f64; 4]; pixels.len()];
+    for y in 0..height {
+        let py = (y as f64 + 0.5) / height as f64;
+        for x in 0..width {
+            let idx = y * width + x;
+            let pixel = pixels[idx];
+            let alpha = pixel[3].clamp(0.0, 1.0);
+            if alpha <= 1e-12 {
+                continue;
+            }
+            let straight = [
+                (pixel[0] / alpha).clamp(0.0, 1.0),
+                (pixel[1] / alpha).clamp(0.0, 1.0),
+                (pixel[2] / alpha).clamp(0.0, 1.0),
+            ];
+            let brightness = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+            let px = (x as f64 + 0.5) / width as f64;
+            let edge_distance = px.min(1.0 - px).min(py.min(1.0 - py)).max(0.0);
+            let edge_light = 1.0 - smoothstep01(0.0, band, edge_distance);
+            let admission = edge_light + (1.0 - edge_light) * spill4;
+            let weight = brightness * admission;
+            // Premultiplied colour emission: opaque pixels carry alpha=1; the
+            // final pass applies light to straight colour and preserves source alpha.
+            emission[idx] = [pixel[0] * weight, pixel[1] * weight, pixel[2] * weight, 0.0];
+        }
+    }
+    let soft = params.softness.clamp(0.0, 1.0);
+    let soft_sq = soft * soft;
+    // Two horizontal passes (x1.0 and x0.25) and two vertical passes with
+    // Keyflow's Gaussian basis (std of exp(-3x^2) on [-1,1] = 0.4082483).
+    let combined_axis = 0.408_248_29 * 1.030_776_56; // sqrt(1 + 0.25^2)
+    let axis_x = 0.5 * params.reach + 0.12 * soft_sq;
+    let axis_y = 0.24 * soft_sq;
+    let sigma_x = axis_x * width as f64 * combined_axis;
+    let sigma_y = axis_y * height as f64 * combined_axis;
+    fast_gaussian_blur_anisotropic_premultiplied(&mut emission, width, height, sigma_x, sigma_y);
+    let direct_gain = exp2_approx(params.exposure);
+    let reflected_gain = exp2_approx(params.reflection_exposure);
+    let source = pixels.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let base = source[idx];
+            let alpha = base[3].clamp(0.0, 1.0);
+            let direct = [
+                emission[idx][0] * direct_gain,
+                emission[idx][1] * direct_gain,
+                emission[idx][2] * direct_gain,
+            ];
+            let reflected = if params.reflection {
+                let mirror_y = height - 1 - y;
+                let mirrored = emission[mirror_y * width + x];
+                [
+                    mirrored[0] * reflected_gain * params.tint[0],
+                    mirrored[1] * reflected_gain * params.tint[1],
+                    mirrored[2] * reflected_gain * params.tint[2],
+                ]
+            } else {
+                [0.0; 3]
+            };
+            if alpha <= 1e-12 {
+                continue;
+            }
+            let straight_base = [
+                (base[0] / alpha).clamp(0.0, 1.0),
+                (base[1] / alpha).clamp(0.0, 1.0),
+                (base[2] / alpha).clamp(0.0, 1.0),
+            ];
+            // emission was premultiplied by source alpha; undo it for opaque
+            // canvas use and for premultiplied layer buffers.
+            let mut out = [0.0; 4];
+            for channel in 0..3 {
+                let energy = ((direct[channel] + reflected[channel]) * params.strength).max(0.0);
+                let light = 1.0 - crate::math::exp_f64(-energy);
+                let value = straight_base[channel] + (1.0 - straight_base[channel]) * light;
+                out[channel] = value.clamp(0.0, 1.0) * alpha;
+            }
+            out[3] = alpha;
+            pixels[idx] = out;
+        }
+    }
+}
+
+fn exp2_approx(value: f64) -> f64 {
+    crate::math::exp_f64(value * std::f64::consts::LN_2)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_glow(
     pixels: &mut [[f64; 4]],
     width: usize,
     height: usize,
     threshold: f64,
+    softness: f64,
     radius: f64,
     intensity: f64,
     tint: Option<Rgb>,
@@ -1139,7 +1415,8 @@ fn apply_glow(
         ]
     });
     let mut glow = vec![[0.0_f64; 4]; pixels.len()];
-    let denom = (1.0 - threshold).max(1e-6);
+    let lo = (threshold * (1.0 - softness)).clamp(0.0, 1.0);
+    let denom = (threshold - lo).max(1e-9);
     for (dst, pixel) in glow.iter_mut().zip(pixels.iter()) {
         let alpha = pixel[3].clamp(0.0, 1.0);
         if alpha <= 1e-12 {
@@ -1151,7 +1428,8 @@ fn apply_glow(
             (pixel[2] / alpha).clamp(0.0, 1.0),
         ];
         let luma = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
-        let bright = ((luma - threshold) / denom).clamp(0.0, 1.0);
+        let t = ((luma - lo) / denom).clamp(0.0, 1.0);
+        let bright = t * t * (3.0 - 2.0 * t);
         if bright <= 0.0 {
             continue;
         }
@@ -1165,7 +1443,7 @@ fn apply_glow(
         ];
     }
     if radius > 0.0 {
-        gaussian_blur_premultiplied(&mut glow, width, height, radius)?;
+        fast_gaussian_blur_premultiplied(&mut glow, width, height, radius);
     }
     for (pixel, halo) in pixels.iter_mut().zip(glow.iter()) {
         let added_alpha = (halo[3] * intensity).clamp(0.0, 1.0);
@@ -1180,23 +1458,196 @@ fn apply_glow(
     Ok(())
 }
 
+/// O(width * height) separable 3-box approximation of a Gaussian blur. Used
+/// for glow, where Keyflow radii can span a large fraction of the frame and a
+/// direct kernel would be prohibitively expensive.
+fn clamped_box_sum(
+    prefix: &[[f64; 4]],
+    first: [f64; 4],
+    last: [f64; 4],
+    len: usize,
+    center: usize,
+    half: i64,
+) -> [f64; 4] {
+    let left = center as i64 - half;
+    let right = center as i64 + half;
+    let start = left.max(0) as usize;
+    let end = right.min((len - 1) as i64) as usize;
+    let a = prefix[start];
+    let b = prefix[end + 1];
+    let mut sum = [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]];
+    if left < 0 {
+        let count = (-left) as f64;
+        for channel in 0..4 {
+            sum[channel] += first[channel] * count;
+        }
+    }
+    if right >= len as i64 {
+        let count = (right - (len as i64) + 1) as f64;
+        for channel in 0..4 {
+            sum[channel] += last[channel] * count;
+        }
+    }
+    sum
+}
+
+fn fast_gaussian_blur_premultiplied(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    radius: f64,
+) {
+    if width == 0 || height == 0 || radius <= 0.0 || !radius.is_finite() {
+        return;
+    }
+    let half = ((radius * 0.5).round().max(1.0)) as i64;
+    let window = (2 * half + 1) as f64;
+    for _ in 0..3 {
+        let mut temp = vec![[0.0_f64; 4]; pixels.len()];
+        let mut prefix = vec![[0.0_f64; 4]; width + 1];
+        for y in 0..height {
+            let row = &pixels[y * width..(y + 1) * width];
+            prefix[0] = [0.0; 4];
+            for x in 0..width {
+                let p = row[x];
+                let prev = prefix[x];
+                prefix[x + 1] = [
+                    prev[0] + p[0],
+                    prev[1] + p[1],
+                    prev[2] + p[2],
+                    prev[3] + p[3],
+                ];
+            }
+            for x in 0..width {
+                let sum = clamped_box_sum(&prefix, row[0], row[width - 1], width, x, half);
+                temp[y * width + x] = [
+                    sum[0] / window,
+                    sum[1] / window,
+                    sum[2] / window,
+                    sum[3] / window,
+                ];
+            }
+        }
+        let mut col_prefix = vec![[0.0_f64; 4]; height + 1];
+        for x in 0..width {
+            col_prefix[0] = [0.0; 4];
+            for y in 0..height {
+                let p = temp[y * width + x];
+                let prev = col_prefix[y];
+                col_prefix[y + 1] = [
+                    prev[0] + p[0],
+                    prev[1] + p[1],
+                    prev[2] + p[2],
+                    prev[3] + p[3],
+                ];
+            }
+            let first = temp[x];
+            let last = temp[(height - 1) * width + x];
+            for y in 0..height {
+                let sum = clamped_box_sum(&col_prefix, first, last, height, y, half);
+                pixels[y * width + x] = [
+                    sum[0] / window,
+                    sum[1] / window,
+                    sum[2] / window,
+                    sum[3] / window,
+                ];
+            }
+        }
+    }
+}
+
+fn fast_gaussian_blur_anisotropic_premultiplied(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let half_x = ((sigma_x + 0.5).round().max(1.0)) as i64;
+    let half_y = ((sigma_y + 0.5).round().max(1.0)) as i64;
+    let window_x = (2 * half_x + 1) as f64;
+    let window_y = (2 * half_y + 1) as f64;
+    for _ in 0..3 {
+        if sigma_x > 0.25 {
+            let mut temp = vec![[0.0_f64; 4]; pixels.len()];
+            let mut prefix = vec![[0.0_f64; 4]; width + 1];
+            for y in 0..height {
+                let row = &pixels[y * width..(y + 1) * width];
+                prefix[0] = [0.0; 4];
+                for x in 0..width {
+                    let p = row[x];
+                    let prev = prefix[x];
+                    prefix[x + 1] = [
+                        prev[0] + p[0],
+                        prev[1] + p[1],
+                        prev[2] + p[2],
+                        prev[3] + p[3],
+                    ];
+                }
+                for x in 0..width {
+                    let sum = clamped_box_sum(&prefix, row[0], row[width - 1], width, x, half_x);
+                    temp[y * width + x] = [
+                        sum[0] / window_x,
+                        sum[1] / window_x,
+                        sum[2] / window_x,
+                        sum[3] / window_x,
+                    ];
+                }
+            }
+            pixels.copy_from_slice(&temp);
+        }
+        if sigma_y > 0.25 {
+            let mut col_prefix = vec![[0.0_f64; 4]; height + 1];
+            for x in 0..width {
+                col_prefix[0] = [0.0; 4];
+                for y in 0..height {
+                    let p = pixels[y * width + x];
+                    let prev = col_prefix[y];
+                    col_prefix[y + 1] = [
+                        prev[0] + p[0],
+                        prev[1] + p[1],
+                        prev[2] + p[2],
+                        prev[3] + p[3],
+                    ];
+                }
+                let first = pixels[x];
+                let last = pixels[(height - 1) * width + x];
+                for y in 0..height {
+                    let sum = clamped_box_sum(&col_prefix, first, last, height, y, half_y);
+                    pixels[y * width + x] = [
+                        sum[0] / window_y,
+                        sum[1] / window_y,
+                        sum[2] / window_y,
+                        sum[3] / window_y,
+                    ];
+                }
+            }
+        }
+    }
+}
+
 fn apply_hue_saturation(pixels: &mut [[f64; 4]], hue: f64, saturation: f64, lightness: f64) {
     let (sin_h, cos_h) = sin_cos_deg(hue);
+    // Match Keyflow's hue-rotation basis (0.299/0.587/0.114 coefficients)
+    // so degree-scale hue shifts agree with the reference renderer.
     let hue_matrix = [
         [
-            0.213 + cos_h * 0.787 - sin_h * 0.213,
-            0.715 - cos_h * 0.715 - sin_h * 0.715,
-            0.072 - cos_h * 0.072 + sin_h * 0.928,
+            0.299 + 0.701 * cos_h + 0.168 * sin_h,
+            0.587 - 0.587 * cos_h + 0.330 * sin_h,
+            0.114 - 0.114 * cos_h - 0.497 * sin_h,
         ],
         [
-            0.213 - cos_h * 0.213 + sin_h * 0.143,
-            0.715 + cos_h * 0.285 + sin_h * 0.140,
-            0.072 - cos_h * 0.072 - sin_h * 0.283,
+            0.299 - 0.299 * cos_h - 0.328 * sin_h,
+            0.587 + 0.413 * cos_h + 0.035 * sin_h,
+            0.114 - 0.114 * cos_h + 0.292 * sin_h,
         ],
         [
-            0.213 - cos_h * 0.213 - sin_h * 0.787,
-            0.715 - cos_h * 0.715 + sin_h * 0.715,
-            0.072 + cos_h * 0.928 + sin_h * 0.072,
+            0.299 - 0.300 * cos_h + 1.250 * sin_h,
+            0.587 - 0.588 * cos_h - 1.050 * sin_h,
+            0.114 + 0.886 * cos_h - 0.203 * sin_h,
         ],
     ];
     for pixel in pixels.iter_mut() {
@@ -1207,14 +1658,18 @@ fn apply_hue_saturation(pixels: &mut [[f64; 4]], hue: f64, saturation: f64, ligh
         let color = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha];
         let mut rotated = [0.0_f64; 3];
         for row in 0..3 {
-            rotated[row] = (hue_matrix[row][0] * color[0]
+            rotated[row] = hue_matrix[row][0] * color[0]
                 + hue_matrix[row][1] * color[1]
-                + hue_matrix[row][2] * color[2])
-                .clamp(0.0, 1.0);
+                + hue_matrix[row][2] * color[2];
         }
         let luma = 0.2126 * rotated[0] + 0.7152 * rotated[1] + 0.0722 * rotated[2];
         for channel in 0..3 {
-            let value = luma + (rotated[channel] - luma) * saturation + lightness;
+            let saturated = luma + (rotated[channel] - luma) * saturation;
+            let value = if lightness >= 0.0 {
+                saturated + (1.0 - saturated) * lightness
+            } else {
+                saturated * (1.0 + lightness)
+            };
             pixel[channel] = value.clamp(0.0, 1.0) * alpha;
         }
     }
@@ -1614,6 +2069,7 @@ mod tests {
         pixels[5 * 11 + 5] = [1.0, 1.0, 1.0, 1.0];
         let fx = EffectSpec::Glow {
             threshold: 0.5,
+            softness: 0.0,
             radius: 3.0,
             intensity: 0.8,
             color: Some(Rgb([255, 200, 0])),

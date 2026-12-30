@@ -1,0 +1,169 @@
+{
+  "compare": {
+    "centroid_luma_threshold": 180.0,
+    "dhash_grid": [
+      9,
+      8
+    ],
+    "resize": "lanczos",
+    "size": [
+      256,
+      256
+    ],
+    "tile_grid": [
+      4,
+      4
+    ]
+  },
+  "description": "Keyflow reference parity manifest: timestamps, metric thresholds, and expected reference hashes/values for tools/verify_parity.py.",
+  "expected": {
+    "metrics": {
+      "14": {
+        "centroid_drift": 0.0017068405682663353,
+        "dhash_hamming": 20,
+        "global_mae": 4.268880208333333,
+        "max_tile_mae": 8.4052734375,
+        "psnr_db": 30.66912521477045
+      },
+      "22": {
+        "centroid_drift": 0.05307201748600584,
+        "dhash_hamming": 18,
+        "global_mae": 8.720621744791666,
+        "max_tile_mae": 26.220133463541668,
+        "psnr_db": 21.076214812315364
+      },
+      "34.2": {
+        "centroid_drift": 0.0557732297540959,
+        "dhash_hamming": 11,
+        "global_mae": 13.970499674479166,
+        "max_tile_mae": 22.005289713541668,
+        "psnr_db": 21.423224876354702
+      },
+      "34.6": {
+        "centroid_drift": 0.07875843188109273,
+        "dhash_hamming": 9,
+        "global_mae": 11.858912150065104,
+        "max_tile_mae": 24.837809244791668,
+        "psnr_db": 23.678942752345044
+      },
+      "35": {
+        "centroid_drift": 0.01254833363988701,
+        "dhash_hamming": 10,
+        "global_mae": 7.745880126953125,
+        "max_tile_mae": 16.288492838541668,
+        "psnr_db": 24.754692528921677
+      },
+      "35.556": {
+        "centroid_drift": 0.012673964958889306,
+        "dhash_hamming": 11,
+        "global_mae": 7.888458251953125,
+        "max_tile_mae": 17.184163411458332,
+        "psnr_db": 24.64050462946275
+      },
+      "35.8": {
+        "centroid_drift": 0.00938148420879884,
+        "dhash_hamming": 8,
+        "global_mae": 7.874460856119792,
+        "max_tile_mae": 20.046712239583332,
+        "psnr_db": 24.644898564982782
+      },
+      "36.6": {
+        "centroid_drift": 0.003582918496709672,
+        "dhash_hamming": 6,
+        "global_mae": 8.487543741861979,
+        "max_tile_mae": 17.824951171875,
+        "psnr_db": 25.0589021050242
+      },
+      "37.4": {
+        "centroid_drift": 0.02306590659491266,
+        "dhash_hamming": 7,
+        "global_mae": 8.473393758138021,
+        "max_tile_mae": 15.561360677083334,
+        "psnr_db": 24.65762169724203
+      },
+      "38": {
+        "centroid_drift": 0.0769282801125039,
+        "dhash_hamming": 6,
+        "global_mae": 8.422312418619791,
+        "max_tile_mae": 17.5576171875,
+        "psnr_db": 24.288457732904995
+      }
+    },
+    "reference_frame_sha256": {
+      "14": "59e8f8475736730a6f205a94458c0a4ddb4f25c3df027d9a4f6bf2c493f5b1eb",
+      "22": "43f90500bb788ea514104f2a34eb92fe1bdaf45db72837e420bf838d50fc82b3",
+      "34.2": "c4d6abb364b09137a3cade5fd5f7aa9c1753e6ffe58d8f812b8fbabe77a55499",
+      "34.6": "368b18a160dce3f99a3642c08d3a40d0099db55e6580543bd8c67b24985766bc",
+      "35": "b38c8666ed8aec21dad9b4f1c6110d6200ee076d8789b3090386400b808b6d3b",
+      "35.556": "ddcb2b4132d57c9a663ef370597ef3f790ebde941308220d614523b042d46213",
+      "35.8": "0a8937db6873dfaf483802979400f2611d9e3e61f19beded228043acbab9409a",
+      "36.6": "33ad36774828587057265e70da0f646bf4051493ea8c49143530ce039497fe55",
+      "37.4": "ea7702f0d2e20b1d4f4db06c3594c371a1d41c10df985d98e462cf90ffb21b1a",
+      "38": "47c9dfc7dcf66d98054decd68973e7f1e72be5070e4c7eba1ea5c5c2e30b1e59"
+    }
+  },
+  "frame_lookup": {
+    "frame_indices": {
+      "14": 336,
+      "22": 528,
+      "34.2": 821,
+      "34.6": 830,
+      "35": 840,
+      "35.556": 853,
+      "35.8": 859,
+      "36.6": 878,
+      "37.4": 898,
+      "38": 912
+    },
+    "mode": "reference_fps",
+    "render_fps": 24.0,
+    "start_seconds": 0.0
+  },
+  "rastr": {
+    "canvas": [
+      1080,
+      1080
+    ],
+    "fps": [
+      90,
+      1
+    ],
+    "frames": 4056
+  },
+  "reference": {
+    "fps": [
+      24,
+      1
+    ],
+    "height": 1072,
+    "path": "/home/work/kf/projects/Keyflow_Project_2_1798454888559.mp4",
+    "width": 1072
+  },
+  "schema_version": 1,
+  "strip_timestamps_seconds": [
+    34.2,
+    35.0,
+    35.8,
+    36.6,
+    37.4
+  ],
+  "thresholds": {
+    "centroid_drift_max": 0.08,
+    "dhash_hamming_max": 24,
+    "global_mae_max": 14.0,
+    "max_tile_mae_max": 28.0,
+    "psnr_min_db": 19.0
+  },
+  "timestamps_seconds": [
+    14.0,
+    22.0,
+    34.2,
+    34.6,
+    35.0,
+    35.556,
+    35.8,
+    36.6,
+    37.4,
+    38.0
+  ]
+}
