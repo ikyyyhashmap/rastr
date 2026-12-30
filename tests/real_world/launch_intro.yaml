@@ -1,0 +1,635 @@
+# rastr real-world sample project: "HELIOS" 5-second launch intro
+#
+# 512x288 @ 30/1 fps, 150 frames (exactly 5.000 s).
+# Features exercised end-to-end:
+#   - dark layered background bands on the BlitRect fast path
+#   - rounded depth panels, glass multiply/screen overlaps, luma-masked light sweep
+#   - 3-level parent -> child -> grandchild rig (CubicBezier + Spring keyframe tracks)
+#   - reusable `beacon` pre-comp instantiated twice with group `pos` animation,
+#     different time_offset/speed, and param_overrides; inner animation uses
+#     `track.rotation`, `track.scale`, and `track.opacity` directly
+#   - deterministic seeded particle emitters (sparks + confetti) with gravity/bounce
+#   - global post_effects (box_blur + color_grade)
+#   - sample-locked audio: sine pads/arpeggio/chord, seeded noise riser + whoosh
+canvas: {width: 512, height: 288, fps: 30/1, frames: 150, background: '#060b16'}
+post_effects:
+- {type: box_blur, radius: 1}
+- {type: color_grade, brightness: 0.02, contrast: 1.06, saturation: 1.1, gamma: 1.0}
+compositions:
+  beacon:
+    elements:
+    - id: halo
+      range: [0, 150]
+      pos: [0, 0]
+      anchor: [38, 38]
+      dim: [76, 76]
+      shape: {type: rect, corner_radius: 38}
+      fill: '#2447a8'
+      blend: screen
+      opacity: 0.4
+      track:
+        rotation:
+          keyframes:
+          - {frame: 0, value: 0, ease_out: linear}
+          - {frame: 149, value: 180, ease_out: linear}
+        scale:
+          keyframes:
+          - frame: 0
+            value: [0.82, 0.82]
+            ease_out:
+              spring: {stiffness: 140, damping: 12, mass: 1.0}
+          - frame: 40
+            value: [1.05, 1.05]
+            ease_out:
+              cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+          - frame: 149
+            value: [1.0, 1.0]
+            ease_out: linear
+    - id: core
+      range: [0, 150]
+      pos: [0, 0]
+      anchor: [12, 12]
+      dim: [24, 24]
+      shape:
+        type: polygon
+        points:
+        - [12, 0]
+        - [24, 12]
+        - [12, 24]
+        - [0, 12]
+      fill: '#7fe7ff'
+      blend: screen
+      track:
+        rotation:
+          keyframes:
+          - frame: 0
+            value: 0
+            ease_out:
+              spring: {stiffness: 220, damping: 12, mass: 1.0}
+          - {frame: 149, value: 360, ease_out: linear}
+        scale:
+          keyframes:
+          - frame: 0
+            value: [0.45, 0.45]
+            ease_out:
+              spring: {stiffness: 260, damping: 10, mass: 1.0}
+          - frame: 26
+            value: [1.32, 1.32]
+            ease_out:
+              cubic_bezier: [0.22, 0.61, 0.36, 1.0]
+          - frame: 75
+            value: [1.0, 1.0]
+            ease_out: linear
+    - id: orbit
+      range: [0, 150]
+      anchor: [3, 3]
+      dim: [6, 6]
+      shape: circle
+      fill: '#ffd166'
+      blend: screen
+      track:
+        pos:
+          keyframes:
+          - frame: 0
+            value: [30, 0]
+            ease_out:
+              cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+          - frame: 37
+            value: [0, 30]
+            ease_out:
+              cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+          - frame: 75
+            value: [-30, 0]
+            ease_out:
+              cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+          - frame: 112
+            value: [0, -30]
+            ease_out:
+              cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+          - frame: 149
+            value: [30, 0]
+            ease_out: linear
+elements:
+- id: bg_top
+  range: [0, 150]
+  pos: [0, 0]
+  dim: [512, 96]
+  fill: '#08101f'
+- id: bg_bottom
+  range: [0, 150]
+  pos: [0, 196]
+  dim: [512, 92]
+  fill: '#091322'
+- id: bg_side_l
+  range: [0, 150]
+  pos: [0, 96]
+  dim: [56, 100]
+  fill: '#050a14'
+- id: bg_side_r
+  range: [0, 150]
+  pos: [456, 96]
+  dim: [56, 100]
+  fill: '#050a14'
+- id: horizon_line
+  range: [0, 150]
+  dim: [360, 2]
+  fill: '#1b3d6e'
+  track:
+    pos:
+      keyframes:
+      - frame: 0
+        value: [-280, 198]
+        ease_out:
+          cubic_bezier: [0.16, 1.0, 0.3, 1.0]
+      - frame: 70
+        value: [40, 198]
+        ease_out: linear
+      - frame: 149
+        value: [40, 198]
+        ease_out: linear
+- id: panel_left
+  range: [0, 150]
+  dim: [180, 144]
+  corner_radius: 28
+  fill: '#102245'
+  opacity: 0.94
+  track:
+    pos:
+      keyframes:
+      - frame: 0
+        value: [-200, 84]
+        ease_out:
+          cubic_bezier: [0.16, 1.0, 0.3, 1.0]
+      - frame: 48
+        value: [24, 74]
+        ease_out:
+          cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+      - frame: 149
+        value: [36, 80]
+        ease_out: linear
+  rotation:
+    keyframes:
+    - frame: 0
+      value: -10
+      ease_out:
+        spring: {stiffness: 140, damping: 14, mass: 1.0}
+    - frame: 52
+      value: 0
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - {frame: 149, value: 3, ease_out: linear}
+- id: panel_right
+  range: [0, 150]
+  dim: [192, 152]
+  shape: {type: rect, corner_radius: 32}
+  fill: '#1d1b48'
+  opacity: 0.9
+  track:
+    pos:
+      keyframes:
+      - frame: 0
+        value: [530, 56]
+        ease_out:
+          cubic_bezier: [0.16, 1.0, 0.3, 1.0]
+      - frame: 52
+        value: [312, 66]
+        ease_out:
+          cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+      - frame: 149
+        value: [300, 74]
+        ease_out: linear
+  rotation:
+    keyframes:
+    - frame: 0
+      value: 12
+      ease_out:
+        spring: {stiffness: 140, damping: 14, mass: 1.0}
+    - frame: 55
+      value: 0
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - {frame: 149, value: -3, ease_out: linear}
+- id: panel_inset
+  range: [0, 150]
+  dim: [148, 106]
+  corner_radius: 22
+  fill: '#142b52'
+  opacity: 0.8
+  track:
+    pos:
+      keyframes:
+      - frame: 0
+        value: [184, 196]
+        ease_out:
+          spring: {stiffness: 120, damping: 13, mass: 1.0}
+      - frame: 60
+        value: [190, 160]
+        ease_out:
+          cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+      - frame: 149
+        value: [198, 166]
+        ease_out: linear
+- id: glass_multiply
+  range: [0, 150]
+  pos: [258, 140]
+  anchor: [110, 84]
+  dim: [220, 168]
+  shape: {type: rect, corner_radius: 40}
+  fill: '#3a5be0'
+  blend: multiply
+  opacity: 0.72
+  rotation:
+    keyframes:
+    - frame: 0
+      value: -24
+      ease_out:
+        spring: {stiffness: 130, damping: 14, mass: 1.0}
+    - frame: 75
+      value: 6
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - {frame: 149, value: 22, ease_out: linear}
+  scale:
+    keyframes:
+    - frame: 0
+      value: [0.86, 0.86]
+      ease_out:
+        spring: {stiffness: 150, damping: 12, mass: 1.0}
+    - frame: 60
+      value: [1.04, 1.04]
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - frame: 149
+      value: [1.0, 1.0]
+      ease_out: linear
+- id: glass_screen
+  range: [0, 150]
+  pos: [246, 150]
+  anchor: [98, 78]
+  dim: [196, 156]
+  corner_radius: 34
+  fill: '#ff3d7f'
+  blend: screen
+  opacity: 0.42
+  rotation:
+    keyframes:
+    - frame: 0
+      value: 20
+      ease_out:
+        spring: {stiffness: 150, damping: 13, mass: 1.0}
+    - frame: 82
+      value: -8
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - {frame: 149, value: -22, ease_out: linear}
+  scale:
+    keyframes:
+    - frame: 0
+      value: [0.9, 0.9]
+      ease_out:
+        spring: {stiffness: 170, damping: 11, mass: 1.0}
+    - frame: 50
+      value: [1.05, 1.05]
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - frame: 149
+      value: [1.0, 1.0]
+      ease_out: linear
+- id: iris
+  range: [0, 150]
+  pos: [96, 64]
+  dim: [320, 164]
+  corner_radius: 46
+  fill: '#ffffff'
+  opacity: 0.055
+- id: light_wash
+  range: [0, 150]
+  dim: [88, 184]
+  corner_radius: 20
+  fill: '#58d6ff'
+  blend: screen
+  opacity: 0.5
+  mask: {target: iris, mode: luma}
+  track:
+    pos:
+      keyframes:
+      - frame: 0
+        value: [-160, 74]
+        ease_out:
+          cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+      - frame: 75
+        value: [230, 62]
+        ease_out:
+          cubic_bezier: [0.2, 0.7, 0.3, 1.0]
+      - frame: 149
+        value: [520, 72]
+        ease_out: linear
+- id: core_rig
+  range: [0, 150]
+  pos: [256, 138]
+  dim: [0, 0]
+  fill: '#000000'
+  rotation:
+    keyframes:
+    - frame: 0
+      value: -24
+      ease_out:
+        cubic_bezier: [0.16, 1.0, 0.3, 1.0]
+    - frame: 44
+      value: 12
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - frame: 92
+      value: 128
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - {frame: 149, value: 360, ease_out: linear}
+- id: arm
+  parent: core_rig
+  range: [0, 150]
+  pos: [0, -40]
+  anchor: [46, 8]
+  dim: [92, 16]
+  corner_radius: 8
+  fill: '#ffb347'
+  blend: screen
+  opacity: 0.92
+  rotation:
+    keyframes:
+    - frame: 0
+      value: -20
+      ease_out:
+        spring: {stiffness: 170, damping: 13, mass: 1.0}
+    - frame: 70
+      value: 16
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - frame: 120
+      value: -8
+      ease_out:
+        spring: {stiffness: 260, damping: 18, mass: 1.0}
+    - {frame: 149, value: 0, ease_out: linear}
+  scale:
+    keyframes:
+    - frame: 0
+      value: [0.55, 0.55]
+      ease_out:
+        spring: {stiffness: 200, damping: 12, mass: 1.0}
+    - frame: 28
+      value: [1.08, 1.08]
+      ease_out:
+        cubic_bezier: [0.34, 1.56, 0.64, 1.0]
+    - frame: 75
+      value: [1.0, 1.0]
+      ease_out: linear
+    - frame: 149
+      value: [1.02, 1.02]
+      ease_out: linear
+- id: gem
+  parent: arm
+  range: [0, 150]
+  pos: [92, 8]
+  anchor: [10, 10]
+  dim: [20, 20]
+  shape:
+    type: polygon
+    points:
+    - [10, 0]
+    - [20, 10]
+    - [10, 20]
+    - [0, 10]
+  fill: '#7fe7ff'
+  blend: screen
+  track:
+    rotation:
+      keyframes:
+      - frame: 0
+        value: 0
+        ease_out:
+          spring: {stiffness: 220, damping: 12, mass: 1.0}
+      - frame: 75
+        value: 180
+        ease_out:
+          cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+      - {frame: 149, value: 360, ease_out: linear}
+    scale:
+      keyframes:
+      - frame: 0
+        value: [0.4, 0.4]
+        ease_out:
+          spring: {stiffness: 280, damping: 10.5, mass: 1.0}
+      - frame: 22
+        value: [1.45, 1.45]
+        ease_out:
+          cubic_bezier: [0.22, 0.61, 0.36, 1.0]
+      - frame: 80
+        value: [1.0, 1.0]
+        ease_out: linear
+      - frame: 149
+        value: [0.9, 0.9]
+        ease_out: linear
+    opacity:
+      keyframes:
+      - frame: 0
+        value: 0.2
+        ease_out:
+          cubic_bezier: [0.33, 1.0, 0.68, 1.0]
+      - {frame: 18, value: 1.0, ease_out: hold}
+      - frame: 140
+        value: 1.0
+        ease_out:
+          cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+      - {frame: 149, value: 0.35, ease_out: linear}
+- id: beacon_l
+  use_comp: beacon
+  range: [0, 150]
+  pos:
+    keyframes:
+    - frame: 0
+      value: [92, 90]
+      ease_out:
+        spring: {stiffness: 120, damping: 14, mass: 1.0}
+    - frame: 70
+      value: [108, 84]
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - frame: 149
+      value: [98, 94]
+      ease_out: linear
+  time_offset: -12
+  speed: 1/1
+  param_overrides:
+    core:
+      fill: '#7fe7ff'
+      shape: {type: rect, corner_radius: 6}
+    halo: {fill: '#1b4fd8', opacity: 0.34}
+    orbit: {fill: '#ffd166'}
+- id: beacon_r
+  use_comp: beacon
+  range: [0, 150]
+  pos:
+    keyframes:
+    - frame: 0
+      value: [420, 96]
+      ease_out:
+        spring: {stiffness: 120, damping: 14, mass: 1.0}
+    - frame: 80
+      value: [406, 86]
+      ease_out:
+        cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+    - frame: 149
+      value: [416, 98]
+      ease_out: linear
+  time_offset: 16
+  speed: 1/2
+  param_overrides:
+    core:
+      fill: '#ff5e9c'
+      shape: circle
+      dim: [28, 28]
+      anchor: [14, 14]
+    halo: {fill: '#5b2bd7', opacity: 0.28}
+    orbit: {fill: '#7fe7ff'}
+- id: sparks
+  range: [0, 150]
+  pos: [256, 112]
+  dim: [3, 3]
+  fill: '#ffd166'
+  simulation:
+    type: particle_emitter
+    seed: 1337
+    spawn_rate: 2.2
+    lifetime: 30
+    pos: [256, 108]
+    spread: 95
+    speed: 155
+    gravity: [0, 200]
+    dim: [3, 3]
+    fill_over_life: ['#fff3b0', '#ffd166', '#ff3b6b', '#7fe7ff']
+    restitution: 0.58
+- id: confetti
+  range: [0, 150]
+  pos: [256, 80]
+  dim: [4, 4]
+  fill: '#7fe7ff'
+  simulation:
+    type: particle_emitter
+    seed: 424242
+    spawn_rate: 0.8
+    lifetime: 46
+    pos: [256, 84]
+    spread: 160
+    speed: 120
+    gravity: [0, 130]
+    dim: [4, 4]
+    fill_over_life: ['#7fe7ff', '#ff5e9c', '#ffd166']
+    restitution: 0.48
+audio:
+- range: [0, 150]
+  source: {type: sine, freq_hz: 55}
+  gain: 0.09
+  pan: 0.0
+  fade_in_frames: 12
+  fade_out_frames: 30
+- range: [0, 150]
+  source: {type: sine, freq_hz: 110}
+  gain: 0.055
+  pan: -0.25
+  fade_in_frames: 18
+  fade_out_frames: 32
+- range: [0, 150]
+  source: {type: sine, freq_hz: 164.81}
+  gain: 0.045
+  pan: 0.25
+  fade_in_frames: 24
+  fade_out_frames: 36
+- range: [0, 150]
+  source: {type: sine, freq_hz: 220}
+  gain: 0.035
+  pan: 0.0
+  fade_in_frames: 30
+  fade_out_frames: 40
+- range: [40, 150]
+  source: {type: sine, freq_hz: 329.63}
+  gain: 0.03
+  pan: -0.35
+  fade_in_frames: 20
+  fade_out_frames: 35
+- range: [0, 28]
+  source: {type: sine, freq_hz: 440}
+  gain: 0.06
+  pan: -0.5
+  fade_in_frames: 2
+  fade_out_frames: 10
+- range: [18, 46]
+  source: {type: sine, freq_hz: 554.37}
+  gain: 0.055
+  pan: 0.45
+  fade_in_frames: 2
+  fade_out_frames: 10
+- range: [36, 64]
+  source: {type: sine, freq_hz: 659.25}
+  gain: 0.055
+  pan: -0.35
+  fade_in_frames: 2
+  fade_out_frames: 10
+- range: [54, 82]
+  source: {type: sine, freq_hz: 880}
+  gain: 0.06
+  pan: 0.35
+  fade_in_frames: 2
+  fade_out_frames: 10
+- range: [68, 96]
+  source: {type: sine, freq_hz: 1108.73}
+  gain: 0.05
+  pan: -0.5
+  fade_in_frames: 2
+  fade_out_frames: 12
+- range: [88, 116]
+  source: {type: sine, freq_hz: 739.99}
+  gain: 0.05
+  pan: 0.4
+  fade_in_frames: 2
+  fade_out_frames: 12
+- range: [108, 136]
+  source: {type: sine, freq_hz: 880}
+  gain: 0.05
+  pan: -0.3
+  fade_in_frames: 2
+  fade_out_frames: 12
+- range: [126, 150]
+  source: {type: sine, freq_hz: 1108.73}
+  gain: 0.055
+  pan: 0.35
+  fade_in_frames: 3
+  fade_out_frames: 16
+- range: [72, 112]
+  source: {type: sine, freq_hz: 329.63}
+  gain: 0.04
+  pan: -0.2
+  fade_in_frames: 4
+  fade_out_frames: 24
+- range: [72, 112]
+  source: {type: sine, freq_hz: 493.88}
+  gain: 0.035
+  pan: 0.2
+  fade_in_frames: 4
+  fade_out_frames: 24
+- range: [72, 112]
+  source: {type: sine, freq_hz: 659.25}
+  gain: 0.03
+  pan: 0.0
+  fade_in_frames: 4
+  fade_out_frames: 24
+- range: [42, 77]
+  source: {type: noise, seed: 20261227}
+  gain: 0.055
+  pan: -0.15
+  fade_in_frames: 30
+  fade_out_frames: 5
+- range: [74, 112]
+  source: {type: noise, seed: 871231}
+  gain: 0.045
+  pan: 0.25
+  fade_in_frames: 3
+  fade_out_frames: 24

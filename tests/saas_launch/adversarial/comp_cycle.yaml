@@ -1,0 +1,11 @@
+# Adversarial: recursive pre-comp reference cycle a -> b -> a.
+canvas: {width: 64, height: 64, fps: 30/1, frames: 10, background: "#000000"}
+compositions:
+  a:
+    elements:
+      - {id: a_inner, use_comp: b, range: [0, 10], pos: [0, 0]}
+  b:
+    elements:
+      - {id: b_inner, use_comp: a, range: [0, 10], pos: [0, 0]}
+elements:
+  - {id: root, use_comp: a, range: [0, 10], pos: [0, 0]}

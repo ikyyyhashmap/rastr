@@ -1,0 +1,30 @@
+# Animation example using integer frame ranges and rational frame rate.
+# Schema is not yet implemented; keys document intended authoring shape.
+version: 0
+name: animation
+output:
+  width: 320
+  height: 180
+  fps: 24/1
+  frames: 48
+scene:
+  camera:
+    position: [0, 1, 6]
+    target: [0, 0, 0]
+  objects:
+    - type: sphere
+      center: [0, 0, 0]
+      radius: 1
+      material:
+        color: [0.2, 0.4, 0.9]
+      animation:
+        - property: center[1]
+          keyframes:
+            - frame: 0
+              value: 0
+            - frame: 47
+              value: 2
+  lights:
+    - type: directional
+      direction: [-1, -1, -1]
+      intensity: 3

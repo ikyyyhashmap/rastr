@@ -1,0 +1,4 @@
+# Adversarial: zero rational FPS denominator.
+canvas: {width: 64, height: 64, fps: "30/0", frames: 10, background: "#000000"}
+elements:
+  - {id: box, range: [0, 10], pos: [0, 0], dim: [16, 16], fill: "#ffffff"}

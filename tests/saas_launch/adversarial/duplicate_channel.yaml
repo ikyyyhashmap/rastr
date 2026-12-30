@@ -1,0 +1,14 @@
+# Adversarial: `rotation` and `track.rotation` supplied for one element.
+canvas: {width: 64, height: 64, fps: 30/1, frames: 10, background: "#000000"}
+elements:
+  - id: dup
+    range: [0, 10]
+    pos: [8, 8]
+    dim: [16, 16]
+    fill: "#ffffff"
+    rotation: 15
+    track:
+      rotation:
+        keyframes:
+          - {frame: 0, value: 0, ease_out: linear}
+          - {frame: 9, value: 90, ease_out: linear}

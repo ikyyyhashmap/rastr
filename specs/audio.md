@@ -1,0 +1,83 @@
+# rastr Audio Specification (v0.1)
+
+`rastr-audio` is a deterministic, sample-accurate audio track compiler locked to
+rastr's rational integer frame clock. The audio executor is dumb; all
+synthesis, envelopes, gain, pan, mixing, and clamping happen in the compiler.
+
+## Drift-free sample clock
+
+- `AudioFormat { sample_rate: u32 (default 48_000), channels: u16 (default 2) }`.
+- Boundary formula with `u128` intermediates and truncating integer division:
+  - `start = (frame_index * fps_den * sample_rate) / fps_num`
+  - `end   = ((frame_index + 1) * fps_den * sample_rate) / fps_num`
+- `total_samples(frame_count, fps_num, fps_den, sample_rate)` uses the same
+  boundary at `frame_count`; adjacent frame boundaries are identical so summed
+  per-frame lengths equal `total_samples` exactly (zero cumulative drift, e.g.
+  `30000/1001 @ 48000` over 10,000 frames = 16,016,000 samples).
+
+## Declarative clips (`AudioClip` / YAML `AudioClipSpec`)
+
+```yaml
+audio:
+  - range: [0, 90]              # half-open video frame range
+    source:
+      type: sine                # sine | noise | wav_file
+      freq_hz: 220
+    gain: 0.08                  # >= 0, default 1.0
+    pan: 0.0                    # -1..1, default 0.0
+    fade_in_frames: 8
+    fade_out_frames: 18
+  - range: [6, 84]
+    source:
+      type: noise
+      seed: 20261227
+    gain: 0.04
+    pan: -0.25
+    fade_in_frames: 12
+    fade_out_frames: 20
+```
+
+- `sine`: deterministic phase from the absolute integer sample index
+  `s / sample_rate` using pure-arithmetic Taylor sin/cos (no platform libm, no
+  cumulative phase drift).
+- `noise`: `SplitMix64` seeded strictly from YAML `seed` (zero OS entropy).
+- `wav_file`: minimal RIFF/WAVE parser accepting PCM16 (tag 1) and IEEE F32
+  (tag 3) only; other formats, malformed chunks, non-finite F32 samples, and
+  format mismatches against the output `AudioFormat` are explicit errors.
+- Fades are linear and sample-accurate on exact clock boundaries: first sample
+  of a fade-in is exactly `0.0`, last sample of a fade-out is exactly `0.0`.
+- Mono sources use constant-power stereo pan; stereo WAV sources use linear
+  balance.
+- `mix_tracks` sums active clips in declaration order into a flat interleaved
+  buffer, clamps every sample to `[-1.0, 1.0]`, and rejects any non-finite
+  mixed sample.
+
+## WAV writer
+
+`encode_wav_pcm16(samples, format)` validates `samples.len() % channels == 0`,
+clamps to `[-1.0, 1.0]`, maps symmetrically via `round(sample * 32767)` to
+little-endian `i16`, and writes the canonical 44-byte RIFF/WAVE header plus
+PCM16 data (`44 + samples.len() * 2` bytes).
+
+## CLI integration
+
+- `SceneSpec.audio: Vec<AudioClipSpec>` is optional and backward compatible.
+- `rastr compile <scene.yaml> --out-dir <dir> --render` writes
+  `<out-dir>/audio.wav` when `scene.audio` is non-empty.
+- `--stitch <output.mp4>` detects `<out-dir>/audio.wav` and invokes ffmpeg with
+  `-i <out-dir>/audio.wav -c:a aac -shortest`, producing an MP4 with both video
+  and sample-locked AAC audio.
+
+
+## Audio effects (`rastr-audio::fx`)
+
+Per-clip `fx:` chains and the scene master `fx:` chain (aliases `audio_fx`,
+`master_fx`) apply deterministic effects in declaration order:
+
+- `LowPass { cutoff_hz, q }` / `HighPass { cutoff_hz, q }`: pure-Rust RBJ biquad
+  filters using deterministic sin/cos, validated against Nyquist.
+- `SoftLimiter { threshold, ceiling }`: smooth rational soft-knee limiter;
+  signals within `threshold` pass unchanged, output is bounded by `ceiling`.
+- `Echo { delay_frames, feedback, mix }`: delay converted to samples with the
+  exact rational clock; impulse peaks appear at exact multiples of the delay
+  with amplitude `mix * feedback^(k-1)`.

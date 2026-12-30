@@ -1,0 +1,141 @@
+# rastr v0.1 showcase scene:
+# - parent -> child -> grandchild rotating/orbiting rig with CubicBezier keyframes
+# - deterministic seeded particle emitter with gravity bounce
+# - overlapping rounded shapes with Multiply / Screen blend modes
+# - subtle BoxBlur + ColorGrade post-processing pass
+canvas:
+  width: 256
+  height: 256
+  fps: 30/1
+  frames: 90
+  background: "#0b1020"
+
+post_effects:
+  - type: box_blur
+    radius: 1
+  - type: color_grade
+    brightness: 0.02
+    contrast: 1.05
+    saturation: 1.08
+    gamma: 1.0
+
+elements:
+  # Rotating rig (dim 0 => group-only transform parent, draws no pixels).
+  - id: rig
+    range: [0, 90]
+    pos: [128, 128]
+    dim: [0, 0]
+    fill: "#000000"
+    rotation:
+      keyframes:
+        - frame: 0
+          value: 0
+          ease_out:
+            cubic_bezier: [0.42, 0.0, 0.58, 1.0]
+        - frame: 89
+          value: 360
+          ease_out: linear
+
+  # Child orbiting under the rig with Multiply blend + rounded corners.
+  - id: arm
+    parent: rig
+    range: [0, 90]
+    pos: [64, 0]
+    anchor: [8, 8]
+    dim: [16, 16]
+    shape:
+      type: rect
+      corner_radius: 4
+    fill: "#ffb347"
+    blend: multiply
+
+  # Grandchild orbiting under the arm with Screen blend.
+  - id: moon
+    parent: arm
+    range: [0, 90]
+    pos: [28, -6]
+    anchor: [4, 4]
+    dim: [8, 8]
+    shape: circle
+    fill: "#7fe7ff"
+    blend: screen
+
+  # Overlapping rounded shapes: Multiply + Screen over the canvas/rig.
+  - id: glass_multiply
+    range: [0, 90]
+    pos: [104, 112]
+    anchor: [44, 44]
+    dim: [88, 88]
+    shape:
+      type: rect
+      corner_radius: 22
+    fill: "#3b6cff"
+    blend: multiply
+    opacity: 0.85
+    rotation:
+      keyframes:
+        - frame: 0
+          value: -18
+          ease_out: linear
+        - frame: 89
+          value: 18
+          ease_out: linear
+
+  - id: glass_screen
+    range: [0, 90]
+    pos: [152, 144]
+    anchor: [44, 44]
+    dim: [88, 88]
+    shape:
+      type: rect
+      corner_radius: 16
+    fill: "#ff4f9a"
+    blend: screen
+    opacity: 0.75
+    rotation:
+      keyframes:
+        - frame: 0
+          value: 24
+          ease_out: linear
+        - frame: 89
+          value: -24
+          ease_out: linear
+
+  # Deterministic seeded particle emitter with gravity bounce.
+  - id: sparks
+    range: [0, 90]
+    pos: [128, 108]
+    dim: [3, 3]
+    fill: "#ffd166"
+    simulation:
+      type: particle_emitter
+      seed: 1337
+      spawn_rate: 1.25
+      lifetime: 26
+      pos: [128, 104]
+      spread: 75
+      speed: 85
+      gravity: [0, 140]
+      dim: [3, 3]
+      fill_over_life: ["#ffd166", "#ff3b6b"]
+      restitution: 0.62
+
+# Subtle audio track locked to the rational 30/1 frame clock:
+# a soft sine pad plus a seeded noise whoosh synced to the animation.
+audio:
+  - range: [0, 90]
+    source:
+      type: sine
+      freq_hz: 220
+    gain: 0.08
+    pan: 0.0
+    fade_in_frames: 8
+    fade_out_frames: 18
+  - range: [6, 84]
+    source:
+      type: noise
+      seed: 20261227
+    gain: 0.04
+    pan: -0.25
+    fade_in_frames: 12
+    fade_out_frames: 20

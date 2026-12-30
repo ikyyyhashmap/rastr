@@ -1,0 +1,17 @@
+[package]
+name = "rastr-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Deterministic sample-accurate audio compiler and WAV writer for rastr"
+
+[lints]
+workspace = true
+
+[dependencies]
+rastr-ir = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror = { workspace = true }

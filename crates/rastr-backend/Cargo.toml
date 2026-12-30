@@ -1,0 +1,15 @@
+[package]
+name = "rastr-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stateless CPU pixel/span executor for rastr Layer 0 IR"
+
+[lints]
+workspace = true
+
+[dependencies]
+rastr-ir = { workspace = true }
+thiserror = { workspace = true }

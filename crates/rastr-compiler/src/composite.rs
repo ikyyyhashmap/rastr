@@ -1,0 +1,1484 @@
+//! Software compositor: blend modes, premultiplied alpha, affine rasterization,
+//! vector shapes, masks, and deterministic layer/Canvas operations.
+//!
+//! Layers are rendered into a premultiplied RGBA buffer over their clipped
+//! destination bounding box using inverse mapping. Blending onto the opaque
+//! [`Canvas`] uses premultiplied source-over math and un-premultiplies/clamps
+//! only when final u8 bytes are produced.
+
+pub use crate::effects::BlendMode;
+use crate::effects::{EffectSpec, box_blur_premultiplied, grade_rgb_f64};
+use crate::keyframes::Track;
+use crate::spec::{CompileError, parse_color};
+use crate::transform::Affine2D;
+use rastr_ir::{Rational, Rgb};
+use serde::Deserialize;
+use serde::de::Deserializer;
+
+/// How an image is fitted into the element's `dim` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FitMode {
+    /// Preserve aspect ratio, fit fully inside the box (letterboxed).
+    #[default]
+    Contain,
+    /// Preserve aspect ratio, fill the box (cropped).
+    Cover,
+    /// Stretch to fill the box, possibly changing aspect ratio.
+    Stretch,
+}
+
+/// Optional stroke for SVG paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgStroke {
+    /// Stroke color.
+    pub color: Rgb,
+    /// Stroke width in element pixels.
+    pub width: f64,
+}
+
+/// Horizontal alignment for text layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    /// Align text to the left edge of the element box.
+    #[default]
+    Left,
+    /// Center text horizontally within the element box.
+    Center,
+    /// Align text to the right edge of the element box.
+    Right,
+}
+
+/// Vector shape primitive (plus first-class text, image, SVG, video, and 3D shapes).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeSpec {
+    /// Axis-aligned rectangle with optional rounded corners.
+    Rect {
+        /// Corner radius in pixels (`>= 0`).
+        corner_radius: f64,
+    },
+    /// Ellipse inscribed in the element's `dim` box.
+    Ellipse,
+    /// Circle with diameter `min(dim[0], dim[1])`, centered in the box.
+    Circle,
+    /// Polygon with explicit local-space points (origin at element top-left).
+    Polygon {
+        /// Polygon vertices; at least 3.
+        points: Vec<[f64; 2]>,
+    },
+    /// Declarative text layer rasterized into premultiplied RGBA.
+    Text {
+        /// UTF-8 text content (newlines start new lines).
+        content: String,
+        /// Optional path to a TrueType/OpenType font; `None` uses the
+        /// deterministic built-in bitmap font.
+        font_path: Option<String>,
+        /// Font size in pixels (`> 0`).
+        font_size: f64,
+        /// Text fill color.
+        color: Rgb,
+        /// Extra spacing between glyphs in pixels.
+        letter_spacing: f64,
+        /// Line spacing multiplier applied to `font_size` (`> 0`).
+        line_height: f64,
+        /// Horizontal alignment within the element `dim` box.
+        align: TextAlign,
+        /// Optional keyframed typewriter reveal progress in `[0, 1]`.
+        typewriter: Option<Track<f64>>,
+    },
+    /// Raster image asset (PNG/JPEG) decoded and fitted into the element box.
+    Image {
+        /// Path to the image asset (relative paths resolve from scene dir).
+        path: String,
+        /// How the image is fitted into `dim`.
+        fit: FitMode,
+    },
+    /// SVG path vector data with optional fill/stroke.
+    SvgPath {
+        /// SVG path command string (`M/L/H/V/C/Q/Z`, absolute/relative).
+        data: String,
+        /// Optional fill color (nonzero winding).
+        fill: Option<Rgb>,
+        /// Optional stroke color/width in element pixels.
+        stroke: Option<SvgStroke>,
+    },
+    /// Declarative 3D `.obj` model rendered through the software 3D pipeline.
+    Model3d {
+        /// Path to the `.obj` model (relative paths resolve from scene dir).
+        path: String,
+        /// Material and shading settings.
+        material: crate::scene3d::Material3d,
+    },
+    /// External video clip sampled by `ffmpeg` at the matching source frame.
+    Video {
+        /// Path to the video asset (relative paths resolve from scene dir).
+        path: String,
+        /// Source frame offset at the element's local range start.
+        start_frame: u64,
+        /// Rational playback speed multiplier (`num/den`).
+        speed: Rational,
+        /// Wrap frame indices modulo the clip frame count when true.
+        loop_clip: bool,
+    },
+}
+
+impl Default for ShapeSpec {
+    fn default() -> Self {
+        Self::Rect { corner_radius: 0.0 }
+    }
+}
+
+impl ShapeSpec {
+    /// Validates shape parameters.
+    pub fn validate(&self, id: &str) -> Result<(), CompileError> {
+        let err = |message: String| CompileError::InvalidShape {
+            id: id.to_string(),
+            message,
+        };
+        match self {
+            Self::Rect { corner_radius } => {
+                if !corner_radius.is_finite() || *corner_radius < 0.0 {
+                    return Err(err(format!(
+                        "corner_radius must be finite and >= 0, found {corner_radius}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Ellipse | Self::Circle => Ok(()),
+            Self::Polygon { points } => {
+                if points.len() < 3 {
+                    return Err(err(format!(
+                        "polygon requires at least 3 points, found {}",
+                        points.len()
+                    )));
+                }
+                for (index, point) in points.iter().enumerate() {
+                    if !point[0].is_finite() || !point[1].is_finite() {
+                        return Err(err(format!(
+                            "polygon point {index} must be finite, found {point:?}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::Text {
+                content,
+                font_path,
+                font_size,
+                color: _,
+                letter_spacing,
+                line_height,
+                align: _,
+                typewriter,
+            } => {
+                if content.is_empty() {
+                    return Err(err("text content must not be empty".to_string()));
+                }
+                if let Some(path) = font_path {
+                    if path.trim().is_empty() {
+                        return Err(err("text font_path must not be empty".to_string()));
+                    }
+                }
+                if !font_size.is_finite() || *font_size <= 0.0 {
+                    return Err(err(format!(
+                        "text font_size must be finite and > 0, found {font_size}"
+                    )));
+                }
+                if !letter_spacing.is_finite() {
+                    return Err(err(format!(
+                        "text letter_spacing must be finite, found {letter_spacing}"
+                    )));
+                }
+                if !line_height.is_finite() || *line_height <= 0.0 {
+                    return Err(err(format!(
+                        "text line_height must be finite and > 0, found {line_height}"
+                    )));
+                }
+                if let Some(track) = typewriter {
+                    for key in &track.keyframes {
+                        if !key.value.is_finite() || !(0.0..=1.0).contains(&key.value) {
+                            return Err(err(format!(
+                                "text typewriter progress must be within [0, 1], found {}",
+                                key.value
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Image { path, fit: _ } => {
+                if path.trim().is_empty() {
+                    return Err(err("image path must not be empty".to_string()));
+                }
+                Ok(())
+            }
+            Self::SvgPath { data, fill, stroke } => {
+                if data.trim().is_empty() {
+                    return Err(err("svg_path data must not be empty".to_string()));
+                }
+                if fill.is_none() && stroke.is_none() {
+                    return Err(err(
+                        "svg_path requires at least one of `fill` or `stroke`".to_string()
+                    ));
+                }
+                if let Some(stroke) = stroke {
+                    if !stroke.width.is_finite() || stroke.width < 0.0 {
+                        return Err(err(format!(
+                            "svg_path stroke width must be finite and >= 0, found {}",
+                            stroke.width
+                        )));
+                    }
+                }
+                crate::assets::parse_svg_path(data)
+                    .map_err(|message| err(format!("invalid SVG path: {message}")))?;
+                Ok(())
+            }
+            Self::Model3d { path, material } => {
+                if path.trim().is_empty() {
+                    return Err(err("model3d path must not be empty".to_string()));
+                }
+                if !material.shininess.is_finite() || material.shininess <= 0.0 {
+                    return Err(err(format!(
+                        "model3d shininess must be finite and > 0, found {}",
+                        material.shininess
+                    )));
+                }
+                Ok(())
+            }
+            Self::Video {
+                path,
+                start_frame: _,
+                speed,
+                loop_clip: _,
+            } => {
+                if path.trim().is_empty() {
+                    return Err(err("video path must not be empty".to_string()));
+                }
+                if speed.num == 0 || speed.den == 0 {
+                    return Err(err(format!(
+                        "video speed must be a non-zero rational, found {}/{}",
+                        speed.num, speed.den
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns true when the shape can use the axis-aligned `BlitRect` fast
+    /// path (plain rectangle, no rounded corners).
+    #[must_use]
+    pub fn is_fast_rect(&self) -> bool {
+        matches!(self, Self::Rect { corner_radius } if corner_radius.abs() < 1e-12)
+    }
+
+    /// Returns true when this shape is a rectangle (possibly rounded).
+    #[must_use]
+    pub fn is_rect(&self) -> bool {
+        matches!(self, Self::Rect { .. })
+    }
+}
+
+impl<'de> Deserialize<'de> for ShapeSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+        parse_shape(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_shape(value: &serde_yaml_ng::Value) -> Result<ShapeSpec, String> {
+    if let Some(name) = value.as_str() {
+        return match name {
+            "rect" => Ok(ShapeSpec::Rect { corner_radius: 0.0 }),
+            "ellipse" => Ok(ShapeSpec::Ellipse),
+            "circle" => Ok(ShapeSpec::Circle),
+            other => Err(format!(
+                "unknown shape `{other}`; expected rect, ellipse, circle, or polygon"
+            )),
+        };
+    }
+    let map = value
+        .as_mapping()
+        .ok_or_else(|| "shape must be a string or mapping".to_string())?;
+    let type_name = map
+        .get(serde_yaml_ng::Value::String("type".to_string()))
+        .and_then(serde_yaml_ng::Value::as_str);
+    if let Some(type_name) = type_name {
+        match type_name {
+            "rect" => {
+                reject_unknown_keys(map, &["type", "corner_radius"])?;
+                let corner_radius = map
+                    .get(serde_yaml_ng::Value::String("corner_radius".to_string()))
+                    .and_then(serde_yaml_ng::Value::as_f64)
+                    .unwrap_or(0.0);
+                Ok(ShapeSpec::Rect { corner_radius })
+            }
+            "ellipse" => {
+                reject_unknown_keys(map, &["type"])?;
+                Ok(ShapeSpec::Ellipse)
+            }
+            "circle" => {
+                reject_unknown_keys(map, &["type"])?;
+                Ok(ShapeSpec::Circle)
+            }
+            "polygon" => {
+                reject_unknown_keys(map, &["type", "points"])?;
+                let points_value = map
+                    .get(serde_yaml_ng::Value::String("points".to_string()))
+                    .ok_or_else(|| "polygon requires `points`".to_string())?;
+                let points = parse_points(points_value)?;
+                Ok(ShapeSpec::Polygon { points })
+            }
+            "text" => parse_text_shape(map),
+            "image" => parse_image_shape(map),
+            "svg_path" => parse_svg_path_shape(map),
+            "video" => parse_video_shape(map),
+            "model3d" => parse_model3d_shape(map),
+            other => Err(format!(
+                "unknown shape type `{other}`; expected rect, ellipse, circle, polygon, text, image, svg_path, video, or model3d"
+            )),
+        }
+    } else {
+        reject_unknown_keys(map, &["corner_radius"])?;
+        let corner_radius = map
+            .get(serde_yaml_ng::Value::String("corner_radius".to_string()))
+            .and_then(serde_yaml_ng::Value::as_f64)
+            .unwrap_or(0.0);
+        Ok(ShapeSpec::Rect { corner_radius })
+    }
+}
+
+fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "type",
+            "content",
+            "font_path",
+            "font_size",
+            "color",
+            "letter_spacing",
+            "line_height",
+            "align",
+            "typewriter",
+        ],
+    )?;
+    let content = map
+        .get(serde_yaml_ng::Value::String("content".to_string()))
+        .ok_or_else(|| "text shape requires `content`".to_string())?
+        .as_str()
+        .ok_or_else(|| "text `content` must be a string".to_string())?
+        .to_string();
+    let font_path = match map.get(serde_yaml_ng::Value::String("font_path".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "text `font_path` must be a string or null".to_string())?
+                .to_string(),
+        ),
+    };
+    let parse_optional_number = |key: &str, default: f64| -> Result<f64, String> {
+        match map.get(serde_yaml_ng::Value::String(key.to_string())) {
+            None => Ok(default),
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| format!("text `{key}` must be a number")),
+        }
+    };
+    let font_size = parse_optional_number("font_size", 32.0)?;
+    let letter_spacing = parse_optional_number("letter_spacing", 0.0)?;
+    let line_height = parse_optional_number("line_height", 1.2)?;
+    let color = match map.get(serde_yaml_ng::Value::String("color".to_string())) {
+        None => Rgb([255, 255, 255]),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "text `color` must be a `#rrggbb` string".to_string())?;
+            parse_color("text.color", text).map_err(|error| error.to_string())?
+        }
+    };
+    let align = match map.get(serde_yaml_ng::Value::String("align".to_string())) {
+        None => TextAlign::Left,
+        Some(value) => {
+            let name = value
+                .as_str()
+                .ok_or_else(|| "text `align` must be a string".to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            match name.as_str() {
+                "left" => TextAlign::Left,
+                "center" => TextAlign::Center,
+                "right" => TextAlign::Right,
+                other => {
+                    return Err(format!(
+                        "unknown text align `{other}`; expected left, center, or right"
+                    ));
+                }
+            }
+        }
+    };
+    let typewriter = match map.get(serde_yaml_ng::Value::String("typewriter".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(
+            serde_yaml_ng::from_value::<Track<f64>>(value.clone())
+                .map_err(|error| format!("invalid text `typewriter` track: {error}"))?,
+        ),
+    };
+    Ok(ShapeSpec::Text {
+        content,
+        font_path,
+        font_size,
+        color,
+        letter_spacing,
+        line_height,
+        align,
+        typewriter,
+    })
+}
+
+fn parse_fit_mode(name: &str) -> Result<FitMode, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "contain" => Ok(FitMode::Contain),
+        "cover" => Ok(FitMode::Cover),
+        "stretch" => Ok(FitMode::Stretch),
+        other => Err(format!(
+            "unknown image fit `{other}`; expected contain, cover, or stretch"
+        )),
+    }
+}
+
+fn parse_image_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(map, &["type", "path", "fit"])?;
+    let path = map
+        .get(serde_yaml_ng::Value::String("path".to_string()))
+        .ok_or_else(|| "image shape requires `path`".to_string())?
+        .as_str()
+        .ok_or_else(|| "image `path` must be a string".to_string())?
+        .to_string();
+    let fit = match map.get(serde_yaml_ng::Value::String("fit".to_string())) {
+        None => FitMode::Contain,
+        Some(value) => parse_fit_mode(
+            value
+                .as_str()
+                .ok_or_else(|| "image `fit` must be a string".to_string())?,
+        )?,
+    };
+    Ok(ShapeSpec::Image { path, fit })
+}
+
+fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(map, &["type", "data", "fill", "stroke"])?;
+    let data = map
+        .get(serde_yaml_ng::Value::String("data".to_string()))
+        .ok_or_else(|| "svg_path shape requires `data`".to_string())?
+        .as_str()
+        .ok_or_else(|| "svg_path `data` must be a string".to_string())?
+        .to_string();
+    let fill = match map.get(serde_yaml_ng::Value::String("fill".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "svg_path `fill` must be a `#rrggbb` string".to_string())?;
+            Some(parse_color("shape.svg_path.fill", text).map_err(|e| e.to_string())?)
+        }
+    };
+    let stroke = match map.get(serde_yaml_ng::Value::String("stroke".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => {
+            let stroke_map = value
+                .as_mapping()
+                .ok_or_else(|| "svg_path `stroke` must be a mapping".to_string())?;
+            reject_unknown_keys(stroke_map, &["color", "width"])?;
+            let color_text = stroke_map
+                .get(serde_yaml_ng::Value::String("color".to_string()))
+                .and_then(serde_yaml_ng::Value::as_str)
+                .ok_or_else(|| "svg_path stroke requires string `color`".to_string())?;
+            let color = parse_color("shape.svg_path.stroke.color", color_text)
+                .map_err(|e| e.to_string())?;
+            let width = match stroke_map.get(serde_yaml_ng::Value::String("width".to_string())) {
+                None => 1.0,
+                Some(value) => value
+                    .as_f64()
+                    .ok_or_else(|| "svg_path stroke `width` must be a number".to_string())?,
+            };
+            Some(SvgStroke { color, width })
+        }
+    };
+    Ok(ShapeSpec::SvgPath { data, fill, stroke })
+}
+
+fn parse_model3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(map, &["type", "path", "material"])?;
+    let path = map
+        .get(serde_yaml_ng::Value::String("path".to_string()))
+        .ok_or_else(|| "model3d shape requires `path`".to_string())?
+        .as_str()
+        .ok_or_else(|| "model3d `path` must be a string".to_string())?
+        .to_string();
+    let material_value = map
+        .get(serde_yaml_ng::Value::String("material".to_string()))
+        .ok_or_else(|| "model3d shape requires `material`".to_string())?;
+    let material = crate::scene3d::parse_material3d(material_value)?;
+    Ok(ShapeSpec::Model3d { path, material })
+}
+
+fn parse_video_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(map, &["type", "path", "start_frame", "speed", "loop_clip"])?;
+    let path = map
+        .get(serde_yaml_ng::Value::String("path".to_string()))
+        .ok_or_else(|| "video shape requires `path`".to_string())?
+        .as_str()
+        .ok_or_else(|| "video `path` must be a string".to_string())?
+        .to_string();
+    let start_frame = match map.get(serde_yaml_ng::Value::String("start_frame".to_string())) {
+        None => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "video `start_frame` must be a non-negative integer".to_string())?,
+    };
+    let speed = match map.get(serde_yaml_ng::Value::String("speed".to_string())) {
+        None => Rational { num: 1, den: 1 },
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "video `speed` must be a rational string like `1/1`".to_string())?;
+            let Some((num_text, den_text)) = text.split_once('/') else {
+                return Err(format!("video speed `{text}` must be `<num>/<den>`"));
+            };
+            let num: u32 = num_text
+                .parse()
+                .map_err(|_| format!("video speed numerator `{num_text}` is not a u32"))?;
+            let den: u32 = den_text
+                .parse()
+                .map_err(|_| format!("video speed denominator `{den_text}` is not a u32"))?;
+            if num == 0 || den == 0 {
+                return Err("video speed numerator and denominator must be non-zero".to_string());
+            }
+            Rational { num, den }
+        }
+    };
+    let loop_clip = match map.get(serde_yaml_ng::Value::String("loop_clip".to_string())) {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "video `loop_clip` must be a boolean".to_string())?,
+    };
+    Ok(ShapeSpec::Video {
+        path,
+        start_frame,
+        speed,
+        loop_clip,
+    })
+}
+
+fn parse_points(value: &serde_yaml_ng::Value) -> Result<Vec<[f64; 2]>, String> {
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| "polygon `points` must be a sequence of [x, y] pairs".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = item
+            .as_sequence()
+            .ok_or_else(|| "polygon point must be a [x, y] pair".to_string())?;
+        if pair.len() != 2 {
+            return Err("polygon point must have exactly 2 coordinates".to_string());
+        }
+        let x = pair[0]
+            .as_f64()
+            .ok_or_else(|| "polygon x must be a number".to_string())?;
+        let y = pair[1]
+            .as_f64()
+            .ok_or_else(|| "polygon y must be a number".to_string())?;
+        out.push([x, y]);
+    }
+    Ok(out)
+}
+
+fn reject_unknown_keys(map: &serde_yaml_ng::Mapping, allowed: &[&str]) -> Result<(), String> {
+    for key in map.keys() {
+        let Some(name) = key.as_str() else {
+            return Err("shape keys must be strings".to_string());
+        };
+        if !allowed.contains(&name) {
+            return Err(format!(
+                "unknown shape field `{name}`; expected one of: {}",
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Mask / track-matte mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    /// Use target shape coverage as alpha.
+    Alpha,
+    /// Invert target shape coverage (`1 - alpha`).
+    InvertedAlpha,
+    /// Multiply coverage by target luminance.
+    Luma,
+}
+
+/// Mask / track-matte declaration.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskSpec {
+    /// Target element id whose shape/color drives the mask.
+    pub target: String,
+    /// Mask mode.
+    pub mode: MaskMode,
+}
+
+/// Rasterizer sampling mode for transformed shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingMode {
+    /// 2x2 subpixel coverage sampling (anti-aliased).
+    #[default]
+    Bilinear,
+    /// Single center-sample per pixel (nearest neighbor).
+    Nearest,
+}
+
+/// A sampling target for a mask at a single pixel.
+#[derive(Debug, Clone, Copy)]
+pub struct MaskSampler<'a> {
+    /// Target shape.
+    pub shape: &'a ShapeSpec,
+    /// Target world transform.
+    pub world: Affine2D,
+    /// Target dimension.
+    pub dim: [f64; 2],
+    /// Target fill color (used for Luma masks).
+    pub rgb: Rgb,
+    /// Mask mode.
+    pub mode: MaskMode,
+}
+
+impl MaskSampler<'_> {
+    /// Computes mask alpha at destination pixel center `(px, py)`.
+    #[must_use]
+    pub fn alpha_at(&self, px: f64, py: f64) -> f64 {
+        let coverage = self
+            .world
+            .inverse()
+            .map(|inverse| {
+                let local = inverse.apply_point([px, py]);
+                if shape_contains(self.shape, local, self.dim) {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        match self.mode {
+            MaskMode::Alpha => coverage,
+            MaskMode::InvertedAlpha => 1.0 - coverage,
+            MaskMode::Luma => {
+                let [r, g, b] = self.rgb.0;
+                let luma = 0.2126 * f64::from(r) / 255.0
+                    + 0.7152 * f64::from(g) / 255.0
+                    + 0.0722 * f64::from(b) / 255.0;
+                coverage * luma
+            }
+        }
+    }
+}
+
+/// Parameters for rasterizing one shape layer.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerRenderParams<'a> {
+    /// Shape primitive.
+    pub shape: &'a ShapeSpec,
+    /// World-space transform.
+    pub world: Affine2D,
+    /// Dimension `[w, h]` in local space.
+    pub dim: [f64; 2],
+    /// Fill color.
+    pub rgb: Rgb,
+    /// Layer opacity in `[0, 1]`.
+    pub opacity: f64,
+    /// Rasterizer sampling mode.
+    pub sampling: SamplingMode,
+    /// Optional mask.
+    pub mask: Option<MaskSampler<'a>>,
+}
+
+/// Premultiplied RGBA image buffer in normalized `[0, 1]` channels.
+///
+/// Shapes with their own color/alpha content (text, images, SVG paths, video
+/// frames, software 3D renders) produce this buffer locally, then the standard
+/// affine layer rasterizer samples and composites it so transforms, opacity,
+/// masks, blend modes, and effects apply uniformly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RgbaBuffer {
+    /// Image width in pixels.
+    pub width: usize,
+    /// Image height in pixels.
+    pub height: usize,
+    /// Row-major premultiplied RGBA pixels.
+    pub pixels: Vec<[f64; 4]>,
+}
+
+impl RgbaBuffer {
+    /// Allocates a transparent black RGBA buffer.
+    #[must_use]
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![[0.0; 4]; width.saturating_mul(height)],
+        }
+    }
+
+    /// Returns true when the buffer has zero pixels.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Sets a straight-alpha RGBA pixel (premultiplies internally), replacing
+    /// any previous value.
+    pub fn set_pixel_straight(&mut self, x: usize, y: usize, rgb: [f64; 3], alpha: f64) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        self.pixels[y * self.width + x] = [rgb[0] * a, rgb[1] * a, rgb[2] * a, a];
+    }
+
+    /// Blends a straight-alpha RGBA pixel over the existing premultiplied pixel.
+    pub fn blend_pixel_straight(&mut self, x: usize, y: usize, rgb: [f64; 3], alpha: f64) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let dst = &mut self.pixels[y * self.width + x];
+        let inv = 1.0 - a;
+        dst[0] = rgb[0] * a + dst[0] * inv;
+        dst[1] = rgb[1] * a + dst[1] * inv;
+        dst[2] = rgb[2] * a + dst[2] * inv;
+        dst[3] = a + dst[3] * inv;
+    }
+
+    /// Samples a premultiplied pixel by pixel coordinates (clamped nearest).
+    #[must_use]
+    pub fn pixel_nearest(&self, x: i64, y: i64) -> [f64; 4] {
+        let cx = x.clamp(0, self.width.saturating_sub(1) as i64) as usize;
+        let cy = y.clamp(0, self.height.saturating_sub(1) as i64) as usize;
+        self.pixels[cy * self.width + cx]
+    }
+
+    /// Samples premultiplied RGBA at normalized local coordinates `(u, v)` in
+    /// `[0, 1]` using bilinear interpolation with clamped edges.
+    #[must_use]
+    pub fn sample_normalized(&self, u: f64, v: f64) -> [f64; 4] {
+        if self.is_empty() {
+            return [0.0; 4];
+        }
+        let fx = (u.clamp(0.0, 1.0) * self.width as f64 - 0.5)
+            .clamp(0.0, self.width.saturating_sub(1) as f64);
+        let fy = (v.clamp(0.0, 1.0) * self.height as f64 - 0.5)
+            .clamp(0.0, self.height.saturating_sub(1) as f64);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let p00 = self.pixels[y0 * self.width + x0];
+        let p10 = self.pixels[y0 * self.width + x1];
+        let p01 = self.pixels[y1 * self.width + x0];
+        let p11 = self.pixels[y1 * self.width + x1];
+        let mut out = [0.0; 4];
+        for channel in 0..4 {
+            let top = p00[channel] * (1.0 - tx) + p10[channel] * tx;
+            let bottom = p01[channel] * (1.0 - tx) + p11[channel] * tx;
+            out[channel] = top * (1.0 - ty) + bottom * ty;
+        }
+        out
+    }
+}
+
+/// Rasterizes a premultiplied RGBA source buffer through a layer transform,
+/// sampling with the requested mode and applying mask/opacity/weight.
+pub fn rasterize_rgba_layer_into(
+    buffer: &mut LayerBuffer,
+    params: &LayerRenderParams<'_>,
+    source: &RgbaBuffer,
+    weight: f64,
+) {
+    let Some(inverse) = params.world.inverse() else {
+        return;
+    };
+    let opacity = params.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 || source.is_empty() || params.dim[0] <= 0.0 || params.dim[1] <= 0.0 {
+        return;
+    }
+    for ly in 0..buffer.height {
+        let py = (buffer.y0 + ly as i64) as f64 + 0.5;
+        for lx in 0..buffer.width {
+            let px = (buffer.x0 + lx as i64) as f64 + 0.5;
+            let source_pixel = match params.sampling {
+                SamplingMode::Nearest => {
+                    let local = inverse.apply_point([px, py]);
+                    fetch_rgba(source, local, params.dim)
+                }
+                SamplingMode::Bilinear => {
+                    let offsets = [-0.25_f64, 0.25_f64];
+                    let mut acc = [0.0_f64; 4];
+                    for oy in offsets {
+                        for ox in offsets {
+                            let local = inverse.apply_point([px + ox, py + oy]);
+                            let sample = fetch_rgba(source, local, params.dim);
+                            for channel in 0..4 {
+                                acc[channel] += sample[channel] * 0.25;
+                            }
+                        }
+                    }
+                    acc
+                }
+            };
+            let mask_alpha = params
+                .mask
+                .as_ref()
+                .map(|mask| mask.alpha_at(px, py))
+                .unwrap_or(1.0);
+            let scale = opacity * mask_alpha * weight;
+            if scale <= 0.0 {
+                continue;
+            }
+            let destination = &mut buffer.pixels[ly * buffer.width + lx];
+            for channel in 0..4 {
+                destination[channel] += source_pixel[channel] * scale;
+            }
+        }
+    }
+}
+
+fn fetch_rgba(source: &RgbaBuffer, local: [f64; 2], dim: [f64; 2]) -> [f64; 4] {
+    if local[0] < 0.0
+        || local[1] < 0.0
+        || local[0] > dim[0]
+        || local[1] > dim[1]
+        || dim[0] <= 0.0
+        || dim[1] <= 0.0
+    {
+        return [0.0; 4];
+    }
+    let u = local[0] / dim[0];
+    let v = local[1] / dim[1];
+    source.sample_normalized(u, v)
+}
+
+/// Premultiplied RGBA layer buffer covering a clipped destination region.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerBuffer {
+    /// Destination x origin (>= 0).
+    pub x0: i64,
+    /// Destination y origin (>= 0).
+    pub y0: i64,
+    /// Region width in pixels.
+    pub width: usize,
+    /// Region height in pixels.
+    pub height: usize,
+    /// Row-major premultiplied RGBA pixels.
+    pub pixels: Vec<[f64; 4]>,
+}
+
+impl LayerBuffer {
+    /// Allocates a zeroed layer buffer.
+    #[must_use]
+    pub fn new(x0: i64, y0: i64, width: usize, height: usize) -> Self {
+        Self {
+            x0,
+            y0,
+            width,
+            height,
+            pixels: vec![[0.0; 4]; width * height],
+        }
+    }
+
+    /// Returns `(x0, y0, width, height)`.
+    #[must_use]
+    pub fn bounds(&self) -> (i64, i64, usize, usize) {
+        (self.x0, self.y0, self.width, self.height)
+    }
+}
+
+/// Opaque software canvas holding normalized RGB pixels (`[0, 1]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Canvas {
+    /// Canvas width in pixels.
+    pub width: usize,
+    /// Canvas height in pixels.
+    pub height: usize,
+    /// Row-major normalized RGB pixels.
+    pub pixels: Vec<[f64; 3]>,
+}
+
+impl Canvas {
+    /// Creates a canvas filled with `background`.
+    #[must_use]
+    pub fn new(width: usize, height: usize, background: Rgb) -> Self {
+        let bg = [
+            f64::from(background.0[0]) / 255.0,
+            f64::from(background.0[1]) / 255.0,
+            f64::from(background.0[2]) / 255.0,
+        ];
+        Self {
+            width,
+            height,
+            pixels: vec![bg; width * height],
+        }
+    }
+
+    /// Fills a clipped integer rectangle with an opaque color.
+    pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, rgb: Rgb) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x.saturating_add(w)).min(self.width as i64);
+        let y1 = (y.saturating_add(h)).min(self.height as i64);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let color = [
+            f64::from(rgb.0[0]) / 255.0,
+            f64::from(rgb.0[1]) / 255.0,
+            f64::from(rgb.0[2]) / 255.0,
+        ];
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.pixels[py as usize * self.width + px as usize] = color;
+            }
+        }
+    }
+
+    /// Composites a premultiplied RGBA layer over this canvas.
+    pub fn composite_layer(&mut self, layer: &LayerBuffer, blend: BlendMode) {
+        let canvas_w = self.width as i64;
+        let canvas_h = self.height as i64;
+        for ly in 0..layer.height {
+            let py = layer.y0 + ly as i64;
+            if py < 0 || py >= canvas_h {
+                continue;
+            }
+            for lx in 0..layer.width {
+                let px = layer.x0 + lx as i64;
+                if px < 0 || px >= canvas_w {
+                    continue;
+                }
+                let src = layer.pixels[ly * layer.width + lx];
+                let alpha = src[3].clamp(0.0, 1.0);
+                if alpha <= 1e-12 {
+                    continue;
+                }
+                let dst_index = py as usize * self.width + px as usize;
+                let dst = self.pixels[dst_index];
+                let src_color = [
+                    (src[0] / alpha).clamp(0.0, 1.0),
+                    (src[1] / alpha).clamp(0.0, 1.0),
+                    (src[2] / alpha).clamp(0.0, 1.0),
+                ];
+                let mut out = [0.0_f64; 3];
+                for channel in 0..3 {
+                    let blended = blend.blend_channel(src_color[channel], dst[channel]);
+                    out[channel] = (dst[channel] * (1.0 - alpha) + blended * alpha).clamp(0.0, 1.0);
+                }
+                self.pixels[dst_index] = out;
+            }
+        }
+    }
+
+    /// Returns tightly packed u8 RGB bytes for a clipped region.
+    #[must_use]
+    pub fn region_rgb_bytes(&self, x0: i64, y0: i64, w: usize, h: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * 3);
+        for row in 0..h {
+            let py = y0 + row as i64;
+            for col in 0..w {
+                let px = x0 + col as i64;
+                let pixel = self.pixels[py as usize * self.width + px as usize];
+                for channel in pixel {
+                    out.push(quantize_channel(channel));
+                }
+            }
+        }
+        out
+    }
+
+    /// Mirrors already-emitted u8 bytes back into the f64 canvas so later
+    /// compositing sees exactly the values an executor will see.
+    pub fn quantize_region_from_bytes(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        w: usize,
+        h: usize,
+        bytes: &[u8],
+    ) {
+        let mut index = 0_usize;
+        for row in 0..h {
+            let py = y0 + row as i64;
+            for col in 0..w {
+                let px = x0 + col as i64;
+                let pixel = [
+                    f64::from(bytes[index]) / 255.0,
+                    f64::from(bytes[index + 1]) / 255.0,
+                    f64::from(bytes[index + 2]) / 255.0,
+                ];
+                self.pixels[py as usize * self.width + px as usize] = pixel;
+                index += 3;
+            }
+        }
+    }
+
+    /// Converts the full canvas to tightly packed u8 RGB bytes.
+    #[must_use]
+    pub fn to_rgb_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len() * 3);
+        for pixel in &self.pixels {
+            for channel in pixel {
+                out.push(quantize_channel(*channel));
+            }
+        }
+        out
+    }
+
+    /// Applies a full-canvas box blur (no-op for radius 0).
+    pub fn box_blur(&mut self, radius: u32) -> Result<(), CompileError> {
+        if radius == 0 {
+            return Ok(());
+        }
+        let mut rgba: Vec<[f64; 4]> = self
+            .pixels
+            .iter()
+            .map(|pixel| [pixel[0], pixel[1], pixel[2], 1.0])
+            .collect();
+        box_blur_premultiplied(&mut rgba, self.width, self.height, radius)?;
+        for (index, pixel) in rgba.iter().enumerate() {
+            self.pixels[index] = [
+                pixel[0].clamp(0.0, 1.0),
+                pixel[1].clamp(0.0, 1.0),
+                pixel[2].clamp(0.0, 1.0),
+            ];
+        }
+        Ok(())
+    }
+
+    /// Applies a full-canvas color grade.
+    pub fn color_grade(&mut self, brightness: f64, contrast: f64, saturation: f64, gamma: f64) {
+        for pixel in &mut self.pixels {
+            let graded = grade_rgb_f64(*pixel, brightness, contrast, saturation, gamma);
+            *pixel = graded;
+        }
+    }
+
+    /// Returns a new canvas containing the element-wise average of `canvases`.
+    pub fn average(
+        canvases: &[Canvas],
+        width: usize,
+        height: usize,
+    ) -> Result<Canvas, CompileError> {
+        if canvases.is_empty() {
+            return Err(CompileError::InvalidEffect {
+                id: "<scene>".to_string(),
+                message: "canvas average requires at least one sample".to_string(),
+            });
+        }
+        let mut out = Canvas {
+            width,
+            height,
+            pixels: vec![[0.0; 3]; width * height],
+        };
+        let weight = 1.0 / canvases.len() as f64;
+        for canvas in canvases {
+            if canvas.width != width || canvas.height != height {
+                return Err(CompileError::InvalidEffect {
+                    id: "<scene>".to_string(),
+                    message: "canvas average sample dimensions mismatch".to_string(),
+                });
+            }
+            for (target, sample) in out.pixels.iter_mut().zip(canvas.pixels.iter()) {
+                for channel in 0..3 {
+                    target[channel] += sample[channel] * weight;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn quantize_channel(value: f64) -> u8 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let scaled = (value.clamp(0.0, 1.0) * 255.0).round();
+    scaled.clamp(0.0, 255.0) as u8
+}
+
+/// Total destination-pixel padding required by box blur effects in a chain.
+#[must_use]
+pub fn effect_padding(effects: &[EffectSpec]) -> u32 {
+    effects.iter().fold(0_u32, |acc, effect| match effect {
+        EffectSpec::BoxBlur { radius } => acc.saturating_add(*radius),
+        _ => acc,
+    })
+}
+
+/// Returns local-space axis-aligned bounds for a shape given element dims.
+#[must_use]
+pub fn shape_local_bounds(shape: &ShapeSpec, dim: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let [w, h] = dim;
+    match shape {
+        ShapeSpec::Rect { .. }
+        | ShapeSpec::Ellipse
+        | ShapeSpec::Text { .. }
+        | ShapeSpec::Image { .. }
+        | ShapeSpec::SvgPath { .. }
+        | ShapeSpec::Model3d { .. }
+        | ShapeSpec::Video { .. } => ([0.0, 0.0], [w, h]),
+        ShapeSpec::Circle => {
+            let diameter = w.min(h);
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let radius = diameter * 0.5;
+            ([cx - radius, cy - radius], [cx + radius, cy + radius])
+        }
+        ShapeSpec::Polygon { points } => {
+            let mut min = [f64::INFINITY, f64::INFINITY];
+            let mut max = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for point in points {
+                min[0] = min[0].min(point[0]);
+                min[1] = min[1].min(point[1]);
+                max[0] = max[0].max(point[0]);
+                max[1] = max[1].max(point[1]);
+            }
+            if !min[0].is_finite() || !max[0].is_finite() {
+                ([0.0, 0.0], [0.0, 0.0])
+            } else {
+                (min, max)
+            }
+        }
+    }
+}
+
+/// Tests whether local point lies inside the shape.
+#[must_use]
+pub fn shape_contains(shape: &ShapeSpec, local: [f64; 2], dim: [f64; 2]) -> bool {
+    let [w, h] = dim;
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let [x, y] = local;
+    match shape {
+        ShapeSpec::Rect { corner_radius } => {
+            if x < 0.0 || y < 0.0 || x > w || y > h {
+                return false;
+            }
+            let r = corner_radius.max(0.0).min(w * 0.5).min(h * 0.5);
+            if r <= 0.0 {
+                return true;
+            }
+            let (cx, cy) = if x < r && y < r {
+                (r, r)
+            } else if x > w - r && y < r {
+                (w - r, r)
+            } else if x < r && y > h - r {
+                (r, h - r)
+            } else if x > w - r && y > h - r {
+                (w - r, h - r)
+            } else {
+                return true;
+            };
+            let dx = x - cx;
+            let dy = y - cy;
+            dx * dx + dy * dy <= r * r
+        }
+        ShapeSpec::Ellipse => {
+            let rx = w * 0.5;
+            let ry = h * 0.5;
+            if rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            let nx = (x - rx) / rx;
+            let ny = (y - ry) / ry;
+            nx * nx + ny * ny <= 1.0
+        }
+        ShapeSpec::Circle => {
+            let radius = w.min(h) * 0.5;
+            if radius <= 0.0 {
+                return false;
+            }
+            let dx = x - w * 0.5;
+            let dy = y - h * 0.5;
+            dx * dx + dy * dy <= radius * radius
+        }
+        ShapeSpec::Polygon { points } => {
+            if points.len() < 3 {
+                return false;
+            }
+            let mut inside = false;
+            let mut j = points.len() - 1;
+            for i in 0..points.len() {
+                let xi = points[i][0];
+                let yi = points[i][1];
+                let xj = points[j][0];
+                let yj = points[j][1];
+                if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        }
+        ShapeSpec::Text { .. }
+        | ShapeSpec::Image { .. }
+        | ShapeSpec::SvgPath { .. }
+        | ShapeSpec::Model3d { .. }
+        | ShapeSpec::Video { .. } => x >= 0.0 && y >= 0.0 && x <= w && y <= h,
+    }
+}
+
+fn sample_coverage(
+    inverse: &Affine2D,
+    shape: &ShapeSpec,
+    dim: [f64; 2],
+    px: f64,
+    py: f64,
+    sampling: SamplingMode,
+) -> f64 {
+    match sampling {
+        SamplingMode::Nearest => {
+            let local = inverse.apply_point([px, py]);
+            if shape_contains(shape, local, dim) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        SamplingMode::Bilinear => {
+            let offsets = [-0.25_f64, 0.25_f64];
+            let mut hits = 0_u32;
+            for oy in offsets {
+                for ox in offsets {
+                    let local = inverse.apply_point([px + ox, py + oy]);
+                    if shape_contains(shape, local, dim) {
+                        hits += 1;
+                    }
+                }
+            }
+            f64::from(hits) / 4.0
+        }
+    }
+}
+
+/// Computes the clipped destination bounding box for a layer, expanded by
+/// `padding` destination pixels.
+pub fn layer_bounds(
+    id: &str,
+    shape: &ShapeSpec,
+    world: Affine2D,
+    dim: [f64; 2],
+    canvas_width: u32,
+    canvas_height: u32,
+    padding: f64,
+) -> Result<Option<(i64, i64, usize, usize)>, CompileError> {
+    for row in &world.m {
+        for value in row {
+            if !value.is_finite() {
+                return Err(CompileError::InvalidGeometry {
+                    id: id.to_string(),
+                    message: "world transform matrix contains non-finite values".to_string(),
+                });
+            }
+        }
+    }
+    if dim[0] <= 0.0 || dim[1] <= 0.0 || world.inverse().is_none() {
+        return Ok(None);
+    }
+    let (local_min, local_max) = shape_local_bounds(shape, dim);
+    let corners = [
+        world.apply_point(local_min),
+        world.apply_point([local_max[0], local_min[1]]),
+        world.apply_point(local_max),
+        world.apply_point([local_min[0], local_max[1]]),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for corner in corners {
+        if !corner[0].is_finite() || !corner[1].is_finite() {
+            return Err(CompileError::InvalidGeometry {
+                id: id.to_string(),
+                message: "transformed shape bounds are non-finite".to_string(),
+            });
+        }
+        min_x = min_x.min(corner[0]);
+        min_y = min_y.min(corner[1]);
+        max_x = max_x.max(corner[0]);
+        max_y = max_y.max(corner[1]);
+    }
+    let cw = f64::from(canvas_width);
+    let ch = f64::from(canvas_height);
+    let pad = padding.max(0.0);
+    let x0f = (min_x - pad).floor().clamp(0.0, cw);
+    let y0f = (min_y - pad).floor().clamp(0.0, ch);
+    let x1f = (max_x + pad).ceil().clamp(0.0, cw);
+    let y1f = (max_y + pad).ceil().clamp(0.0, ch);
+    if x1f <= x0f || y1f <= y0f {
+        return Ok(None);
+    }
+    let x0 = x0f as i64;
+    let y0 = y0f as i64;
+    let width = (x1f - x0f) as usize;
+    let height = (y1f - y0f) as usize;
+    Ok(Some((x0, y0, width.max(1), height.max(1))))
+}
+
+/// Rasterizes one sample of a layer into `buffer`, accumulating with `weight`.
+pub fn rasterize_layer_into(buffer: &mut LayerBuffer, params: &LayerRenderParams<'_>, weight: f64) {
+    let Some(inverse) = params.world.inverse() else {
+        return;
+    };
+    let opacity = params.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let color = [
+        f64::from(params.rgb.0[0]) / 255.0,
+        f64::from(params.rgb.0[1]) / 255.0,
+        f64::from(params.rgb.0[2]) / 255.0,
+    ];
+    for ly in 0..buffer.height {
+        let py = (buffer.y0 + ly as i64) as f64 + 0.5;
+        for lx in 0..buffer.width {
+            let px = (buffer.x0 + lx as i64) as f64 + 0.5;
+            let coverage =
+                sample_coverage(&inverse, params.shape, params.dim, px, py, params.sampling);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let mask_alpha = params
+                .mask
+                .as_ref()
+                .map(|mask| mask.alpha_at(px, py))
+                .unwrap_or(1.0);
+            let alpha = coverage * opacity * mask_alpha;
+            if alpha <= 1e-12 {
+                continue;
+            }
+            let destination = &mut buffer.pixels[ly * buffer.width + lx];
+            destination[0] += color[0] * alpha * weight;
+            destination[1] += color[1] * alpha * weight;
+            destination[2] += color[2] * alpha * weight;
+            destination[3] += alpha * weight;
+        }
+    }
+}
+
+/// Applies non-motion-blur effects to a premultiplied layer buffer in order.
+pub fn apply_layer_effects(
+    buffer: &mut LayerBuffer,
+    effects: &[EffectSpec],
+) -> Result<(), CompileError> {
+    for effect in effects {
+        match effect {
+            EffectSpec::BoxBlur { radius } => {
+                box_blur_premultiplied(&mut buffer.pixels, buffer.width, buffer.height, *radius)?;
+            }
+            EffectSpec::ColorGrade {
+                brightness,
+                contrast,
+                saturation,
+                gamma,
+            } => {
+                crate::effects::apply_color_grade_premultiplied(
+                    &mut buffer.pixels,
+                    *brightness,
+                    *contrast,
+                    *saturation,
+                    *gamma,
+                );
+            }
+            EffectSpec::MotionBlur { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_contains_rect_with_rounded_corners() {
+        let shape = ShapeSpec::Rect { corner_radius: 2.0 };
+        let dim = [10.0, 10.0];
+        assert!(shape_contains(&shape, [5.0, 5.0], dim));
+        assert!(!shape_contains(&shape, [0.2, 0.2], dim));
+        assert!(shape_contains(&shape, [1.5, 1.5], dim));
+        assert!(!shape_contains(&shape, [10.5, 5.0], dim));
+    }
+
+    #[test]
+    fn shape_contains_ellipse_and_circle_and_polygon() {
+        assert!(shape_contains(
+            &ShapeSpec::Ellipse,
+            [5.0, 5.0],
+            [10.0, 10.0]
+        ));
+        assert!(!shape_contains(
+            &ShapeSpec::Ellipse,
+            [0.1, 0.1],
+            [10.0, 10.0]
+        ));
+        assert!(shape_contains(&ShapeSpec::Circle, [5.0, 5.0], [10.0, 10.0]));
+        let polygon = ShapeSpec::Polygon {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [5.0, 10.0]],
+        };
+        assert!(shape_contains(&polygon, [5.0, 3.0], [10.0, 10.0]));
+        assert!(!shape_contains(&polygon, [0.5, 9.0], [10.0, 10.0]));
+    }
+
+    #[test]
+    fn canvas_blends_premultiplied_layers() {
+        let mut canvas = Canvas::new(1, 1, Rgb([0, 0, 0]));
+        let mut layer = LayerBuffer::new(0, 0, 1, 1);
+        // Half-alpha white source.
+        layer.pixels[0] = [0.5, 0.5, 0.5, 0.5];
+        canvas.composite_layer(&layer, BlendMode::Normal);
+        assert_eq!(canvas.region_rgb_bytes(0, 0, 1, 1), vec![128, 128, 128]);
+    }
+
+    #[test]
+    fn layer_bounds_clips_to_canvas_and_excludes_singular_transform() -> Result<(), CompileError> {
+        let shape = ShapeSpec::Rect { corner_radius: 0.0 };
+        let world = Affine2D::translation(-5.0, -5.0);
+        let bounds =
+            layer_bounds("x", &shape, world, [10.0, 10.0], 20, 20, 0.0)?.ok_or_else(|| {
+                CompileError::InvalidGeometry {
+                    id: "test".to_string(),
+                    message: "expected bounds".to_string(),
+                }
+            })?;
+        assert_eq!(bounds, (0, 0, 5, 5));
+
+        let singular = Affine2D::scale(0.0, 1.0);
+        assert!(layer_bounds("x", &shape, singular, [10.0, 10.0], 20, 20, 0.0)?.is_none());
+        Ok(())
+    }
+}

@@ -1,0 +1,5 @@
+# Adversarial: cyclic parent graph p1 -> p2 -> p1.
+canvas: {width: 64, height: 64, fps: 30/1, frames: 10, background: "#000000"}
+elements:
+  - {id: p1, parent: p2, range: [0, 10], pos: [0, 0], dim: [16, 16], fill: "#ffffff"}
+  - {id: p2, parent: p1, range: [0, 10], pos: [0, 0], dim: [16, 16], fill: "#ffffff"}

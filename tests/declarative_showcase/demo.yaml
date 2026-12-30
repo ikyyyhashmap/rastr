@@ -1,0 +1,162 @@
+# rastr declarative showcase v2: text, SVG, PNG image, software 3D cube,
+# radial repeat, procedural move effects, Bounce curve, and filtered audio.
+canvas:
+  width: 640
+  height: 360
+  fps: 30/1
+  frames: 180
+  background: "#080d1a"
+
+camera3d:
+  pos:
+    keyframes:
+      - {frame: 0, value: [0.0, 0.4, 6.2], ease_out: linear}
+      - {frame: 179, value: [1.4, 0.9, 4.8], ease_out: linear}
+  target: [0.0, 0.0, 0.0]
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 45
+  near: 0.1
+  far: 100
+
+lights:
+  - {type: ambient, color: "#30364a", intensity: 1.0}
+  - {type: directional, dir: [0.4, 0.8, 1.0], color: "#ffffff", intensity: 1.3}
+  - {type: point, pos: [2.5, 1.8, 3.0], color: "#66d9ff", intensity: 2.2}
+
+elements:
+  - id: cube
+    range: [0, 180]
+    pos: [0, 0]
+    dim: [640, 360]
+    shape:
+      type: model3d
+      path: assets/cube.obj
+      material:
+        base_color: "#ff9d4d"
+        shading: BlinnPhong
+        shininess: 48
+    transform3d:
+      track:
+        rot_x:
+          keyframes:
+            - {frame: 0, value: 18, ease_out: linear}
+            - {frame: 179, value: 378, ease_out: linear}
+        rot_y:
+          keyframes:
+            - {frame: 0, value: 0, ease_out: linear}
+            - {frame: 179, value: 360, ease_out: linear}
+      scale: [0.95, 0.95, 0.95]
+
+  - id: logo
+    range: [0, 180]
+    pos: [32, 26]
+    dim: [72, 72]
+    shape:
+      type: image
+      path: assets/logo.png
+      fit: contain
+
+  - id: icon
+    range: [0, 180]
+    pos: [118, 32]
+    dim: [56, 56]
+    shape:
+      type: svg_path
+      data: "M 4 60 L 4 22 L 24 40 L 38 6 L 52 40 L 72 22 L 72 60 Z"
+      fill: "#7fe7ff"
+      stroke:
+        color: "#f5fbff"
+        width: 2
+    move_effects:
+      - oscillate: {amp: [0, 5], freq_hz: 0.5, phase: 0}
+
+  - id: title
+    range: [0, 180]
+    pos: [210, 100]
+    dim: [410, 72]
+    shape:
+      type: text
+      content: "RASTR V2"
+      font_size: 48
+      color: "#f5fbff"
+      letter_spacing: 4
+      line_height: 1.1
+      align: left
+      typewriter:
+        keyframes:
+          - {frame: 0, value: 0.0, ease_out: linear}
+          - {frame: 45, value: 1.0, ease_out: linear}
+
+  - id: subtitle
+    range: [0, 180]
+    pos: [212, 170]
+    dim: [410, 40]
+    shape:
+      type: text
+      content: "DECLARATIVE MOTION. 3D. AUDIO."
+      font_size: 20
+      color: "#8fa8d8"
+      letter_spacing: 1.5
+      line_height: 1.2
+      align: left
+
+  - id: ring
+    range: [0, 180]
+    pos: [540, 88]
+    dim: [10, 10]
+    shape: circle
+    fill: "#ffd166"
+    repeat:
+      count: 12
+      mode:
+        radial: {radius: 42, start_deg: 0, sweep_deg: 360}
+    move_effects:
+      - auto_shake: {seed: 20261229, amp: [2.5, 2.5], freq_hz: 3.0}
+
+  - id: badge
+    range: [0, 180]
+    pos:
+      keyframes:
+        - {frame: 0, value: [212, 310], ease_out: bounce}
+        - {frame: 60, value: [212, 228], ease_out: linear}
+        - {frame: 179, value: [212, 228], ease_out: linear}
+    dim: [286, 44]
+    shape: {type: rect, corner_radius: 12}
+    fill: "#13264a"
+    opacity: 0.92
+    move_effects:
+      - pulse: {min_scale: 0.99, max_scale: 1.01, freq_hz: 0.8}
+
+audio:
+  - range: [0, 180]
+    source: {type: sine, freq_hz: 55}
+    gain: 0.16
+    pan: 0.0
+    fade_in_frames: 12
+    fade_out_frames: 30
+    fx:
+      - high_pass: {cutoff_hz: 70, q: 0.707}
+  - range: [0, 180]
+    source: {type: sine, freq_hz: 110}
+    gain: 0.07
+    pan: -0.25
+    fade_in_frames: 18
+    fade_out_frames: 36
+    fx:
+      - high_pass: {cutoff_hz: 80, q: 0.707}
+  - range: [12, 180]
+    source: {type: sine, freq_hz: 220}
+    gain: 0.05
+    pan: 0.25
+    fade_in_frames: 20
+    fade_out_frames: 40
+  - range: [40, 130]
+    source: {type: noise, seed: 20261229}
+    gain: 0.045
+    pan: 0.2
+    fade_in_frames: 15
+    fade_out_frames: 25
+
+fx:
+  - low_pass: {cutoff_hz: 2200, q: 0.707}
+  - soft_limiter: {threshold: 0.8, ceiling: 0.98}

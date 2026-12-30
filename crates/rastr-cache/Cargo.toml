@@ -1,0 +1,21 @@
+[package]
+name = "rastr-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Content-addressed frame cache and image encoding for rastr"
+
+[lints]
+workspace = true
+
+[dependencies]
+png = { workspace = true }
+rastr-backend = { workspace = true }
+rastr-ir = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rastr-ir = { workspace = true }

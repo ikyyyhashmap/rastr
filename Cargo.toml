@@ -1,0 +1,109 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rastr-ir",
+    "crates/rastr-compiler",
+    "crates/rastr-backend",
+    "crates/rastr-cache",
+    "crates/rastr-cli",
+    "crates/rastr-audio",
+]
+default-members = [
+    ".",
+    "crates/rastr-ir",
+    "crates/rastr-compiler",
+    "crates/rastr-backend",
+    "crates/rastr-cache",
+    "crates/rastr-cli",
+    "crates/rastr-audio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates (layered: frontend -> IR -> backend/cache; CLI wires them).
+rastr-ir = { path = "crates/rastr-ir" }
+rastr-compiler = { path = "crates/rastr-compiler" }
+rastr-backend = { path = "crates/rastr-backend" }
+rastr-cache = { path = "crates/rastr-cache" }
+rastr-audio = { path = "crates/rastr-audio" }
+
+# External dependencies.
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+schemars = { version = "1.2.3", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+png = "0.18.1"
+zstd-rs = "0.1.0"
+ttf-parser = "0.25.1"
+font8x8 = "0.3.1"
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+expect_used = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+# Scaffold crates declare their intended dependency sets before implementation
+# exists. Remove these allowances as real dependencies are wired up and used.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
+# Root package exists only to host repository-level integration tests in `tests/`.
+# It has no library or binary targets of its own.
+[package]
+name = "rastr-workspace"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autolib = false
+autobins = false
+autoexamples = false
+autobenches = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rastr-audio = { workspace = true }
+rastr-backend = { workspace = true }
+rastr-compiler = { workspace = true }
+rastr-ir = { workspace = true }
+serde_yaml_ng = { workspace = true }
+
+[[test]]
+name = "scaffold_integrity"
+path = "tests/scaffold_integrity.rs"
+
+[[test]]
+name = "golden_frames"
+path = "tests/golden_frames.rs"
+
+[[test]]
+name = "real_world_smoke"
+path = "tests/real_world_smoke.rs"
+
+[[test]]
+name = "declarative_showcase_smoke"
+path = "tests/declarative_showcase_smoke.rs"

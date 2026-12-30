@@ -1,0 +1,23 @@
+[package]
+name = "rastr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The rastr command-line interface"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rastr"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+rastr-audio = { workspace = true }
+rastr-backend = { workspace = true }
+rastr-cache = { workspace = true }
+rastr-compiler = { workspace = true }
+rastr-ir = { workspace = true }

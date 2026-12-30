@@ -1,0 +1,25 @@
+[package]
+name = "rastr-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "YAML frontend, validation, lowering passes, and deterministic plan output for rastr"
+
+[lints]
+workspace = true
+
+[dependencies]
+ttf-parser = { workspace = true }
+font8x8 = { workspace = true }
+image = { workspace = true }
+rastr-audio = { workspace = true }
+sha2 = { workspace = true }
+rastr-ir = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rastr-backend = { workspace = true }

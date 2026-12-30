@@ -1,0 +1,71 @@
+//! YAML frontend compiler for `rastr` Layer 0 frame programs.
+//!
+//! Pipeline (each pass is pure, safe, and deterministic):
+//! 1. [`spec`]: strict YAML parsing and semantic validation into a
+//!    [`NormalizedScene`].
+//! 2. [`keyframes`] / [`transform`]: keyframe tracks, easing curves, 2D affine
+//!    transforms, and parent hierarchy resolution.
+//! 3. [`expand`]: procedural `repeat` expansion into flat concrete elements.
+//! 4. [`eval`]: integer-frame evaluation of position/dimension easing.
+//! 5. [`lower`]: deterministic rounding, canvas clipping, and lowering into
+//!    validated [`rastr_ir::FrameProgram`] values.
+//!
+//! This crate must remain pure, safe, and deterministic: no FFI, no hidden
+//! mutable state.
+
+#![warn(missing_docs)]
+
+#[allow(dead_code)]
+pub(crate) mod math;
+
+pub mod assets;
+pub mod composite;
+pub mod effects;
+pub mod eval;
+pub mod expand;
+pub mod keyframes;
+pub mod lower;
+pub mod precomp;
+pub mod scene3d;
+pub mod sim;
+pub mod spec;
+pub mod text;
+pub mod transform;
+
+pub use assets::{
+    CompileAssets, DecodedImage, SvgSubpath, fit_transform, load_image, load_video_frame,
+    parse_svg_path, probe_video_frame_count, render_decoded_image, render_image, render_svg_path,
+    video_source_frame,
+};
+pub use composite::{
+    Canvas, FitMode, LayerBuffer, MaskMode, MaskSampler, MaskSpec, RgbaBuffer, SamplingMode,
+    ShapeSpec, SvgStroke, TextAlign, layer_bounds,
+};
+pub use effects::{BlendMode, EffectSpec};
+pub use eval::{
+    EvaluatedRect, ResolvedElement, SimulatedElement, evaluate_frame, evaluate_scene_hierarchy,
+    evaluate_scene_simulated, normalized_progress,
+};
+pub use expand::{ExpandedElement, expand};
+pub use keyframes::{Curve, Keyframe, Lerp, Track};
+pub use lower::{
+    compile_scene, compile_scene_to_frames, compile_scene_to_rbc, compile_scene_with_base_dir,
+    compile_yaml, compile_yaml_to_rbc, compile_yaml_with_base_dir, lower_frame, plan_summary,
+};
+pub use precomp::flatten_compositions;
+pub use scene3d::{
+    AnimVec3, Camera3dSpec, FogSpec, LightSpec, Mat4, Material3d, NormalizedCamera3d,
+    NormalizedFog, NormalizedLight, NormalizedTransform3d, ObjMesh, ObjTriangle, Shading,
+    Transform3dSpec, Vec3, parse_obj, render_model3d,
+};
+pub use sim::{
+    BakedElementState, BakedParticle, BakedSimulation, ParticleEmitterSpec, SimulationSpec,
+    SplitMix64, bake_simulations,
+};
+pub use spec::{
+    AnimScalar, AnimVec2, CanvasSpec, CompileError, Ease, ElementSpec, NormalizedElement,
+    NormalizedScene, PhysicsSpec, RepeatSpec, SceneSpec,
+};
+pub use transform::{
+    Affine2D, SceneNode, Transform2D, resolve_world_matrices, validate_parent_graph,
+};

@@ -1,0 +1,28 @@
+# Example rastr scene: 128x128, 30/1 fps, 60 frames, a repeated sliding box.
+canvas:
+  width: 128
+  height: 128
+  fps: 30/1
+  frames: 60
+  background: "#101820"
+elements:
+  - id: box
+    range: [0, 60]
+    pos:
+      from: [-16, 24]
+      to: [128, 24]
+      ease: ease_in_out
+    dim: [16, 16]
+    fill: "#ff8800"
+    repeat:
+      count: 3
+      step_pos: [0, 24]
+      step_delay: 0
+  - id: dot
+    range: [10, 50]
+    pos: [64, 108]
+    dim:
+      from: [4, 4]
+      to: [12, 12]
+      ease: step
+    fill: "#00d4ff"
