@@ -11,18 +11,24 @@
 //! layers and the emitted op stream stay in lockstep).
 
 use crate::assets::{
-    CompileAssets, load_video_frame, render_decoded_image, render_image, render_svg_path,
-    video_source_frame,
+    CompileAssets, load_video_frame, preload_scene_assets, render_decoded_image, render_image,
+    render_svg_path, video_source_frame,
+};
+use crate::camera_optics::{
+    HdrBuffer, apply_dof_hdr, display_rgba_to_hdr, finalize_hdr_to_srgb, shutter_sample_times,
 };
 use crate::composite::FitMode;
 use crate::composite::{
-    BlendMode, Canvas, LayerBuffer, LayerRenderParams, MaskMode, MaskSampler, ShapeSpec,
-    apply_layer_effects, effect_padding, layer_bounds, rasterize_layer_into,
-    rasterize_rgba_layer_into,
+    BlendMode, Canvas, LayerBuffer, LayerRenderParams, MaskMode, MaskSampler, RgbaBuffer,
+    ShapeSpec, apply_layer_effects, effect_padding, layer_bounds, rasterize_layer_into,
+    rasterize_rgba_layer_into, shape_contains,
 };
 use crate::effects::{EffectSpec, effects_are_noop, motion_blur_sample_times};
 use crate::eval::{EvaluatedRect, evaluate_scene_simulated};
 use crate::expand::{ExpandedElement, expand};
+use crate::layers3d::{
+    Mesh3d, Quad3d, render_3d_scene, render_3d_scene_raw, resolve_world_matrices,
+};
 use crate::math::pow_f64;
 use crate::scene3d::render_model3d;
 use crate::sim::{BakedSimulation, NormalizedSimulation, bake_simulations};
@@ -32,6 +38,8 @@ use crate::transform::Affine2D;
 use rastr_ir::{FrameHeader, FrameProgram, Op, Rgb, decode_rbc, encode_rbc};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc;
 
 /// Parses YAML into a validated [`NormalizedScene`] with relative assets
 /// resolved against the current directory.
@@ -73,14 +81,278 @@ pub fn compile_scene_to_frames(scene: &NormalizedScene) -> Result<Vec<FrameProgr
     Ok(frames)
 }
 
+/// Compiles one selected frame of a validated scene (sharing one asset cache
+/// across a small list of frames via [`compile_scene_frames`]).
+pub fn compile_scene_frame(
+    scene: &NormalizedScene,
+    frame_index: u64,
+) -> Result<FrameProgram, CompileError> {
+    let mut frames = compile_scene_frames(scene, &[frame_index])?;
+    frames.pop().ok_or(CompileError::FrameIndexOutOfRange {
+        frame: frame_index,
+        frames: scene.frames,
+    })
+}
+
+/// Compiles a selected set of frames from one validated scene, preserving the
+/// requested order and sharing decoded image/mesh caches.
+pub fn compile_scene_frames(
+    scene: &NormalizedScene,
+    frame_indices: &[u64],
+) -> Result<Vec<FrameProgram>, CompileError> {
+    let expanded = expand(scene)?;
+    let baked = bake_simulations(scene, &expanded)?;
+    let mut assets = CompileAssets::new(scene.base_dir.clone());
+    let mut frames = Vec::with_capacity(frame_indices.len());
+    for &frame_index in frame_indices {
+        if frame_index >= scene.frames {
+            return Err(CompileError::FrameIndexOutOfRange {
+                frame: frame_index,
+                frames: scene.frames,
+            });
+        }
+        frames.push(compile_frame(
+            scene,
+            &expanded,
+            &baked,
+            frame_index,
+            &mut assets,
+        )?);
+    }
+    Ok(frames)
+}
+
+/// Compiles every frame of a validated scene in parallel across `jobs` worker
+/// threads (pure safe `std::thread::scope`), returning `.rbc` bytes strictly in
+/// ascending frame index order. `jobs == 1` runs sequentially on the calling
+/// thread. Peak memory is bounded by a window of `2 * jobs` frames.
+pub fn compile_scene_to_rbc_with_jobs(
+    scene: &NormalizedScene,
+    jobs: usize,
+) -> Result<Vec<Vec<u8>>, CompileError> {
+    let frame_count =
+        usize::try_from(scene.frames).map_err(|_| CompileError::FrameIndexOverflow {
+            frame: scene.frames,
+        })?;
+    let mut frames = Vec::with_capacity(frame_count);
+    compile_scene_streaming(scene, jobs, |frame_index, rbc_bytes| {
+        if frame_index as usize != frames.len() {
+            return Err(CompileError::ParallelCompile {
+                message: format!(
+                    "streaming compiler delivered frame {frame_index} out of order (expected {})",
+                    frames.len()
+                ),
+            });
+        }
+        frames.push(rbc_bytes.to_vec());
+        Ok(())
+    })?;
+    Ok(frames)
+}
+
+/// Streams compiled `.rbc` frames in strictly ascending index order while
+/// parallelizing per-frame lowering across `jobs` workers.
+///
+/// Each worker owns a private clone of the preloaded asset cache (shared
+/// immutable `Arc` payloads), and frame results are bounded to a `2 * jobs`
+/// window before delivery. The first error by ascending frame index is
+/// propagated after all worker threads are joined cleanly.
+pub fn compile_scene_streaming<F>(
+    scene: &NormalizedScene,
+    jobs: usize,
+    mut on_frame: F,
+) -> Result<(), CompileError>
+where
+    F: FnMut(u64, &[u8]) -> Result<(), CompileError>,
+{
+    if jobs == 0 {
+        return Err(CompileError::InvalidJobs { jobs });
+    }
+    let expanded = expand(scene)?;
+    let baked = bake_simulations(scene, &expanded)?;
+    if jobs == 1 {
+        let mut assets = CompileAssets::new(scene.base_dir.clone());
+        for frame_index in 0..scene.frames {
+            let program = compile_frame(scene, &expanded, &baked, frame_index, &mut assets)?;
+            let bytes = encode_rbc(&program)?;
+            on_frame(frame_index, &bytes)?;
+        }
+        return Ok(());
+    }
+    let assets_template = preload_scene_assets(scene, &expanded)?;
+    let total_frames = scene.frames;
+    let window = jobs.saturating_mul(2).max(2);
+    let (work_tx, work_rx) = mpsc::channel::<u64>();
+    let work_rx = Mutex::new(work_rx);
+    std::thread::scope(|scope| -> Result<(), CompileError> {
+        let (result_tx, result_rx) = mpsc::channel::<(u64, Result<Vec<u8>, CompileError>)>();
+        let mut handles = Vec::with_capacity(jobs);
+        for _ in 0..jobs {
+            let work_rx = &work_rx;
+            let result_tx = result_tx.clone();
+            let assets_template = &assets_template;
+            let expanded_ref = &expanded;
+            let baked_ref = &baked;
+            handles.push(scope.spawn(move || {
+                let mut assets = assets_template.clone();
+                loop {
+                    let received = {
+                        let guard = match work_rx.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => {
+                                let _ = result_tx.send((
+                                    u64::MAX,
+                                    Err(CompileError::ParallelCompile {
+                                        message: "frame work queue mutex was poisoned".to_string(),
+                                    }),
+                                ));
+                                break;
+                            }
+                        };
+                        guard.recv()
+                    };
+                    let Ok(frame_index) = received else {
+                        break;
+                    };
+                    let result =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            compile_frame(scene, expanded_ref, baked_ref, frame_index, &mut assets)
+                                .and_then(|program| {
+                                    encode_rbc(&program).map_err(CompileError::from)
+                                })
+                        })) {
+                            Ok(result) => result,
+                            Err(_) => Err(CompileError::ParallelCompile {
+                                message: format!("frame {frame_index} worker panicked"),
+                            }),
+                        };
+                    if result_tx.send((frame_index, result)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(result_tx);
+        let scheduler_result = (|| -> Result<(), CompileError> {
+            let mut pending: BTreeMap<u64, Result<Vec<u8>, CompileError>> = BTreeMap::new();
+            let mut next_dispatch = 0_u64;
+            let mut next_emit = 0_u64;
+            let mut in_flight = 0_usize;
+            let mut dispatch_enabled = true;
+            while next_emit < total_frames {
+                while dispatch_enabled && in_flight < window && next_dispatch < total_frames {
+                    work_tx
+                        .send(next_dispatch)
+                        .map_err(|_| CompileError::ParallelCompile {
+                            message: "frame work channel closed unexpectedly".to_string(),
+                        })?;
+                    next_dispatch += 1;
+                    in_flight += 1;
+                }
+                if in_flight == 0 {
+                    return Err(CompileError::ParallelCompile {
+                        message: format!(
+                            "parallel compiler stalled before frame {next_emit} of {total_frames}"
+                        ),
+                    });
+                }
+                let (frame_index, result) =
+                    result_rx
+                        .recv()
+                        .map_err(|_| CompileError::ParallelCompile {
+                            message: format!(
+                                "frame result channel closed while waiting for frame {next_emit}"
+                            ),
+                        })?;
+                if frame_index == u64::MAX {
+                    return match result {
+                        Err(error) => Err(error),
+                        Ok(_) => Err(CompileError::ParallelCompile {
+                            message: "worker reported internal queue failure".to_string(),
+                        }),
+                    };
+                }
+                if frame_index >= total_frames {
+                    return Err(CompileError::ParallelCompile {
+                        message: format!("worker reported out-of-range frame {frame_index}"),
+                    });
+                }
+                in_flight = in_flight.saturating_sub(1);
+                if result.is_err() {
+                    dispatch_enabled = false;
+                }
+                pending.insert(frame_index, result);
+                while let Some(frame_result) = pending.remove(&next_emit) {
+                    let bytes = frame_result?;
+                    on_frame(next_emit, &bytes)?;
+                    next_emit += 1;
+                }
+            }
+            Ok(())
+        })();
+        drop(work_tx);
+        let mut panicked = false;
+        for handle in handles {
+            if handle.join().is_err() {
+                panicked = true;
+            }
+        }
+        match scheduler_result {
+            Err(error) => Err(error),
+            Ok(()) if panicked => Err(CompileError::ParallelCompile {
+                message: "a frame worker thread panicked".to_string(),
+            }),
+            Ok(()) => Ok(()),
+        }
+    })
+}
+
+/// Compiles arbitrary exact continuous scene times into frame programs using
+/// `output_fps` and sequential output frame indices `0..times.len()`.
+///
+/// Times are expressed in the scene's source frame clock (fractional frames
+/// allowed). Full keyframe tracks are evaluated at these exact times without
+/// slicing or clamping outer keys, so rendering a sub-range or resampling a
+/// 90 fps scene to 24 fps preserves curve shape.
+pub fn compile_scene_at_times(
+    scene: &NormalizedScene,
+    times: &[f64],
+    output_fps: rastr_ir::Rational,
+) -> Result<Vec<FrameProgram>, CompileError> {
+    if output_fps.num == 0 || output_fps.den == 0 {
+        return Err(CompileError::InvalidFpsFormat {
+            value: format!("{}/{}", output_fps.num, output_fps.den),
+        });
+    }
+    let expanded = expand(scene)?;
+    let baked = bake_simulations(scene, &expanded)?;
+    let mut assets = CompileAssets::new(scene.base_dir.clone());
+    let mut frames = Vec::with_capacity(times.len());
+    for (output_index, &time) in times.iter().enumerate() {
+        if !time.is_finite() {
+            return Err(CompileError::InvalidGeometry {
+                id: "<scene>".to_string(),
+                message: format!("compile_scene_at_times: non-finite time {time}"),
+            });
+        }
+        let output_index = u64::try_from(output_index)
+            .map_err(|_| CompileError::FrameIndexOverflow { frame: u64::MAX })?;
+        frames.push(compile_frame_at(
+            scene,
+            &expanded,
+            &baked,
+            output_index,
+            time,
+            output_fps,
+            &mut assets,
+        )?);
+    }
+    Ok(frames)
+}
+
 /// Compiles a validated scene into canonical `.rbc` bytes, one per frame.
 pub fn compile_scene_to_rbc(scene: &NormalizedScene) -> Result<Vec<Vec<u8>>, CompileError> {
-    let frames = compile_scene_to_frames(scene)?;
-    let mut out = Vec::with_capacity(frames.len());
-    for program in &frames {
-        out.push(encode_rbc(program)?);
-    }
-    Ok(out)
+    compile_scene_to_rbc_with_jobs(scene, 1)
 }
 
 /// Compiles scene YAML into one [`FrameProgram`] per frame.
@@ -111,13 +383,33 @@ fn compile_frame(
     frame_index: u64,
     assets: &mut CompileAssets,
 ) -> Result<FrameProgram, CompileError> {
+    compile_frame_at(
+        scene,
+        expanded,
+        baked,
+        frame_index,
+        frame_index as f64,
+        scene.fps,
+        assets,
+    )
+}
+
+fn compile_frame_at(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    baked: &BakedSimulation,
+    output_frame_index: u64,
+    time: f64,
+    output_fps: rastr_ir::Rational,
+    assets: &mut CompileAssets,
+) -> Result<FrameProgram, CompileError> {
     let width = scene.width;
     let height = scene.height;
     let ops = if scene.post_effects.is_empty() {
-        let (_, ops) = render_base(scene, expanded, baked, frame_index as f64, true, assets)?;
+        let (_, ops) = render_base(scene, expanded, baked, time, true, assets)?;
         ops
     } else {
-        let canvas = render_with_global_post(scene, expanded, baked, frame_index, assets)?;
+        let canvas = render_with_global_post(scene, expanded, baked, time, assets)?;
         let pixels = canvas.to_rgb_bytes();
         let w = u32::try_from(canvas.width).map_err(|_| CompileError::InvalidGeometry {
             id: "<scene>".to_string(),
@@ -144,8 +436,8 @@ fn compile_frame(
         header: FrameHeader {
             width,
             height,
-            frame_index,
-            rate: scene.fps,
+            frame_index: output_frame_index,
+            rate: output_fps,
         },
         ops,
     };
@@ -157,10 +449,9 @@ fn render_with_global_post(
     scene: &NormalizedScene,
     expanded: &[ExpandedElement],
     baked: &BakedSimulation,
-    frame_index: u64,
+    frame_time: f64,
     assets: &mut CompileAssets,
 ) -> Result<Canvas, CompileError> {
-    let frame_time = frame_index as f64;
     let global_motion = scene.post_effects.iter().find_map(|effect| match effect {
         EffectSpec::MotionBlur {
             samples,
@@ -199,6 +490,21 @@ fn render_with_global_post(
                 gamma,
             } => canvas.color_grade(*brightness, *contrast, *saturation, *gamma),
             EffectSpec::MotionBlur { .. } => {}
+            other => {
+                let mut rgba: Vec<[f64; 4]> = canvas
+                    .pixels
+                    .iter()
+                    .map(|pixel| [pixel[0], pixel[1], pixel[2], 1.0])
+                    .collect();
+                crate::effects::apply_rgba_effect(&mut rgba, width, height, other)?;
+                for (pixel, source) in canvas.pixels.iter_mut().zip(rgba.iter()) {
+                    *pixel = [
+                        source[0].clamp(0.0, 1.0),
+                        source[1].clamp(0.0, 1.0),
+                        source[2].clamp(0.0, 1.0),
+                    ];
+                }
+            }
         }
     }
     Ok(canvas)
@@ -220,6 +526,33 @@ fn render_base(
         id: "<scene>".to_string(),
         message: "canvas height does not fit usize".to_string(),
     })?;
+    if scene_uses_3d(scene, expanded) {
+        let rendered = if scene
+            .camera3d
+            .as_ref()
+            .is_some_and(|camera| camera.uses_physical_optics())
+        {
+            render_3d_physical(scene, expanded, baked, time, assets, width, height)?
+        } else {
+            let simulated = evaluate_scene_simulated(expanded, time, baked)?;
+            render_base_3d(scene, expanded, &simulated, time, assets, width, height)?
+        };
+        let mut ops = Vec::new();
+        if collect_ops {
+            ops.push(Op::Clear {
+                rgb: scene.background,
+            });
+            ops.push(Op::BlitPixels {
+                offset: 0,
+                stride: width,
+                w: scene.width,
+                h: scene.height,
+                pixels: rendered.to_rgb_bytes(),
+            });
+        }
+        return Ok((rendered, ops));
+    }
+
     let mut canvas = Canvas::new(width, height, scene.background);
     let mut ops = Vec::new();
     if collect_ops {
@@ -289,6 +622,9 @@ fn render_base(
                 id: resolved.id.clone(),
             }
         })?;
+        if meta.matte_only {
+            continue;
+        }
 
         // Particle emitter elements render their baked clouds instead of the
         // element's own base rect.
@@ -310,11 +646,16 @@ fn render_base(
                 && anim_vec2_is_constant(&meta.anchor, [0.0, 0.0])
                 && meta.parent.is_none();
             if !particles.is_empty() && !fast_emitter {
-                return Err(CompileError::UnsupportedFeature {
-                    id: resolved.id.clone(),
-                    frame: time.floor().max(0.0) as u64,
-                    feature: "composited particle emitter (transform/blend/effects/mask/opacity/shape/parent)",
-                });
+                render_composited_particles(
+                    scene,
+                    meta,
+                    resolved,
+                    particles,
+                    &mut canvas,
+                    &mut ops,
+                    collect_ops,
+                )?;
+                continue;
             }
             for (particle_index, particle) in particles.iter().enumerate() {
                 let id = format!("{}[{particle_index}]", resolved.id);
@@ -522,6 +863,8 @@ fn render_base(
                     line_height,
                     align,
                     typewriter,
+                    overflow,
+                    animators,
                 } => {
                     let local_time = meta.time_remap.local_time_f64(*sample_time);
                     let progress = match typewriter {
@@ -540,7 +883,14 @@ fn render_base(
                         progress,
                         dim: *dim,
                         base_dir: &scene.base_dir,
+                        overflow: *overflow,
+                        animators,
+                        local_time,
+                        local_range: meta.local_range,
                     })?)
+                }
+                ShapeSpec::LinearGradient { start, end, angle } => {
+                    Some(render_linear_gradient_rgba(*dim, *start, *end, *angle))
                 }
                 ShapeSpec::Image { path, fit } => {
                     Some(render_image(assets, &resolved.id, path, *fit, *dim)?)
@@ -622,6 +972,613 @@ fn render_base(
     }
 
     Ok((canvas, ops))
+}
+
+fn scene_uses_3d(scene: &NormalizedScene, expanded: &[ExpandedElement]) -> bool {
+    if scene.camera3d.is_some() {
+        return true;
+    }
+    expanded.iter().any(|element| {
+        element.is_3d
+            || matches!(element.shape, ShapeSpec::Model3d { .. })
+            || !anim_scalar_is_constant(&element.z, 0.0)
+            || !anim_scalar_is_constant(&element.rotate_x, 0.0)
+            || !anim_scalar_is_constant(&element.rotate_y, 0.0)
+            || !anim_scalar_is_constant(&element.rotate_z, 0.0)
+            || element.transform3d != crate::scene3d::NormalizedTransform3d::default()
+    })
+}
+
+fn render_linear_gradient_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: f64) -> RgbaBuffer {
+    let out_w = dim[0].round().max(1.0) as usize;
+    let out_h = dim[1].round().max(1.0) as usize;
+    let mut buffer = RgbaBuffer::new(out_w, out_h);
+    let (sin_a, cos_a) = crate::math::sin_cos_deg(angle_deg);
+    let corners = [[0.0, 0.0], [dim[0], 0.0], [dim[0], dim[1]], [0.0, dim[1]]];
+    let mut min_proj = f64::INFINITY;
+    let mut max_proj = f64::NEG_INFINITY;
+    for corner in corners {
+        let proj = corner[0] * cos_a + corner[1] * sin_a;
+        min_proj = min_proj.min(proj);
+        max_proj = max_proj.max(proj);
+    }
+    let span = (max_proj - min_proj).max(1e-9);
+    let c0 = [
+        f64::from(start.0[0]) / 255.0,
+        f64::from(start.0[1]) / 255.0,
+        f64::from(start.0[2]) / 255.0,
+    ];
+    let c1 = [
+        f64::from(end.0[0]) / 255.0,
+        f64::from(end.0[1]) / 255.0,
+        f64::from(end.0[2]) / 255.0,
+    ];
+    for py in 0..out_h {
+        for px in 0..out_w {
+            let x = (px as f64 + 0.5) / out_w as f64 * dim[0];
+            let y = (py as f64 + 0.5) / out_h as f64 * dim[1];
+            let proj = x * cos_a + y * sin_a;
+            let t = ((proj - min_proj) / span).clamp(0.0, 1.0);
+            let color = [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+            ];
+            buffer.set_pixel_straight(px, py, color, 1.0);
+        }
+    }
+    buffer
+}
+
+fn build_local_rgba_source(
+    scene: &NormalizedScene,
+    assets: &mut CompileAssets,
+    meta: &ExpandedElement,
+    resolved: &crate::eval::ResolvedElement,
+    time: f64,
+    dim: [f64; 2],
+) -> Result<Option<RgbaBuffer>, CompileError> {
+    let local_time = meta.time_remap.local_time_f64(time);
+    match &meta.shape {
+        ShapeSpec::Text {
+            content,
+            font_path,
+            font_size,
+            color,
+            letter_spacing,
+            line_height,
+            align,
+            typewriter,
+            overflow,
+            animators,
+        } => {
+            let progress = match typewriter {
+                Some(track) => track.sample_f64(local_time).clamp(0.0, 1.0),
+                None => 1.0,
+            };
+            Ok(Some(rasterize_text(&TextRasterParams {
+                id: &resolved.id,
+                content,
+                font_path: font_path.as_deref(),
+                font_size: *font_size,
+                color: *color,
+                letter_spacing: *letter_spacing,
+                line_height: *line_height,
+                align: *align,
+                progress,
+                dim,
+                base_dir: &scene.base_dir,
+                overflow: *overflow,
+                animators,
+                local_time,
+                local_range: meta.local_range,
+            })?))
+        }
+        ShapeSpec::Image { path, fit } => {
+            Ok(Some(render_image(assets, &resolved.id, path, *fit, dim)?))
+        }
+        ShapeSpec::SvgPath { data, fill, stroke } => Ok(Some(render_svg_path(
+            &resolved.id,
+            data,
+            *fill,
+            *stroke,
+            dim,
+        )?)),
+        ShapeSpec::Video {
+            path,
+            start_frame,
+            speed,
+            loop_clip,
+        } => {
+            let frame_index = video_source_frame(
+                assets,
+                &resolved.id,
+                path,
+                *start_frame,
+                *speed,
+                *loop_clip,
+                local_time,
+                meta.local_range,
+            )?;
+            let decoded = load_video_frame(assets, &resolved.id, path, frame_index)?;
+            Ok(Some(render_decoded_image(&decoded, FitMode::Contain, dim)))
+        }
+        ShapeSpec::LinearGradient { start, end, angle } => {
+            Ok(Some(render_linear_gradient_rgba(dim, *start, *end, *angle)))
+        }
+        ShapeSpec::Model3d { .. } => Ok(None),
+        _ => {
+            let out_w = dim[0].round().max(1.0) as usize;
+            let out_h = dim[1].round().max(1.0) as usize;
+            let mut buffer = RgbaBuffer::new(out_w, out_h);
+            let color = [
+                f64::from(resolved.rgb.0[0]) / 255.0,
+                f64::from(resolved.rgb.0[1]) / 255.0,
+                f64::from(resolved.rgb.0[2]) / 255.0,
+            ];
+            for py in 0..out_h {
+                for px in 0..out_w {
+                    let coverage = match meta.sampling {
+                        crate::composite::SamplingMode::Nearest => {
+                            let local = [
+                                (px as f64 + 0.5) / out_w as f64 * dim[0],
+                                (py as f64 + 0.5) / out_h as f64 * dim[1],
+                            ];
+                            if shape_contains(&meta.shape, local, dim) {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        crate::composite::SamplingMode::Bilinear => {
+                            let mut hits = 0_u32;
+                            for sy in 0..2 {
+                                for sx in 0..2 {
+                                    let local = [
+                                        (px as f64 + 0.25 + 0.5 * sx as f64) / out_w as f64
+                                            * dim[0],
+                                        (py as f64 + 0.25 + 0.5 * sy as f64) / out_h as f64
+                                            * dim[1],
+                                    ];
+                                    if shape_contains(&meta.shape, local, dim) {
+                                        hits += 1;
+                                    }
+                                }
+                            }
+                            f64::from(hits) / 4.0
+                        }
+                    };
+                    if coverage > 0.0 {
+                        buffer.set_pixel_straight(px, py, color, coverage);
+                    }
+                }
+            }
+            Ok(Some(buffer))
+        }
+    }
+}
+
+struct MaskApply3d<'a> {
+    source: &'a mut RgbaBuffer,
+    dim: [f64; 2],
+    element_world: Affine2D,
+    meta: &'a ExpandedElement,
+    meta_by_id: &'a BTreeMap<&'a str, &'a ExpandedElement>,
+    state_by_id: &'a BTreeMap<&'a str, &'a crate::eval::SimulatedElement>,
+    scene: &'a NormalizedScene,
+    assets: &'a mut CompileAssets,
+    time: f64,
+    id: &'a str,
+}
+
+fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
+    let MaskApply3d {
+        source,
+        dim,
+        element_world,
+        meta,
+        meta_by_id,
+        state_by_id,
+        scene,
+        assets,
+        time,
+        id,
+    } = ctx;
+    let Some(mask) = &meta.mask else {
+        return Ok(());
+    };
+    let target_state =
+        state_by_id
+            .get(mask.target.as_str())
+            .ok_or_else(|| CompileError::UnknownMaskTarget {
+                id: id.to_string(),
+                target: mask.target.clone(),
+            })?;
+    let target_meta =
+        meta_by_id
+            .get(mask.target.as_str())
+            .ok_or_else(|| CompileError::UnknownMaskTarget {
+                id: id.to_string(),
+                target: mask.target.clone(),
+            })?;
+    let active = target_state.element.active;
+    let target_world_inv = if active {
+        target_state.element.world.inverse()
+    } else {
+        None
+    };
+    let target_dim = target_state.element.dim;
+    let target_rgb = target_state.element.rgb;
+    // Build the mask layer's actual premultiplied RGBA texture so image/text/
+    // video mask sources use their real alpha/luma rather than only a bounding
+    // box. Shape primitives fall back to their local raster buffer as well.
+    let mask_source_timed = if active && target_dim[0] > 0.0 && target_dim[1] > 0.0 {
+        build_local_rgba_source(
+            scene,
+            assets,
+            target_meta,
+            &target_state.element,
+            time,
+            target_dim,
+        )?
+    } else {
+        None
+    };
+    let fallback_shape = if active {
+        target_meta.shape.clone()
+    } else {
+        ShapeSpec::Polygon { points: Vec::new() }
+    };
+    let fallback_luma = 0.2126 * f64::from(target_rgb.0[0]) / 255.0
+        + 0.7152 * f64::from(target_rgb.0[1]) / 255.0
+        + 0.0722 * f64::from(target_rgb.0[2]) / 255.0;
+    for py in 0..source.height {
+        for px in 0..source.width {
+            let local = [
+                (px as f64 + 0.5) / source.width as f64 * dim[0],
+                (py as f64 + 0.5) / source.height as f64 * dim[1],
+            ];
+            let canvas_point = element_world.apply_point(local);
+            let (coverage, luma) = if let Some(inverse) = target_world_inv {
+                let target_local = inverse.apply_point(canvas_point);
+                if let Some(texture) = &mask_source_timed {
+                    let u = target_local[0] / target_dim[0];
+                    let v = target_local[1] / target_dim[1];
+                    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+                        (0.0, fallback_luma)
+                    } else {
+                        let sample = texture.sample_normalized(u, v);
+                        let alpha = sample[3].clamp(0.0, 1.0);
+                        let luma = if alpha > 1e-12 {
+                            (0.2126 * sample[0] / alpha
+                                + 0.7152 * sample[1] / alpha
+                                + 0.0722 * sample[2] / alpha)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        (alpha, luma)
+                    }
+                } else if shape_contains(&fallback_shape, target_local, target_dim) {
+                    (1.0, fallback_luma)
+                } else {
+                    (0.0, fallback_luma)
+                }
+            } else {
+                (0.0, fallback_luma)
+            };
+            let alpha = match mask.mode {
+                crate::composite::MaskMode::Alpha => coverage,
+                crate::composite::MaskMode::InvertedAlpha
+                | crate::composite::MaskMode::AlphaInverted => 1.0 - coverage,
+                crate::composite::MaskMode::Luma => coverage * luma,
+                crate::composite::MaskMode::LumaInverted => coverage * (1.0 - luma),
+            };
+            if alpha <= 0.0 {
+                source.pixels[py * source.width + px] = [0.0; 4];
+            } else if alpha < 1.0 {
+                let pixel = &mut source.pixels[py * source.width + px];
+                for channel in pixel.iter_mut() {
+                    *channel *= alpha;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_base_3d(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    simulated: &[crate::eval::SimulatedElement],
+    time: f64,
+    assets: &mut CompileAssets,
+    width: usize,
+    height: usize,
+) -> Result<Canvas, CompileError> {
+    let (quads, meshes) = build_3d_objects(scene, expanded, simulated, time, assets)?;
+    let rendered = render_3d_scene(scene, &quads, &meshes, time, width, height)?;
+    let mut canvas = Canvas::new(width, height, scene.background);
+    for (index, pixel) in rendered.pixels.iter().enumerate() {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        for channel in 0..3 {
+            canvas.pixels[index][channel] =
+                (pixel[channel] + canvas.pixels[index][channel] * (1.0 - alpha)).clamp(0.0, 1.0);
+        }
+    }
+    Ok(canvas)
+}
+
+fn build_3d_objects(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    simulated: &[crate::eval::SimulatedElement],
+    time: f64,
+    assets: &mut CompileAssets,
+) -> Result<(Vec<Quad3d>, Vec<Mesh3d>), CompileError> {
+    let meta_by_id: BTreeMap<&str, &ExpandedElement> = expanded
+        .iter()
+        .map(|element| (element.id.as_str(), element))
+        .collect();
+    let state_by_id: BTreeMap<&str, &crate::eval::SimulatedElement> = simulated
+        .iter()
+        .map(|item| (item.element.id.as_str(), item))
+        .collect();
+    let worlds = resolve_world_matrices(scene, expanded, simulated, time)?;
+    let mut quads: Vec<Quad3d> = Vec::new();
+    let mut meshes: Vec<Mesh3d> = Vec::new();
+    for (order, item) in simulated.iter().enumerate() {
+        let resolved = &item.element;
+        if !resolved.active {
+            continue;
+        }
+        let meta = *meta_by_id.get(resolved.id.as_str()).ok_or_else(|| {
+            CompileError::WorldMatrixMissing {
+                id: resolved.id.clone(),
+            }
+        })?;
+        if meta.matte_only || resolved.local.opacity <= 0.0 {
+            continue;
+        }
+        if matches!(
+            meta.simulation,
+            Some(NormalizedSimulation::ParticleEmitter(_))
+        ) {
+            return Err(CompileError::UnsupportedFeature {
+                id: resolved.id.clone(),
+                frame: time.floor().max(0.0) as u64,
+                feature: "particle emitter in unified 3D scene",
+            });
+        }
+        let world =
+            *worlds
+                .get(resolved.id.as_str())
+                .ok_or_else(|| CompileError::WorldMatrixMissing {
+                    id: resolved.id.clone(),
+                })?;
+        if let ShapeSpec::Model3d { path, material } = &meta.shape {
+            let mesh = crate::scene3d::load_mesh(assets, &resolved.id, path)?;
+            meshes.push(Mesh3d {
+                id: resolved.id.clone(),
+                order,
+                world,
+                mesh,
+                material: material.clone(),
+                opacity: resolved.local.opacity,
+            });
+            continue;
+        }
+        let dim = resolved.dim;
+        if dim[0] <= 0.0 || dim[1] <= 0.0 {
+            continue;
+        }
+        let Some(mut source) = build_local_rgba_source(scene, assets, meta, resolved, time, dim)?
+        else {
+            continue;
+        };
+        for effect in &meta.effects {
+            if matches!(effect, EffectSpec::MotionBlur { .. }) {
+                continue;
+            }
+            crate::effects::apply_rgba_effect(
+                &mut source.pixels,
+                source.width,
+                source.height,
+                effect,
+            )?;
+        }
+        apply_mask_to_source_3d(MaskApply3d {
+            source: &mut source,
+            dim,
+            element_world: resolved.world,
+            meta,
+            meta_by_id: &meta_by_id,
+            state_by_id: &state_by_id,
+            scene,
+            assets,
+            time,
+            id: &resolved.id,
+        })?;
+        let opaque = resolved.local.opacity >= 0.999
+            && meta.blend == BlendMode::Normal
+            && source.pixels.iter().all(|pixel| pixel[3] >= 0.999);
+        quads.push(Quad3d {
+            id: resolved.id.clone(),
+            order,
+            world,
+            dim,
+            source,
+            opacity: resolved.local.opacity,
+            blend: meta.blend,
+            opaque,
+        });
+    }
+    Ok((quads, meshes))
+}
+
+/// Physical camera path: temporal shutter integration in linear HDR, lens DOF,
+/// exposure, optical bloom, filmic tone mapping, and sRGB encoding.
+fn render_3d_physical(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    baked: &BakedSimulation,
+    time: f64,
+    assets: &mut CompileAssets,
+    width: usize,
+    height: usize,
+) -> Result<Canvas, CompileError> {
+    let camera = scene
+        .camera3d
+        .as_ref()
+        .ok_or_else(|| CompileError::InvalidGeometry {
+            id: "<camera3d>".to_string(),
+            message: "physical camera path requires camera3d".to_string(),
+        })?;
+    let shutter = camera.shutter.unwrap_or_default();
+    let samples = shutter_sample_times(time, &shutter);
+    if samples.is_empty() {
+        return Err(CompileError::InvalidGeometry {
+            id: "<camera3d.shutter>".to_string(),
+            message: "shutter produced zero temporal samples".to_string(),
+        });
+    }
+    let weight = 1.0 / samples.len() as f64;
+    let background_srgb = [
+        f64::from(scene.background.0[0]) / 255.0,
+        f64::from(scene.background.0[1]) / 255.0,
+        f64::from(scene.background.0[2]) / 255.0,
+    ];
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| CompileError::InvalidGeometry {
+            id: "<scene>".to_string(),
+            message: "canvas dimensions overflow".to_string(),
+        })?;
+    let mut accum = HdrBuffer {
+        width,
+        height,
+        rgba: vec![[0.0; 4]; pixel_count],
+        depth: vec![f64::INFINITY; pixel_count],
+    };
+    let mut depth_sum = vec![0.0_f64; pixel_count];
+    let mut depth_weight = vec![0.0_f64; pixel_count];
+    for sample_time in samples {
+        let simulated = evaluate_scene_simulated(expanded, sample_time, baked)?;
+        let (quads, meshes) = build_3d_objects(scene, expanded, &simulated, sample_time, assets)?;
+        let raw = render_3d_scene_raw(scene, &quads, &meshes, sample_time, width, height)?;
+        let sample = display_rgba_to_hdr(width, height, &raw.pixels, &raw.depth, background_srgb);
+        accum.add_weighted(&sample, weight)?;
+        for index in 0..pixel_count {
+            let depth = sample.depth[index];
+            if depth.is_finite() {
+                depth_sum[index] += depth * weight;
+                depth_weight[index] += weight;
+            }
+        }
+    }
+    for index in 0..pixel_count {
+        if depth_weight[index] > 0.0 {
+            accum.depth[index] = depth_sum[index] / depth_weight[index];
+        }
+    }
+    if let Some(lens) = &camera.lens {
+        let focus = crate::scene3d::sample_scalar(&lens.focus_distance, time, [0, scene.frames]);
+        apply_dof_hdr(&mut accum, lens, focus)?;
+    }
+    let pixels = finalize_hdr_to_srgb(
+        &accum,
+        camera.exposure_ev,
+        camera.bloom.as_ref(),
+        camera.tone_map,
+    )?;
+    Ok(Canvas {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Renders a particle emitter that uses per-element effects, masks, blend
+/// modes, opacity, non-rect shapes, or parent transforms by rasterizing each
+/// baked particle through the normal shared layer pipeline.
+fn render_composited_particles(
+    scene: &NormalizedScene,
+    meta: &ExpandedElement,
+    resolved: &crate::eval::ResolvedElement,
+    particles: &[crate::sim::BakedParticle],
+    canvas: &mut Canvas,
+    ops: &mut Vec<Op>,
+    collect_ops: bool,
+) -> Result<(), CompileError> {
+    let width = canvas.width;
+    for (particle_index, particle) in particles.iter().enumerate() {
+        let id = format!("{}[{particle_index}]", resolved.id);
+        validate_shape_for_dim(&id, &meta.shape, particle.dim, particle.pos[0])?;
+        let particle_resolved = crate::eval::ResolvedElement {
+            id: id.clone(),
+            parent: resolved.parent.clone(),
+            range: resolved.range,
+            active: true,
+            local: resolved.local,
+            world: resolved.world,
+            dim: particle.dim,
+            rgb: particle.rgb,
+        };
+        let padding = f64::from(effect_padding(&meta.effects));
+        let Some((x0, y0, region_w, region_h)) = layer_bounds(
+            &id,
+            &meta.shape,
+            particle_resolved.world,
+            particle.dim,
+            scene.width,
+            scene.height,
+            padding,
+        )?
+        else {
+            continue;
+        };
+        let region_w_usize = region_w;
+        let region_h_usize = region_h;
+        let mut buffer = LayerBuffer::new(x0, y0, region_w_usize, region_h_usize);
+        let params = LayerRenderParams {
+            shape: &meta.shape,
+            world: particle_resolved.world,
+            dim: particle_resolved.dim,
+            rgb: particle.rgb,
+            opacity: resolved.local.opacity,
+            sampling: meta.sampling,
+            mask: None,
+        };
+        rasterize_layer_into(&mut buffer, &params, 1.0);
+        let non_motion_effects: Vec<EffectSpec> = meta
+            .effects
+            .iter()
+            .filter(|effect| !matches!(effect, EffectSpec::MotionBlur { .. }))
+            .cloned()
+            .collect();
+        apply_layer_effects(&mut buffer, &non_motion_effects)?;
+        canvas.composite_layer(&buffer, meta.blend);
+        if collect_ops {
+            let bytes = canvas.region_rgb_bytes(x0, y0, region_w_usize, region_h_usize);
+            canvas.quantize_region_from_bytes(x0, y0, region_w_usize, region_h_usize, &bytes);
+            let w_u32 = u32::try_from(region_w_usize)
+                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?;
+            let h_u32 = u32::try_from(region_h_usize)
+                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?;
+            let px =
+                usize::try_from(x0).map_err(|_| CompileError::ClipGeometry { id: id.clone() })?;
+            let py =
+                usize::try_from(y0).map_err(|_| CompileError::ClipGeometry { id: id.clone() })?;
+            ops.push(Op::BlitPixels {
+                offset: py * width + px,
+                stride: width,
+                w: w_u32,
+                h: h_u32,
+                pixels: bytes,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_shape_for_dim(
@@ -818,6 +1775,36 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
     out.push_str(&format!("fps {}/{}\n", scene.fps.num, scene.fps.den));
     out.push_str(&format!("frames {}\n", scene.frames));
     out.push_str(&format!("background {}\n", format_rgb(scene.background)));
+    if let Some(camera) = &scene.camera3d {
+        if camera.uses_physical_optics() {
+            out.push_str(&format!(
+                "camera_optics exposure_ev {:.4} tone_map {}\n",
+                camera.exposure_ev,
+                camera.tone_map.as_str()
+            ));
+            if let Some(shutter) = &camera.shutter {
+                out.push_str(&format!(
+                    "  shutter angle_deg {:.4} phase_deg {:.4} samples {}\n",
+                    shutter.angle_deg, shutter.phase_deg, shutter.samples
+                ));
+            }
+            if let Some(lens) = &camera.lens {
+                out.push_str(&format!(
+                    "  lens focal_length_mm {:.4} sensor_width_mm {:.4} f_stop {:.4} max_coc_px {:.4}\n",
+                    lens.focal_length_mm,
+                    lens.sensor_width_mm,
+                    lens.f_stop,
+                    lens.max_coc_px
+                ));
+            }
+            if let Some(bloom) = &camera.bloom {
+                out.push_str(&format!(
+                    "  bloom threshold {:.4} soft_knee {:.4} intensity {:.4} octaves {}\n",
+                    bloom.threshold, bloom.soft_knee, bloom.intensity, bloom.octaves
+                ));
+            }
+        }
+    }
     match expand(scene) {
         Ok(elements) => {
             out.push_str(&format!("expanded {}\n", elements.len()));
@@ -860,6 +1847,7 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
             out.push_str(&format!("sims {sim_count}\n"));
             if !scene.post_effects.is_empty() {
                 out.push_str(&format!("post_effects {}\n", scene.post_effects.len()));
+                out.push_str("emitted_frame_path full_canvas_blit_pixels (post_effects active)\n");
             }
             if !scene.audio.is_empty() {
                 out.push_str(&format!("audio_clips {}\n", scene.audio.len()));
@@ -1189,6 +2177,50 @@ elements:
         assert!(summary.contains("box_0 range [1, 6)"), "{summary}");
         assert!(summary.contains("box_1 range [3, 8)"), "{summary}");
         assert!(summary.contains("box_2 range [5, 10)"), "{summary}");
+        Ok(())
+    }
+
+    #[test]
+    fn plan_summary_reports_emitted_frame_path_when_post_effects_active()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_yaml = "\
+canvas:
+  width: 8
+  height: 8
+  fps: 30/1
+  frames: 2
+  background: \"#102030\"
+elements:
+  - id: box
+    range: [0, 2]
+    pos: [2, 2]
+    dim: [4, 4]
+    fill: \"#ff8000\"
+";
+        let with_post_yaml = format!(
+            "{base_yaml}post_effects:
+  - type: color_grade
+    brightness: 0.05
+    contrast: 1.1
+    saturation: 0.9
+    gamma: 1.0
+"
+        );
+
+        let without_post = plan_summary(&compile_scene(base_yaml)?);
+        assert!(
+            !without_post
+                .contains("emitted_frame_path full_canvas_blit_pixels (post_effects active)"),
+            "{without_post}"
+        );
+
+        let with_post = plan_summary(&compile_scene(&with_post_yaml)?);
+        assert!(
+            with_post.contains(
+                "post_effects 1\nemitted_frame_path full_canvas_blit_pixels (post_effects active)\n"
+            ),
+            "{with_post}"
+        );
         Ok(())
     }
 
@@ -1553,6 +2585,392 @@ elements:
         assert_eq!(a, b);
         let frames = compile_yaml(yaml)?;
         frames[0].validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn camera_optics_yaml_validates_strictly_and_reports_plan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 48
+  height: 48
+  fps: 30/1
+  frames: 4
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+  exposure_ev: 0.5
+  tone_map: aces_filmic
+  shutter: {angle_deg: 180, phase_deg: -90, samples: 8}
+  lens: {focal_length_mm: 35, sensor_width_mm: 36, f_stop: 2.8, focus_distance: 1500, max_coc_px: 24}
+  bloom: {threshold: 0.8, soft_knee: 0.3, intensity: 0.2, octaves: 4}
+elements:
+  - id: card
+    range: [0, 4]
+    is_3d: true
+    pos: [24, 24]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: \"#808080\"
+";
+        let scene = compile_scene(yaml)?;
+        let plan = plan_summary(&scene);
+        assert!(plan.contains("camera_optics exposure_ev 0.5000 tone_map aces_filmic"));
+        assert!(plan.contains("shutter angle_deg 180.0000 phase_deg -90.0000 samples 8"));
+        assert!(plan.contains(
+            "lens focal_length_mm 35.0000 sensor_width_mm 36.0000 f_stop 2.8000 max_coc_px 24.0000"
+        ));
+        assert!(
+            plan.contains("bloom threshold 0.8000 soft_knee 0.3000 intensity 0.2000 octaves 4")
+        );
+        let frames = compile_scene_to_frames(&scene)?;
+        assert_eq!(frames.len(), 4);
+        assert_eq!(&frames[1], &compile_scene_to_frames(&scene)?[1]);
+
+        // Unknown optics keys fail loudly.
+        let unknown = yaml.replace(
+            "tone_map: aces_filmic",
+            "tone_map: aces_filmic\n  mystery: 1",
+        );
+        assert!(compile_scene(&unknown).is_err());
+        // Out-of-range exposure fails.
+        let bad_exposure = yaml.replace("exposure_ev: 0.5", "exposure_ev: 31");
+        assert!(compile_scene(&bad_exposure).is_err());
+        // Invalid shutter samples/angle fail.
+        assert!(compile_scene(&yaml.replace("samples: 8", "samples: 0")).is_err());
+        assert!(compile_scene(&yaml.replace("samples: 8", "samples: 33")).is_err());
+        assert!(compile_scene(&yaml.replace("angle_deg: 180", "angle_deg: 361")).is_err());
+        // Invalid lens f-stop and bloom octaves fail.
+        assert!(compile_scene(&yaml.replace("f_stop: 2.8", "f_stop: 0")).is_err());
+        assert!(compile_scene(&yaml.replace("octaves: 4", "octaves: 0")).is_err());
+        // lens + legacy dof conflict is explicit.
+        let conflict = yaml.replace(
+            "max_coc_px: 24}",
+            "max_coc_px: 24}\n  dof: {focus_distance: 10, near_range: 2, far_range: 5, max_blur: 2}",
+        );
+        assert!(compile_scene(&conflict).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shutter_temporal_integration_matches_linear_subframe_average()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 3
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+  shutter: {angle_deg: 360, phase_deg: -180, samples: 8}
+elements:
+  - id: moving
+    range: [0, 3]
+    is_3d: true
+    pos:
+      from: [16, 32]
+      to: [48, 32]
+      curve: linear
+    anchor: [4, 4]
+    dim: [8, 8]
+    fill: \"#ffffff\"
+";
+        let scene = compile_scene(yaml)?;
+        let expanded = crate::expand::expand(&scene)?;
+        let baked = crate::sim::bake_simulations(&scene, &expanded)?;
+        let mut assets = CompileAssets::new(scene.base_dir.clone());
+        let blurred = render_3d_physical(&scene, &expanded, &baked, 1.0, &mut assets, 64, 64)?;
+        let shutter = scene
+            .camera3d
+            .as_ref()
+            .and_then(|camera| camera.shutter)
+            .ok_or("missing shutter")?;
+        let times = crate::camera_optics::shutter_sample_times(1.0, &shutter);
+        let mut single_scene = scene.clone();
+        if let Some(camera) = &mut single_scene.camera3d {
+            camera.shutter = None;
+        }
+        let mut linear_acc = vec![[0.0_f64; 3]; 64 * 64];
+        for sample_time in &times {
+            let canvas = render_3d_physical(
+                &single_scene,
+                &expanded,
+                &baked,
+                *sample_time,
+                &mut assets,
+                64,
+                64,
+            )?;
+            for (acc, pixel) in linear_acc.iter_mut().zip(canvas.pixels.iter()) {
+                for channel in 0..3 {
+                    acc[channel] +=
+                        crate::camera_optics::srgb_to_linear(pixel[channel]) / times.len() as f64;
+                }
+            }
+        }
+        for (acc, pixel) in linear_acc.iter().zip(blurred.pixels.iter()) {
+            for channel in 0..3 {
+                let expected = crate::camera_optics::linear_to_srgb(acc[channel]);
+                assert!(
+                    (pixel[channel] - expected).abs() < 1.0e-8,
+                    "shutter result must equal linear average: got {}, expected {}",
+                    pixel[channel],
+                    expected
+                );
+            }
+        }
+        assert!(
+            blurred
+                .pixels
+                .chunks_exact(1)
+                .any(|pixel| pixel[0][0] > 0.0),
+            "shutter-averaged moving quad must be visible"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exposure_tone_map_bloom_and_lens_are_deterministic() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base = "\
+canvas:
+  width: 48
+  height: 48
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+%s
+elements:
+  - id: card
+    range: [0, 1]
+    is_3d: true
+    pos: [24, 24]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: \"#808080\"
+";
+        let render = |optics: &str| -> Result<Vec<[f64; 3]>, Box<dyn std::error::Error>> {
+            let yaml = base.replace("%s", optics);
+            let scene = compile_scene(&yaml)?;
+            let expanded = crate::expand::expand(&scene)?;
+            let baked = crate::sim::bake_simulations(&scene, &expanded)?;
+            let mut assets = CompileAssets::new(scene.base_dir.clone());
+            let canvas = render_3d_physical(&scene, &expanded, &baked, 0.0, &mut assets, 48, 48)?;
+            Ok(canvas.pixels)
+        };
+        let plain = render("")?;
+        let exposure = render("  exposure_ev: 1.0")?;
+        let aces = render("  exposure_ev: 1.0\n  tone_map: aces_filmic")?;
+        let lens = render(
+            "  tone_map: aces_filmic\n  lens: {focal_length_mm: 35, sensor_width_mm: 36, f_stop: 2.8, focus_distance: {keyframes: [{frame: 0, value: 1500, ease_out: linear}, {frame: 1, value: 1500, ease_out: linear}]}, max_coc_px: 12}",
+        )?;
+        let bloom = render(
+            "  exposure_ev: 1.0\n  tone_map: aces_filmic\n  bloom: {threshold: 0.2, soft_knee: 0.2, intensity: 0.4, octaves: 3}",
+        )?;
+        let center = 24 * 48 + 24;
+        assert!(exposure[center][0] > plain[center][0] + 0.02);
+        assert!((aces[center][0] - exposure[center][0]).abs() > 1.0e-4);
+        assert_eq!(
+            lens,
+            render(
+                "  tone_map: aces_filmic\n  lens: {focal_length_mm: 35, sensor_width_mm: 36, f_stop: 2.8, focus_distance: {keyframes: [{frame: 0, value: 1500, ease_out: linear}, {frame: 1, value: 1500, ease_out: linear}]}, max_coc_px: 12}"
+            )?
+        );
+        let bright_plain = plain.iter().filter(|pixel| pixel[0] > 0.005).count();
+        let bright_bloom = bloom.iter().filter(|pixel| pixel[0] > 0.005).count();
+        assert!(
+            bright_bloom >= bright_plain,
+            "bloom must not reduce lit support"
+        );
+        // Deterministic across repeated compiles.
+        let yaml = base.replace("%s", "  exposure_ev: 1.0\n  tone_map: agx\n  bloom: {threshold: 0.2, soft_knee: 0.2, intensity: 0.4, octaves: 3}");
+        let scene_a = compile_scene(&yaml)?;
+        let scene_b = compile_scene(&yaml)?;
+        assert_eq!(
+            compile_scene_to_frames(&scene_a)?,
+            compile_scene_to_frames(&scene_b)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn physical_camera_shutter_conflicts_with_global_motion_blur() {
+        let yaml = "\
+canvas:
+  width: 32
+  height: 32
+  fps: 30/1
+  frames: 2
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  fov_deg: 50
+  shutter: {angle_deg: 180, phase_deg: -90, samples: 4}
+post_effects:
+  - {type: motion_blur, samples: 2, shutter_angle: 180}
+elements:
+  - id: box
+    range: [0, 2]
+    is_3d: true
+    pos: [16, 16]
+    anchor: [4, 4]
+    dim: [8, 8]
+    fill: \"#ffffff\"
+";
+        assert!(compile_scene(yaml).is_err());
+    }
+
+    #[test]
+    fn parallel_and_sequential_compile_are_byte_identical() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let yaml = "\
+canvas:
+  width: 64
+  height: 48
+  fps: 30/1
+  frames: 16
+  background: \"#101820\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+  shutter: {angle_deg: 180, phase_deg: -90, samples: 2}
+  bloom: {threshold: 0.7, soft_knee: 0.3, intensity: 0.1, octaves: 2}
+elements:
+  - id: moving
+    range: [0, 16]
+    is_3d: true
+    pos:
+      keyframes:
+        - {frame: 0, value: [14, 24], ease_out: linear}
+        - {frame: 15, value: [50, 24], ease_out: linear}
+    anchor: [6, 6]
+    dim: [12, 12]
+    fill: \"#ff8844\"
+  - id: ring
+    range: [0, 16]
+    is_3d: true
+    pos: [32, 24]
+    anchor: [16, 16]
+    dim: [32, 32]
+    shape: ellipse
+    fill: \"#33ccff\"
+    opacity: 0.6
+    blend: screen
+";
+        let scene = compile_scene(yaml)?;
+        let seq = compile_scene_to_rbc_with_jobs(&scene, 1)?;
+        for jobs in [2_usize, 4, 8] {
+            let parallel = compile_scene_to_rbc_with_jobs(&scene, jobs)?;
+            assert_eq!(
+                parallel, seq,
+                "jobs={jobs} must match sequential bytes exactly"
+            );
+        }
+        assert_eq!(seq.len(), 16);
+        // Verify the streaming callback observes strictly ascending indices.
+        let mut seen = Vec::new();
+        compile_scene_streaming(&scene, 4, |frame_index, rbc_bytes| {
+            seen.push(frame_index);
+            assert_eq!(rbc_bytes, seq[frame_index as usize].as_slice());
+            Ok(())
+        })?;
+        assert_eq!(seen, (0..16).collect::<Vec<u64>>());
+
+        // Invalid job counts fail loudly.
+        assert!(matches!(
+            compile_scene_streaming(&scene, 0, |_, _| Ok(())),
+            Err(CompileError::InvalidJobs { jobs: 0 })
+        ));
+        assert!(matches!(
+            compile_scene_to_rbc_with_jobs(&scene, 0),
+            Err(CompileError::InvalidJobs { jobs: 0 })
+        ));
+
+        // Callback errors stop delivery cleanly and propagate.
+        let mut delivered = 0_usize;
+        let result = compile_scene_streaming(&scene, 4, |frame_index, _| {
+            delivered += 1;
+            if frame_index == 5 {
+                Err(CompileError::ParallelCompile {
+                    message: "intentional callback failure".to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(delivered, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_compile_reproduces_asset_using_scene() -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("rastr-parallel-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        // 2x2 PNG written through the same encoder used by the image crate.
+        let image = image::RgbaImage::from_raw(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+        .ok_or("bad image dimensions")?;
+        let mut png_bytes = Vec::new();
+        image.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )?;
+        std::fs::write(dir.join("tile.png"), &png_bytes)?;
+        let yaml = "\
+canvas:
+  width: 32
+  height: 32
+  fps: 30/1
+  frames: 6
+  background: \"#000000\"
+elements:
+  - id: tile
+    range: [0, 6]
+    pos:
+      keyframes:
+        - {frame: 0, value: [0, 0], ease_out: linear}
+        - {frame: 5, value: [16, 16], ease_out: linear}
+    dim: [16, 16]
+    shape: {type: image, path: tile.png, fit: stretch}
+    fill: \"#ffffff\"
+";
+        let scene = compile_scene_with_base_dir(yaml, &dir)?;
+        let sequential = compile_scene_to_rbc_with_jobs(&scene, 1)?;
+        let parallel = compile_scene_to_rbc_with_jobs(&scene, 4)?;
+        assert_eq!(sequential, parallel);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

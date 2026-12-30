@@ -11,11 +11,12 @@
   program with four pixel operations. It knows nothing about time, YAML,
   cameras, or previous frames.
 
-The current implementation is a v0.1 **2D pixel pipeline**: YAML scenes compile
-to 2D vector/raster frames (`Clear` / `FillSpan` / `BlitRect` / `BlitPixels`),
-optional WAV audio, canonical `.rbc` / `.rseq` files, PPM/PNG renders, and MP4
-output via `ffmpeg`. Three-dimensional camera/mesh/material rendering is not
-implemented; the frozen Layer 0 contract is the extension point for it.
+The current implementation compiles YAML scenes into self-contained Layer 0
+pixel frames (`Clear` / `FillSpan` / `BlitRect` / `BlitPixels`), optional WAV
+audio, canonical `.rbc` / `.rseq` files, PPM/PNG renders, and MP4 output via
+`ffmpeg`. `crates/rastr-compiler/src/scene3d.rs` implements a software 3D
+pipeline (OBJ meshes, camera/lights/fog, Z-buffer shading) that renders to RGBA
+and composites into the 2D Layer 0 pipeline.
 
 ## Documentation map
 
@@ -30,6 +31,7 @@ implemented; the frozen Layer 0 contract is the extension point for it.
 | [../specs/architecture.md](../specs/architecture.md) | Original layer-boundary architecture specification. |
 | [../examples/hello.yaml](../examples/hello.yaml) | Minimal working scene (box repeat + tweened dot). |
 | [../examples/showcase.yaml](../examples/showcase.yaml) | Full feature demo (parenting, curves, particles, shapes, effects, audio). |
+| [../projects/ni_cr_siapa_jir_lupa/scene.yaml](../projects/ni_cr_siapa_jir_lupa/scene.yaml) | Converted real-world Keyflow project (3D NULL rigs, inverted masks, glow/blur/grading, text animators, gradients). |
 
 > The files under `specs/examples/` are early scaffold placeholders for a
 > future 3D schema. The scenes that compile today are in `examples/`.

@@ -21,7 +21,10 @@ pub mod seq;
 pub mod text;
 
 pub use binary::{decode_rbc, encode_rbc};
-pub use seq::{SequenceContainer, decode_rseq, encode_rseq, read_rseq_file};
+pub use seq::{
+    RseqWriter, SequenceContainer, SequenceWriteStats, decode_rseq, encode_rseq, read_rseq_file,
+    write_rseq_streaming,
+};
 pub use text::{asm, disasm};
 
 /// Schema version of the Layer 0 IR document format.
@@ -573,6 +576,12 @@ pub enum IrError {
     SequenceIo {
         /// Path involved.
         path: std::path::PathBuf,
+        /// Error description.
+        message: String,
+    },
+    /// Seek/write error while streaming an `.rseq` container.
+    #[error("i/o error writing `.rseq` stream: {message}")]
+    SequenceWrite {
         /// Error description.
         message: String,
     },

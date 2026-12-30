@@ -36,8 +36,10 @@
 //! frames cost zero duplicate bytes on disk.
 
 use crate::{FrameHeader, IrError, Rational, decode_rbc};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 
@@ -272,6 +274,272 @@ pub fn encode_rseq(frames: &[Vec<u8>], audio_wav: Option<&[u8]>) -> Result<Vec<u
         out.extend_from_slice(bytes);
     }
     Ok(out)
+}
+
+/// Summary returned after a streaming `.rseq` write finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceWriteStats {
+    /// Number of frames written.
+    pub frame_count: u64,
+    /// Number of unique chunks written to the pool.
+    pub chunk_count: u32,
+    /// Number of frames that reused an already-written chunk.
+    pub deduplicated_frames: u64,
+}
+
+/// Streaming canonical `.rseq` v2 writer with bounded memory.
+///
+/// Chunks are deduplicated by SHA-256 in strict first-seen order and written
+/// (raw or deterministically Zstd-compressed) directly to the output stream,
+/// so unique `.rbc` payloads are never all held in memory at once. The writer
+/// reserves a 34-byte header, streams chunks after it, then appends the frame
+/// index table and audio payload and seeks back to patch the final header with
+/// `frame_count` and `chunk_count`.
+pub struct RseqWriter<W: Write + Seek> {
+    writer: W,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    frame_count: u64,
+    chunk_count: u32,
+    deduplicated_frames: u64,
+    seen: HashMap<[u8; 32], u32>,
+    frame_chunks: Vec<u32>,
+    finished: bool,
+}
+
+fn stream_write_error(error: std::io::Error) -> IrError {
+    IrError::SequenceWrite {
+        message: error.to_string(),
+    }
+}
+
+impl<W: Write + Seek> RseqWriter<W> {
+    /// Creates a streaming writer positioned after a reserved `.rseq` header.
+    ///
+    /// The supplied writer should be empty/truncated at position zero; bytes
+    /// from offset 0 are overwritten with the canonical v2 stream.
+    pub fn new(mut writer: W) -> Result<Self, IrError> {
+        writer
+            .seek(SeekFrom::Start(0))
+            .map_err(stream_write_error)?;
+        writer
+            .write_all(&[0_u8; RSEQ_HEADER_LEN])
+            .map_err(stream_write_error)?;
+        Ok(Self {
+            writer,
+            width: 0,
+            height: 0,
+            fps_num: 0,
+            fps_den: 0,
+            frame_count: 0,
+            chunk_count: 0,
+            deduplicated_frames: 0,
+            seen: HashMap::new(),
+            frame_chunks: Vec::new(),
+            finished: false,
+        })
+    }
+
+    /// Pushes the next canonical `.rbc` frame in strictly ascending order.
+    ///
+    /// Validates the frame and its canvas/FPS consistency, deduplicates exact
+    /// payloads by SHA-256, and streams any new unique chunk immediately.
+    pub fn push_frame(&mut self, frame: &[u8]) -> Result<(), IrError> {
+        if self.finished {
+            return Err(IrError::SequenceWrite {
+                message: "cannot push frames after finish".to_string(),
+            });
+        }
+        let frame_index = self.frame_count;
+        let program = decode_rbc(frame).map_err(|error| IrError::InvalidSequenceFrameRbc {
+            frame_index,
+            source: Box::new(error),
+        })?;
+        if self.frame_count == 0 {
+            self.width = program.header.width;
+            self.height = program.header.height;
+            self.fps_num = program.header.rate.num;
+            self.fps_den = program.header.rate.den;
+        } else if program.header.width != self.width
+            || program.header.height != self.height
+            || program.header.rate
+                != (Rational {
+                    num: self.fps_num,
+                    den: self.fps_den,
+                })
+        {
+            return Err(IrError::InconsistentSequenceFrame {
+                frame_index,
+                message: format!(
+                    "frame canvas {}x{} @ {}/{} does not match sequence canvas {}x{} @ {}/{}",
+                    program.header.width,
+                    program.header.height,
+                    program.header.rate.num,
+                    program.header.rate.den,
+                    self.width,
+                    self.height,
+                    self.fps_num,
+                    self.fps_den
+                ),
+            });
+        }
+
+        let digest: [u8; 32] = Sha256::digest(frame).into();
+        let chunk_index = if let Some(&existing) = self.seen.get(&digest) {
+            self.deduplicated_frames =
+                self.deduplicated_frames
+                    .checked_add(1)
+                    .ok_or(IrError::SequenceSizeOverflow {
+                        context: "deduplicated_frames",
+                    })?;
+            existing
+        } else {
+            let next_count =
+                usize::try_from(self.chunk_count).map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "chunk_count",
+                })? + 1;
+            let new_index = self.chunk_count;
+            let raw_len =
+                u64::try_from(frame.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "chunk raw_len",
+                })?;
+            let compressed = compress_chunk(frame)?;
+            let (stored, compressed_len) = if compressed.len() < frame.len() {
+                let compressed_len =
+                    u64::try_from(compressed.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                        context: "chunk compressed_len",
+                    })?;
+                (compressed.as_slice(), compressed_len)
+            } else {
+                (frame, raw_len)
+            };
+            self.writer
+                .write_all(&raw_len.to_le_bytes())
+                .map_err(stream_write_error)?;
+            self.writer
+                .write_all(&compressed_len.to_le_bytes())
+                .map_err(stream_write_error)?;
+            self.writer.write_all(stored).map_err(stream_write_error)?;
+            self.seen.insert(digest, new_index);
+            self.chunk_count = self
+                .chunk_count
+                .checked_add(1)
+                .ok_or(IrError::TooManySequenceChunks { count: next_count })?;
+            new_index
+        };
+        self.frame_chunks.push(chunk_index);
+        self.frame_count =
+            self.frame_count
+                .checked_add(1)
+                .ok_or(IrError::SequenceSizeOverflow {
+                    context: "frame_count",
+                })?;
+        Ok(())
+    }
+
+    /// Finalizes the container with optional RIFF/WAVE audio and returns the
+    /// underlying writer positioned at the end of the stream.
+    pub fn finish(mut self, audio_wav: Option<&[u8]>) -> Result<(W, SequenceWriteStats), IrError> {
+        if self.frame_count == 0 {
+            return Err(IrError::EmptySequence);
+        }
+        let frame_count =
+            u64::try_from(self.frame_chunks.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "frame_count",
+            })?;
+        if frame_count != self.frame_count {
+            return Err(IrError::SequenceWrite {
+                message: "internal frame count mismatch during finish".to_string(),
+            });
+        }
+        let chunk_count = self.chunk_count;
+        let audio = audio_wav.filter(|bytes| !bytes.is_empty());
+        if let Some(bytes) = audio {
+            if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+                return Err(IrError::SequenceFormat {
+                    message: "embedded audio is not a RIFF/WAVE payload".to_string(),
+                });
+            }
+        }
+        let audio_len = match audio {
+            None => 0_u64,
+            Some(bytes) => {
+                u64::try_from(bytes.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "audio_len",
+                })?
+            }
+        };
+        // Ensure we are positioned at the end of the chunk pool before the
+        // trailing frame table and audio bytes.
+        self.writer.flush().map_err(stream_write_error)?;
+        self.writer
+            .seek(SeekFrom::End(0))
+            .map_err(stream_write_error)?;
+        for &chunk_index in &self.frame_chunks {
+            self.writer
+                .write_all(&chunk_index.to_le_bytes())
+                .map_err(stream_write_error)?;
+        }
+        self.writer
+            .write_all(&audio_len.to_le_bytes())
+            .map_err(stream_write_error)?;
+        if let Some(bytes) = audio {
+            self.writer.write_all(bytes).map_err(stream_write_error)?;
+        }
+        // Patch the reserved header with final frame/chunk counts.
+        self.writer.flush().map_err(stream_write_error)?;
+        self.writer
+            .seek(SeekFrom::Start(0))
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&RSEQ_MAGIC)
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&RSEQ_FORMAT_VERSION.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&self.width.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&self.height.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&self.fps_num.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&self.fps_den.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&frame_count.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer
+            .write_all(&chunk_count.to_le_bytes())
+            .map_err(stream_write_error)?;
+        self.writer.flush().map_err(stream_write_error)?;
+        self.finished = true;
+        let stats = SequenceWriteStats {
+            frame_count,
+            chunk_count,
+            deduplicated_frames: self.deduplicated_frames,
+        };
+        Ok((self.writer, stats))
+    }
+}
+
+/// Convenience helper that streams a slice of `.rbc` frames through
+/// [`RseqWriter`], producing bytes identical to [`encode_rseq`].
+pub fn write_rseq_streaming<W: Write + Seek>(
+    writer: W,
+    frames: &[impl AsRef<[u8]>],
+    audio_wav: Option<&[u8]>,
+) -> Result<(W, SequenceWriteStats), IrError> {
+    let mut rseq = RseqWriter::new(writer)?;
+    for frame in frames {
+        rseq.push_frame(frame.as_ref())?;
+    }
+    rseq.finish(audio_wav)
 }
 
 /// Decodes and strictly validates canonical `.rseq` bytes.
@@ -1049,6 +1317,108 @@ mod tests {
         assert!(matches!(
             decode_rseq(&wrong_raw),
             Err(IrError::SequenceChunkDecompression { chunk_index: 0, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_writer_matches_encode_rseq_with_dedup_and_audio()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frames = sample_frames()?;
+        let audio = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00stream-audio";
+        for audio_opt in [None, Some(audio.as_slice())] {
+            let expected = encode_rseq(&frames, audio_opt)?;
+            let cursor = std::io::Cursor::new(Vec::new());
+            let (cursor, stats) = write_rseq_streaming(cursor, &frames, audio_opt)?;
+            let streamed = cursor.into_inner();
+            assert_eq!(
+                streamed, expected,
+                "streaming writer must be byte-identical to encode_rseq"
+            );
+            assert_eq!(stats.frame_count, 10);
+            assert_eq!(stats.chunk_count, 4);
+            assert_eq!(stats.deduplicated_frames, 6);
+            let container = decode_rseq(&streamed)?;
+            assert_eq!(container.frame_count, 10);
+            assert_eq!(container.chunks.len(), 4);
+            assert_eq!(container.audio_wav.as_deref(), audio_opt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_writer_matches_encode_rseq_for_unique_and_incompressible_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut unique = Vec::new();
+        for index in 0..6_u64 {
+            unique.push(encode_rbc(&frame_program(
+                index,
+                16,
+                16,
+                Rgb([
+                    (index as u8).wrapping_mul(31),
+                    (index as u8).wrapping_mul(17),
+                    index as u8,
+                ]),
+            ))?);
+        }
+        let expected = encode_rseq(&unique, None)?;
+        let (cursor, stats) =
+            write_rseq_streaming(std::io::Cursor::new(Vec::new()), &unique, None)?;
+        assert_eq!(cursor.into_inner(), expected);
+        assert_eq!(stats.chunk_count, 6);
+        assert_eq!(stats.deduplicated_frames, 0);
+
+        let raw = vec![incompressible_frame()?];
+        let expected_raw = encode_rseq(&raw, None)?;
+        let (cursor, stats) = write_rseq_streaming(std::io::Cursor::new(Vec::new()), &raw, None)?;
+        assert_eq!(cursor.into_inner(), expected_raw);
+        assert_eq!(stats.chunk_count, 1);
+
+        let compressed = vec![compressible_frame()?];
+        let expected_compressed = encode_rseq(&compressed, None)?;
+        let (cursor, stats) =
+            write_rseq_streaming(std::io::Cursor::new(Vec::new()), &compressed, None)?;
+        assert_eq!(cursor.into_inner(), expected_compressed);
+        assert_eq!(stats.chunk_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_writer_propagates_errors_like_encode_rseq()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Empty sequence.
+        let writer = RseqWriter::new(std::io::Cursor::new(Vec::new()))?;
+        assert!(matches!(writer.finish(None), Err(IrError::EmptySequence)));
+
+        // Invalid `.rbc` frame reports its index.
+        let mut writer = RseqWriter::new(std::io::Cursor::new(Vec::new()))?;
+        let frames = sample_frames()?;
+        writer.push_frame(&frames[0])?;
+        let mut bad = frames[1].clone();
+        bad[0] = b'X';
+        match writer.push_frame(&bad) {
+            Err(IrError::InvalidSequenceFrameRbc { frame_index, .. }) => {
+                assert_eq!(frame_index, 1);
+            }
+            other => return Err(format!("expected frame error, got {other:?}").into()),
+        }
+
+        // Inconsistent canvas.
+        let mut writer = RseqWriter::new(std::io::Cursor::new(Vec::new()))?;
+        writer.push_frame(&frames[0])?;
+        let mismatched = encode_rbc(&frame_program(1, 9, 8, Rgb([1, 2, 3])))?;
+        assert!(matches!(
+            writer.push_frame(&mismatched),
+            Err(IrError::InconsistentSequenceFrame { frame_index: 1, .. })
+        ));
+
+        // Invalid audio is rejected on finish.
+        let mut writer = RseqWriter::new(std::io::Cursor::new(Vec::new()))?;
+        writer.push_frame(&frames[0])?;
+        assert!(matches!(
+            writer.finish(Some(b"not-wave-audio")),
+            Err(IrError::SequenceFormat { .. })
         ));
         Ok(())
     }

@@ -3,11 +3,18 @@
 //! Frozen v0.1 core commands:
 //! - `disasm <input.rbc>` — decode canonical bitcode and print `.rir` text.
 //! - `asm <input.rir> -o <output.rbc>` — assemble `.rir` to canonical `.rbc`.
-//! - `inspect <input.rbc>` — validate `.rbc` and print a header summary.
-//! - `render <input.rbc|input.rir> -o <output> [--cache-dir <dir>]` — render
-//!   one frame to PPM or PNG, optionally through the content-addressed cache.
-//! - `stitch --input-dir <dir> --fps <num/den> -o <output.mp4>` — stitch
-//!   ordered frame images into an MP4 via `ffmpeg`.
+//! - `inspect <input.rbc|input.rseq>` — validate `.rbc` or `.rseq` and print a summary.
+//! - `render <input.rbc|input.rir|input.rseq> -o <output> [--frame <N>] [--cache-dir <dir>]`
+//!   — render one frame (or one `.rseq` frame) to PPM or PNG, optionally
+//!   through the content-addressed cache.
+//! - `stitch --input-dir <dir> --fps <num/den> -o <output.mp4> [--crf <0..=51>] [--preset <name>]`
+//!   — stitch ordered frame images into an MP4 via `ffmpeg`.
+//! - `stitch <input.rseq> -o <output.mp4>` — render `.rseq` frames through the
+//!   content-addressed cache and mux embedded audio when present.
+//! - `pack --input-dir <dir> [--audio <audio.wav>] -o <output.rseq>` — pack
+//!   ordered `frame_*.rbc` files into a canonical `.rseq` container.
+//! - `compile <scene.yaml> --out-dir <dir> [--emit-rseq <out.rseq>] ...` —
+//!   compile YAML into Layer 0 `.rbc` frames (and optional render/audio/stitch).
 //!
 //! The high-level YAML commands (`validate`, `plan`, `build`) remain stubs that
 //! fail loudly with an explicit not-implemented error.
@@ -16,10 +23,12 @@
 
 use clap::{Parser, Subcommand};
 use rastr_cache::{FrameCache, ImageFormat, encode_image};
-use rastr_compiler::{compile_scene_to_rbc, compile_scene_with_base_dir, plan_summary};
-use rastr_ir::{asm, decode_rbc, decode_rseq, disasm, encode_rbc, encode_rseq, read_rseq_file};
-use std::fs;
-use std::io::{self, Write};
+use rastr_compiler::{
+    CompileError, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
+};
+use rastr_ir::{RseqWriter, asm, decode_rbc, decode_rseq, disasm, encode_rbc, read_rseq_file};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 
@@ -84,6 +93,12 @@ enum Command {
         /// Path to the output `.mp4` file.
         #[arg(short, long)]
         output: PathBuf,
+        /// Optional H.264 Constant Rate Factor (`0..=51`) passed to `ffmpeg`.
+        #[arg(long)]
+        crf: Option<u8>,
+        /// Optional H.264 encoding preset passed to `ffmpeg`.
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Compile a YAML scene into Layer 0 `.rbc` frames (optionally render/stitch).
     Compile {
@@ -107,6 +122,9 @@ enum Command {
         /// Pack compiled frames (and audio if present) into a single `.rseq` container.
         #[arg(long)]
         emit_rseq: Option<PathBuf>,
+        /// Worker threads for parallel frame compilation (default: available parallelism; >= 1).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Pack ordered `frame_*.rbc` files (and optional WAV audio) into a `.rseq` container.
     Pack {
@@ -167,11 +185,15 @@ fn run(command: Command) -> Result<(), String> {
             input_dir,
             fps,
             output,
+            crf,
+            preset,
         } => cmd_stitch(
             input.as_deref(),
             input_dir.as_deref(),
             fps.as_deref(),
             &output,
+            crf,
+            preset.as_deref(),
         ),
         Command::Compile {
             input,
@@ -181,15 +203,17 @@ fn run(command: Command) -> Result<(), String> {
             cache_dir,
             stitch,
             emit_rseq,
-        } => cmd_compile(
-            &input,
-            out_dir.as_deref(),
+            jobs,
+        } => cmd_compile(CompileOptions {
+            input: &input,
+            out_dir: out_dir.as_deref(),
             plan,
             render,
-            cache_dir.as_deref(),
-            stitch.as_deref(),
-            emit_rseq.as_deref(),
-        ),
+            cache_dir: cache_dir.as_deref(),
+            stitch: stitch.as_deref(),
+            emit_rseq: emit_rseq.as_deref(),
+            jobs,
+        }),
         Command::Pack {
             input_dir,
             audio,
@@ -405,15 +429,43 @@ fn load_or_assemble_to_rbc(input: &Path) -> Result<Vec<u8>, String> {
     }
 }
 
-fn cmd_compile(
-    input: &Path,
-    out_dir: Option<&Path>,
+fn resolve_jobs(jobs: Option<usize>) -> Result<usize, String> {
+    match jobs {
+        Some(0) => Err("invalid `--jobs 0`: expected an integer >= 1".to_string()),
+        Some(count) => Ok(count),
+        None => std::thread::available_parallelism()
+            .map(|count| count.get())
+            .map_err(|error| {
+                format!(
+                    "could not determine available parallelism ({error}); pass `--jobs <N>` explicitly"
+                )
+            }),
+    }
+}
+
+struct CompileOptions<'a> {
+    input: &'a Path,
+    out_dir: Option<&'a Path>,
     plan: bool,
     render: bool,
-    cache_dir: Option<&Path>,
-    stitch: Option<&Path>,
-    emit_rseq: Option<&Path>,
-) -> Result<(), String> {
+    cache_dir: Option<&'a Path>,
+    stitch: Option<&'a Path>,
+    emit_rseq: Option<&'a Path>,
+    jobs: Option<usize>,
+}
+
+fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
+    let CompileOptions {
+        input,
+        out_dir,
+        plan,
+        render,
+        cache_dir,
+        stitch,
+        emit_rseq,
+        jobs,
+    } = options;
+    let jobs = resolve_jobs(jobs)?;
     let yaml = read_text(input)?;
     let scene_dir = input
         .parent()
@@ -431,7 +483,7 @@ fn cmd_compile(
         {
             return Err(
                 "`--plan` prints the plan summary and exits; do not combine it with `--out-dir`, \
-                 --render, --cache-dir, --stitch, or --emit-rseq`"
+                 --render, --cache-dir, --stitch, or `--emit-rseq`"
                     .to_string(),
             );
         }
@@ -449,9 +501,9 @@ fn cmd_compile(
             "`--stitch` requires `--render` so that PPM frames exist to stitch".to_string(),
         );
     }
-
-    let rbc_frames = compile_scene_to_rbc(&scene)
-        .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
+    if render && out_dir.is_none() {
+        return Err("`--render` requires `--out-dir <dir>`".to_string());
+    }
 
     let needs_audio = (render && !scene.audio.is_empty()) || emit_rseq.is_some();
     let audio_wav = if needs_audio && !scene.audio.is_empty() {
@@ -474,62 +526,115 @@ fn cmd_compile(
         None
     };
 
-    if let Some(out_dir) = out_dir {
-        fs::create_dir_all(out_dir)
-            .map_err(|error| format!("failed to create `{}`: {error}", out_dir.display()))?;
-
-        let width = frame_number_width(scene.frames);
-        for (frame_index, rbc) in rbc_frames.iter().enumerate() {
-            let frame_index = frame_index as u64;
-            let rbc_path = out_dir.join(format!("frame_{frame_index:0width$}.rbc"));
-            write_file(&rbc_path, rbc)?;
-        }
-
-        if render {
-            let default_cache = out_dir.join("cache");
-            let cache_path = cache_dir.unwrap_or(&default_cache);
-            let cache = FrameCache::open(cache_path).map_err(|error| {
-                format!("failed to open cache `{}`: {error}", cache_path.display())
-            })?;
-            let mut hits = 0_usize;
-            let mut misses = 0_usize;
-            for (frame_index, rbc) in rbc_frames.iter().enumerate() {
-                let frame_index = frame_index as u64;
-                let result = cache
-                    .get_or_render_rbc(rbc, ImageFormat::Ppm)
-                    .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?;
-                if result.hit {
-                    hits += 1;
-                } else {
-                    misses += 1;
-                }
-                let ppm_path = out_dir.join(format!("frame_{frame_index:0width$}.ppm"));
-                write_file(&ppm_path, &result.bytes)?;
+    let temp_rseq_path = emit_rseq.map(|path| {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("rseq");
+        path.with_extension(format!("{extension}.tmp.{}", std::process::id()))
+    });
+    let mut hits = 0_usize;
+    let mut misses = 0_usize;
+    let stream_result: Result<(), String> = (|| {
+        let mut rseq_writer: Option<RseqWriter<BufWriter<File>>> = match &temp_rseq_path {
+            Some(temp_path) => {
+                let file = File::create(temp_path).map_err(|error| {
+                    format!("failed to create `{}`: {error}", temp_path.display())
+                })?;
+                Some(RseqWriter::new(BufWriter::new(file)).map_err(|error| {
+                    format!("failed to start `{}`: {error}", temp_path.display())
+                })?)
             }
-            write_stdout(&format!(
-                "rendered {hits} cache hits, {misses} cache misses\n"
-            ))?;
+            None => None,
+        };
+        if let Some(out_dir) = out_dir {
+            fs::create_dir_all(out_dir)
+                .map_err(|error| format!("failed to create `{}`: {error}", out_dir.display()))?;
         }
+        let cache = if render {
+            let default_cache = out_dir
+                .map(|dir| dir.join("cache"))
+                .unwrap_or_else(|| PathBuf::from("cache"));
+            let cache_path = cache_dir.unwrap_or(&default_cache);
+            Some(FrameCache::open(cache_path).map_err(|error| {
+                format!("failed to open cache `{}`: {error}", cache_path.display())
+            })?)
+        } else {
+            None
+        };
+        let width = frame_number_width(scene.frames);
+        compile_scene_streaming(&scene, jobs, |frame_index, rbc_bytes| {
+            if let Some(out_dir) = out_dir {
+                let rbc_path = out_dir.join(format!("frame_{frame_index:0width$}.rbc"));
+                write_file(&rbc_path, rbc_bytes)
+                    .map_err(|error| CompileError::ParallelCompile { message: error })?;
+                if let Some(cache) = &cache {
+                    let result = cache
+                        .get_or_render_rbc(rbc_bytes, ImageFormat::Ppm)
+                        .map_err(|error| CompileError::ParallelCompile {
+                            message: format!("failed to render frame {frame_index}: {error}"),
+                        })?;
+                    if result.hit {
+                        hits += 1;
+                    } else {
+                        misses += 1;
+                    }
+                    let ppm_path = out_dir.join(format!("frame_{frame_index:0width$}.ppm"));
+                    write_file(&ppm_path, &result.bytes)
+                        .map_err(|error| CompileError::ParallelCompile { message: error })?;
+                }
+            }
+            if let Some(writer) = rseq_writer.as_mut() {
+                writer.push_frame(rbc_bytes)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
 
+        if let Some(writer) = rseq_writer.take() {
+            let (mut buffered, _stats) = writer
+                .finish(audio_wav.as_deref())
+                .map_err(|error| format!("failed to pack `.rseq`: {error}"))?;
+            buffered
+                .flush()
+                .map_err(|error| format!("failed to flush `.rseq`: {error}"))?;
+            drop(buffered);
+            if let (Some(temp_path), Some(output_path)) = (&temp_rseq_path, emit_rseq) {
+                fs::rename(temp_path, output_path).map_err(|error| {
+                    format!(
+                        "failed to finalize `{}` from `{}`: {error}",
+                        output_path.display(),
+                        temp_path.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    })();
+    if stream_result.is_err() {
+        if let Some(temp_path) = &temp_rseq_path {
+            let _ = fs::remove_file(temp_path);
+        }
+    }
+    stream_result?;
+
+    if render {
+        write_stdout(&format!(
+            "rendered {hits} cache hits, {misses} cache misses\n"
+        ))?;
+    }
+
+    if let Some(out_dir) = out_dir {
         if render {
             if let Some(wav) = &audio_wav {
                 let audio_path = out_dir.join("audio.wav");
                 write_file(&audio_path, wav)?;
             }
         }
-
         if let Some(output) = stitch {
             let fps = format!("{}/{}", scene.fps.num, scene.fps.den);
-            cmd_stitch(None, Some(out_dir), Some(&fps), output)?;
+            cmd_stitch(None, Some(out_dir), Some(&fps), output, None, None)?;
         }
-    } else if render {
-        return Err("`--render` requires `--out-dir <dir>`".to_string());
-    }
-
-    if let Some(rseq_path) = emit_rseq {
-        let encoded = encode_rseq(&rbc_frames, audio_wav.as_deref())
-            .map_err(|error| format!("failed to pack `{}`: {error}", rseq_path.display()))?;
-        write_file(rseq_path, &encoded)?;
     }
 
     Ok(())
@@ -565,17 +670,26 @@ fn cmd_pack(input_dir: &Path, audio: Option<&Path>, output: &Path) -> Result<(),
             input_dir.display()
         ));
     }
-    let mut rbc_frames = Vec::with_capacity(frames.len());
-    for path in &frames {
-        rbc_frames.push(read_bytes(path)?);
-    }
     let audio_wav = match audio {
         None => None,
         Some(path) => Some(read_bytes(path)?),
     };
-    let encoded = encode_rseq(&rbc_frames, audio_wav.as_deref())
+    let file = File::create(output)
+        .map_err(|error| format!("failed to create `{}`: {error}", output.display()))?;
+    let mut writer = RseqWriter::new(BufWriter::new(file))
+        .map_err(|error| format!("failed to start `{}`: {error}", output.display()))?;
+    for path in &frames {
+        let bytes = read_bytes(path)?;
+        writer
+            .push_frame(&bytes)
+            .map_err(|error| format!("failed to pack `{}`: {error}", output.display()))?;
+    }
+    let (mut buffered, _stats) = writer
+        .finish(audio_wav.as_deref())
         .map_err(|error| format!("failed to pack `{}`: {error}", output.display()))?;
-    write_file(output, &encoded)
+    buffered
+        .flush()
+        .map_err(|error| format!("failed to write `{}`: {error}", output.display()))
 }
 
 fn resolve_audio_clips(
@@ -613,12 +727,48 @@ fn frame_number_width(frames: u64) -> usize {
     width.max(6)
 }
 
+const VALID_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+];
+
+fn validate_crf(crf: u8) -> Result<u8, String> {
+    if crf > 51 {
+        return Err(format!(
+            "invalid --crf `{crf}`: expected an integer in 0..=51"
+        ));
+    }
+    Ok(crf)
+}
+
+fn validate_preset(preset: &str) -> Result<&str, String> {
+    if VALID_PRESETS.contains(&preset) {
+        Ok(preset)
+    } else {
+        Err(format!(
+            "invalid --preset `{preset}`: expected one of {}",
+            VALID_PRESETS.join(", ")
+        ))
+    }
+}
+
 fn cmd_stitch(
     input_file: Option<&Path>,
     input_dir: Option<&Path>,
     fps: Option<&str>,
     output: &Path,
+    crf: Option<u8>,
+    preset: Option<&str>,
 ) -> Result<(), String> {
+    let crf = crf.map(validate_crf).transpose()?;
+    let preset = preset.map(validate_preset).transpose()?;
     match (input_file, input_dir) {
         (Some(file), None) => {
             if is_rseq_path(file)
@@ -626,18 +776,22 @@ fn cmd_stitch(
                     .map(|b| b.starts_with(b"RSEQ"))
                     .unwrap_or(false)
             {
-                return cmd_stitch_rseq(file, output);
+                return cmd_stitch_rseq(file, output, crf, preset);
             }
             cmd_stitch_dir(
                 file,
                 fps.ok_or("`rastr stitch` on a frame directory requires `--fps <num>/<den>`")?,
                 output,
+                crf,
+                preset,
             )
         }
         (None, Some(dir)) => cmd_stitch_dir(
             dir,
             fps.ok_or("`rastr stitch` requires `--fps <num>/<den>` for a frame directory")?,
             output,
+            crf,
+            preset,
         ),
         (Some(_), Some(_)) => {
             Err("pass either a positional input or `--input-dir`, not both".to_string())
@@ -678,12 +832,19 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn cmd_stitch_rseq(input: &Path, output: &Path) -> Result<(), String> {
+fn cmd_stitch_rseq(
+    input: &Path,
+    output: &Path,
+    crf: Option<u8>,
+    preset: Option<&str>,
+) -> Result<(), String> {
     let container = read_rseq_file(input)
         .map_err(|error| format!("failed to decode `{}`: {error}", input.display()))?;
     let guard = TempDirGuard::new("rseq")?;
-    let frames_dir = guard.path.clone();
-    let cache_dir = frames_dir.join("cache");
+    let frames_dir = guard.path.join("frames");
+    let cache_dir = guard.path.join("cache");
+    fs::create_dir_all(&frames_dir)
+        .map_err(|error| format!("failed to create `{}`: {error}", frames_dir.display()))?;
     let cache = FrameCache::open(&cache_dir)
         .map_err(|error| format!("failed to open cache `{}`: {error}", cache_dir.display()))?;
     let width = frame_number_width(container.frame_count);
@@ -705,10 +866,16 @@ fn cmd_stitch_rseq(input: &Path, output: &Path) -> Result<(), String> {
         write_file(&audio_path, audio)?;
     }
     let fps = format!("{}/{}", container.fps_num, container.fps_den);
-    cmd_stitch_dir(&frames_dir, &fps, output)
+    cmd_stitch_dir(&frames_dir, &fps, output, crf, preset)
 }
 
-fn cmd_stitch_dir(input_dir: &Path, fps: &str, output: &Path) -> Result<(), String> {
+fn cmd_stitch_dir(
+    input_dir: &Path,
+    fps: &str,
+    output: &Path,
+    crf: Option<u8>,
+    preset: Option<&str>,
+) -> Result<(), String> {
     let extension = output
         .extension()
         .and_then(|extension| extension.to_str())
@@ -756,8 +923,15 @@ fn cmd_stitch_dir(input_dir: &Path, fps: &str, output: &Path) -> Result<(), Stri
         let audio_arg = audio_path.to_string_lossy().into_owned();
         command.args(["-i", &audio_arg, "-c:a", "aac", "-shortest"]);
     }
+    command.args(["-c:v", "libx264"]);
+    if let Some(crf) = crf {
+        command.args(["-crf", &crf.to_string()]);
+    }
+    if let Some(preset) = preset {
+        command.args(["-preset", preset]);
+    }
     let output_status = command
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .args(["-pix_fmt", "yuv420p"])
         .arg(output)
         .status()
         .map_err(|error| format!("failed to run `ffmpeg`: {error}"))?;

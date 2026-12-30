@@ -9,7 +9,7 @@
 pub use crate::effects::BlendMode;
 use crate::effects::{EffectSpec, box_blur_premultiplied, grade_rgb_f64};
 use crate::keyframes::Track;
-use crate::spec::{CompileError, parse_color};
+use crate::spec::{AnimScalar, CompileError, parse_color};
 use crate::transform::Affine2D;
 use rastr_ir::{Rational, Rgb};
 use serde::Deserialize;
@@ -34,6 +34,43 @@ pub struct SvgStroke {
     pub color: Rgb,
     /// Stroke width in element pixels.
     pub width: f64,
+}
+
+/// How text handles content that would exceed its `dim` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextOverflow {
+    /// Fit/scale text with padding so glyphs are never clipped (default).
+    #[default]
+    Visible,
+    /// Keep nominal font size and clip at the `dim` box edge.
+    Clip,
+}
+
+/// Unit used by text animators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAnimatorUnit {
+    /// Animate per character.
+    #[default]
+    Char,
+    /// Animate per word.
+    Word,
+}
+
+/// Progress-driven per-character/per-word text animator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextAnimator {
+    /// Character or word granularity.
+    pub unit: TextAnimatorUnit,
+    /// Global progress channel (clamped to `[0, 1]` per sample).
+    pub progress: AnimScalar,
+    /// Per-unit stagger as a fraction of progress (0 = all units together).
+    pub stagger: f64,
+    /// Opacity range `[from, to]`.
+    pub opacity: [f64; 2],
+    /// Scale range `[from, to]`.
+    pub scale: [f64; 2],
+    /// Vertical offset range `[from, to]` in pixels.
+    pub y_offset: [f64; 2],
 }
 
 /// Horizontal alignment for text layers.
@@ -84,6 +121,19 @@ pub enum ShapeSpec {
         align: TextAlign,
         /// Optional keyframed typewriter reveal progress in `[0, 1]`.
         typewriter: Option<Track<f64>>,
+        /// Overflow handling for tight boxes.
+        overflow: TextOverflow,
+        /// Per-character/per-word animators.
+        animators: Vec<TextAnimator>,
+    },
+    /// Linear gradient fill across the element box.
+    LinearGradient {
+        /// Color at gradient start.
+        start: Rgb,
+        /// Color at gradient end.
+        end: Rgb,
+        /// Gradient direction in degrees (0 = +X, 90 = down).
+        angle: f64,
     },
     /// Raster image asset (PNG/JPEG) decoded and fitted into the element box.
     Image {
@@ -169,6 +219,8 @@ impl ShapeSpec {
                 line_height,
                 align: _,
                 typewriter,
+                overflow: _,
+                animators,
             } => {
                 if content.is_empty() {
                     return Err(err("text content must not be empty".to_string()));
@@ -202,6 +254,75 @@ impl ShapeSpec {
                             )));
                         }
                     }
+                }
+                for (index, animator) in animators.iter().enumerate() {
+                    if !animator.stagger.is_finite() || animator.stagger < 0.0 {
+                        return Err(err(format!(
+                            "text animator[{index}] stagger must be finite and >= 0, found {}",
+                            animator.stagger
+                        )));
+                    }
+                    for (name, range) in [
+                        ("opacity", animator.opacity),
+                        ("scale", animator.scale),
+                        ("y_offset", animator.y_offset),
+                    ] {
+                        if !range[0].is_finite() || !range[1].is_finite() {
+                            return Err(err(format!(
+                                "text animator[{index}] {name} range must be finite"
+                            )));
+                        }
+                    }
+                    if !(0.0..=1.0).contains(&animator.opacity[0])
+                        || !(0.0..=1.0).contains(&animator.opacity[1])
+                    {
+                        return Err(err(format!(
+                            "text animator[{index}] opacity range must be within [0, 1]"
+                        )));
+                    }
+                    if animator.scale[0] < 0.0 || animator.scale[1] < 0.0 {
+                        return Err(err(format!(
+                            "text animator[{index}] scale range must be >= 0"
+                        )));
+                    }
+                    match &animator.progress {
+                        AnimScalar::Static(v) if !v.is_finite() => {
+                            return Err(err(format!(
+                                "text animator[{index}] progress must be finite"
+                            )));
+                        }
+                        AnimScalar::Tween { from, to, curve } => {
+                            if !from.is_finite() || !to.is_finite() {
+                                return Err(err(format!(
+                                    "text animator[{index}] progress must be finite"
+                                )));
+                            }
+                            curve.validate().map_err(|m| {
+                                err(format!("text animator[{index}] progress curve: {m}"))
+                            })?;
+                        }
+                        AnimScalar::Track(track) => {
+                            for key in &track.keyframes {
+                                if !key.value.is_finite() {
+                                    return Err(err(format!(
+                                        "text animator[{index}] progress keyframe must be finite"
+                                    )));
+                                }
+                                key.ease_out.validate().map_err(|m| {
+                                    err(format!("text animator[{index}] progress curve: {m}"))
+                                })?;
+                            }
+                        }
+                        AnimScalar::Static(_) => {}
+                    }
+                }
+                Ok(())
+            }
+            Self::LinearGradient { angle, .. } => {
+                if !angle.is_finite() {
+                    return Err(err(format!(
+                        "linear_gradient angle must be finite, found {angle}"
+                    )));
                 }
                 Ok(())
             }
@@ -332,6 +453,7 @@ fn parse_shape(value: &serde_yaml_ng::Value) -> Result<ShapeSpec, String> {
                 Ok(ShapeSpec::Polygon { points })
             }
             "text" => parse_text_shape(map),
+            "linear_gradient" => parse_linear_gradient_shape(map),
             "image" => parse_image_shape(map),
             "svg_path" => parse_svg_path_shape(map),
             "video" => parse_video_shape(map),
@@ -363,6 +485,9 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
             "line_height",
             "align",
             "typewriter",
+            "overflow",
+            "animator",
+            "animators",
         ],
     )?;
     let content = map
@@ -427,6 +552,40 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
                 .map_err(|error| format!("invalid text `typewriter` track: {error}"))?,
         ),
     };
+    let overflow = match map.get(serde_yaml_ng::Value::String("overflow".to_string())) {
+        None => TextOverflow::Visible,
+        Some(value) => match value
+            .as_str()
+            .ok_or_else(|| "text `overflow` must be a string".to_string())?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "visible" => TextOverflow::Visible,
+            "clip" | "hidden" => TextOverflow::Clip,
+            other => {
+                return Err(format!(
+                    "unknown text overflow `{other}`; expected visible or clip"
+                ));
+            }
+        },
+    };
+    let mut animator_values: Vec<serde_yaml_ng::Value> = Vec::new();
+    if let Some(value) = map.get(serde_yaml_ng::Value::String("animators".to_string())) {
+        let items = value
+            .as_sequence()
+            .ok_or_else(|| "text `animators` must be a sequence".to_string())?;
+        animator_values.extend(items.iter().cloned());
+    }
+    if let Some(value) = map.get(serde_yaml_ng::Value::String("animator".to_string())) {
+        if !value.is_null() {
+            animator_values.push(value.clone());
+        }
+    }
+    let mut animators = Vec::with_capacity(animator_values.len());
+    for value in &animator_values {
+        animators.push(parse_text_animator(value)?);
+    }
     Ok(ShapeSpec::Text {
         content,
         font_path,
@@ -436,6 +595,8 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
         line_height,
         align,
         typewriter,
+        overflow,
+        animators,
     })
 }
 
@@ -448,6 +609,28 @@ fn parse_fit_mode(name: &str) -> Result<FitMode, String> {
             "unknown image fit `{other}`; expected contain, cover, or stretch"
         )),
     }
+}
+
+fn parse_linear_gradient_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(map, &["type", "start_color", "end_color", "angle"])?;
+    let parse_col = |key: &str| -> Result<Rgb, String> {
+        let value = map
+            .get(serde_yaml_ng::Value::String(key.to_string()))
+            .ok_or_else(|| format!("linear_gradient requires `{key}`"))?
+            .as_str()
+            .ok_or_else(|| format!("linear_gradient `{key}` must be a `#rrggbb` string"))?;
+        parse_color(&format!("shape.linear_gradient.{key}"), value)
+            .map_err(|error| error.to_string())
+    };
+    let start = parse_col("start_color")?;
+    let end = parse_col("end_color")?;
+    let angle = match map.get(serde_yaml_ng::Value::String("angle".to_string())) {
+        None => 90.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "linear_gradient `angle` must be a number".to_string())?,
+    };
+    Ok(ShapeSpec::LinearGradient { start, end, angle })
 }
 
 fn parse_image_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
@@ -575,6 +758,83 @@ fn parse_video_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> 
     })
 }
 
+fn parse_text_animator(value: &serde_yaml_ng::Value) -> Result<TextAnimator, String> {
+    let map = value
+        .as_mapping()
+        .ok_or_else(|| "text animator must be a mapping".to_string())?;
+    for key in map.keys() {
+        let Some(name) = key.as_str() else {
+            return Err("text animator keys must be strings".to_string());
+        };
+        if !matches!(
+            name,
+            "unit" | "progress" | "stagger" | "opacity" | "scale" | "y_offset"
+        ) {
+            return Err(format!(
+                "unknown text animator field `{name}`; expected unit, progress, stagger, opacity, scale, y_offset"
+            ));
+        }
+    }
+    let unit = match map.get(serde_yaml_ng::Value::String("unit".to_string())) {
+        None => TextAnimatorUnit::Char,
+        Some(value) => match value
+            .as_str()
+            .ok_or_else(|| "text animator `unit` must be a string".to_string())?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "char" | "character" => TextAnimatorUnit::Char,
+            "word" => TextAnimatorUnit::Word,
+            other => {
+                return Err(format!(
+                    "unknown text animator unit `{other}`; expected char or word"
+                ));
+            }
+        },
+    };
+    let progress = match map.get(serde_yaml_ng::Value::String("progress".to_string())) {
+        None => AnimScalar::Static(1.0),
+        Some(value) => serde_yaml_ng::from_value::<AnimScalar>(value.clone())
+            .map_err(|error| format!("invalid text animator `progress`: {error}"))?,
+    };
+    let stagger = match map.get(serde_yaml_ng::Value::String("stagger".to_string())) {
+        None => 0.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "text animator `stagger` must be a number".to_string())?,
+    };
+    let parse_range = |key: &str, default: [f64; 2]| -> Result<[f64; 2], String> {
+        match map.get(serde_yaml_ng::Value::String(key.to_string())) {
+            None | Some(serde_yaml_ng::Value::Null) => Ok(default),
+            Some(value) => {
+                let items = value
+                    .as_sequence()
+                    .ok_or_else(|| format!("text animator `{key}` must be [from, to]"))?;
+                if items.len() != 2 {
+                    return Err(format!("text animator `{key}` must have 2 numbers"));
+                }
+                Ok([
+                    items[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("text animator {key}[0] must be a number"))?,
+                    items[1]
+                        .as_f64()
+                        .ok_or_else(|| format!("text animator {key}[1] must be a number"))?,
+                ])
+            }
+        }
+    };
+    Ok(TextAnimator {
+        unit,
+        progress,
+        stagger,
+        opacity: parse_range("opacity", [1.0, 1.0])?,
+        scale: parse_range("scale", [1.0, 1.0])?,
+        y_offset: parse_range("y_offset", [0.0, 0.0])?,
+    })
+}
+
 fn parse_points(value: &serde_yaml_ng::Value) -> Result<Vec<[f64; 2]>, String> {
     let items = value
         .as_sequence()
@@ -619,10 +879,14 @@ fn reject_unknown_keys(map: &serde_yaml_ng::Mapping, allowed: &[&str]) -> Result
 pub enum MaskMode {
     /// Use target shape coverage as alpha.
     Alpha,
-    /// Invert target shape coverage (`1 - alpha`).
+    /// Legacy alias for inverted alpha (`inverted_alpha` in YAML).
     InvertedAlpha,
+    /// Use inverted target shape coverage as alpha (`alpha_inverted` in YAML).
+    AlphaInverted,
     /// Multiply coverage by target luminance.
     Luma,
+    /// Multiply coverage by inverted target luminance (`luma_inverted` in YAML).
+    LumaInverted,
 }
 
 /// Mask / track-matte declaration.
@@ -677,16 +941,17 @@ impl MaskSampler<'_> {
                 }
             })
             .unwrap_or(0.0);
+        let luma = || {
+            let [r, g, b] = self.rgb.0;
+            0.2126 * f64::from(r) / 255.0
+                + 0.7152 * f64::from(g) / 255.0
+                + 0.0722 * f64::from(b) / 255.0
+        };
         match self.mode {
             MaskMode::Alpha => coverage,
-            MaskMode::InvertedAlpha => 1.0 - coverage,
-            MaskMode::Luma => {
-                let [r, g, b] = self.rgb.0;
-                let luma = 0.2126 * f64::from(r) / 255.0
-                    + 0.7152 * f64::from(g) / 255.0
-                    + 0.0722 * f64::from(b) / 255.0;
-                coverage * luma
-            }
+            MaskMode::InvertedAlpha | MaskMode::AlphaInverted => 1.0 - coverage,
+            MaskMode::Luma => coverage * luma(),
+            MaskMode::LumaInverted => coverage * (1.0 - luma()),
         }
     }
 }
@@ -1129,12 +1394,27 @@ fn quantize_channel(value: f64) -> u8 {
     scaled.clamp(0.0, 255.0) as u8
 }
 
-/// Total destination-pixel padding required by box blur effects in a chain.
+/// Total destination-pixel padding required by effects in a chain.
 #[must_use]
 pub fn effect_padding(effects: &[EffectSpec]) -> u32 {
-    effects.iter().fold(0_u32, |acc, effect| match effect {
-        EffectSpec::BoxBlur { radius } => acc.saturating_add(*radius),
-        _ => acc,
+    effects.iter().fold(0_u32, |acc, effect| {
+        let extra = match effect {
+            EffectSpec::BoxBlur { radius } => f64::from(*radius),
+            EffectSpec::GaussianBlur { radius } => (radius * 1.5).ceil(),
+            EffectSpec::Glow { radius, .. } => (radius * 1.5).ceil(),
+            EffectSpec::UnsharpMask { radius, .. } => (radius * 1.5).ceil(),
+            EffectSpec::DropShadow { offset, radius, .. } => {
+                (radius * 1.5).ceil() + offset[0].abs().max(offset[1].abs())
+            }
+            EffectSpec::Stroke { width, .. } => width.ceil(),
+            _ => 0.0,
+        };
+        let extra = if extra.is_finite() && extra > 0.0 {
+            extra.min(512.0).ceil() as u32
+        } else {
+            0
+        };
+        acc.saturating_add(extra)
     })
 }
 
@@ -1146,6 +1426,7 @@ pub fn shape_local_bounds(shape: &ShapeSpec, dim: [f64; 2]) -> ([f64; 2], [f64; 
         ShapeSpec::Rect { .. }
         | ShapeSpec::Ellipse
         | ShapeSpec::Text { .. }
+        | ShapeSpec::LinearGradient { .. }
         | ShapeSpec::Image { .. }
         | ShapeSpec::SvgPath { .. }
         | ShapeSpec::Model3d { .. }
@@ -1245,6 +1526,7 @@ pub fn shape_contains(shape: &ShapeSpec, local: [f64; 2], dim: [f64; 2]) -> bool
             inside
         }
         ShapeSpec::Text { .. }
+        | ShapeSpec::LinearGradient { .. }
         | ShapeSpec::Image { .. }
         | ShapeSpec::SvgPath { .. }
         | ShapeSpec::Model3d { .. }
@@ -1397,24 +1679,13 @@ pub fn apply_layer_effects(
 ) -> Result<(), CompileError> {
     for effect in effects {
         match effect {
-            EffectSpec::BoxBlur { radius } => {
-                box_blur_premultiplied(&mut buffer.pixels, buffer.width, buffer.height, *radius)?;
-            }
-            EffectSpec::ColorGrade {
-                brightness,
-                contrast,
-                saturation,
-                gamma,
-            } => {
-                crate::effects::apply_color_grade_premultiplied(
-                    &mut buffer.pixels,
-                    *brightness,
-                    *contrast,
-                    *saturation,
-                    *gamma,
-                );
-            }
             EffectSpec::MotionBlur { .. } => {}
+            _ => crate::effects::apply_rgba_effect(
+                &mut buffer.pixels,
+                buffer.width,
+                buffer.height,
+                effect,
+            )?,
         }
     }
     Ok(())
@@ -1480,5 +1751,33 @@ mod tests {
         let singular = Affine2D::scale(0.0, 1.0);
         assert!(layer_bounds("x", &shape, singular, [10.0, 10.0], 20, 20, 0.0)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn mask_modes_produce_exact_alpha_luma_and_inverted_pixels() {
+        let shape = ShapeSpec::Rect { corner_radius: 0.0 };
+        let world = Affine2D::identity();
+        let dim = [10.0, 10.0];
+        let rgb = Rgb([128, 64, 32]);
+        let luma = 0.2126 * 128.0 / 255.0 + 0.7152 * 64.0 / 255.0 + 0.0722 * 32.0 / 255.0;
+        let inside = [5.0, 5.0];
+        let outside = [15.0, 5.0];
+        for (mode, want_inside, want_outside) in [
+            (MaskMode::Alpha, 1.0, 0.0),
+            (MaskMode::AlphaInverted, 0.0, 1.0),
+            (MaskMode::InvertedAlpha, 0.0, 1.0),
+            (MaskMode::Luma, luma, 0.0),
+            (MaskMode::LumaInverted, 1.0 - luma, 0.0),
+        ] {
+            let sampler = MaskSampler {
+                shape: &shape,
+                world,
+                dim,
+                rgb,
+                mode,
+            };
+            assert!((sampler.alpha_at(inside[0], inside[1]) - want_inside).abs() < 1e-12);
+            assert!((sampler.alpha_at(outside[0], outside[1]) - want_outside).abs() < 1e-12);
+        }
     }
 }

@@ -7,6 +7,9 @@
 //! into the existing 2D compositor.
 
 use crate::assets::{CompileAssets, load_obj_model};
+use crate::camera_optics::{
+    BloomSpec, LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter, ShutterSpec, ToneMap,
+};
 use crate::composite::{RgbaBuffer, ShapeSpec};
 use crate::keyframes::{Curve, Keyframe, Track};
 use crate::math::{pow_f64, sin_cos_deg, sqrt_f64};
@@ -339,7 +342,7 @@ fn vec3_number(value: &serde_yaml_ng::Value, what: &str) -> Result<f64, String> 
         .ok_or_else(|| format!("{what} must be a number"))
 }
 
-fn sample_vec3(anim: &AnimVec3, time: f64, range: [u64; 2]) -> Vec3 {
+pub(crate) fn sample_vec3(anim: &AnimVec3, time: f64, range: [u64; 2]) -> Vec3 {
     let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
     match anim {
         AnimVec3::Static(value) => *value,
@@ -355,7 +358,7 @@ fn sample_vec3(anim: &AnimVec3, time: f64, range: [u64; 2]) -> Vec3 {
     }
 }
 
-fn sample_scalar(anim: &AnimScalar, time: f64, range: [u64; 2]) -> f64 {
+pub(crate) fn sample_scalar(anim: &AnimScalar, time: f64, range: [u64; 2]) -> f64 {
     let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
     match anim {
         AnimScalar::Static(value) => *value,
@@ -389,6 +392,95 @@ pub struct Camera3dSpec {
     /// Far clip plane distance (default 100).
     #[serde(default)]
     pub far: Option<AnimScalar>,
+    /// Optional depth-of-field blur settings (legacy screen-space model).
+    #[serde(default)]
+    pub dof: Option<DofSpec>,
+    /// Camera exposure in EV stops (`2^ev`, default 0).
+    #[serde(default)]
+    pub exposure_ev: Option<f64>,
+    /// Filmic tone-mapping curve (default `none`).
+    #[serde(default)]
+    pub tone_map: Option<ToneMap>,
+    /// Optional physical shutter motion-blur settings.
+    #[serde(default)]
+    pub shutter: Option<ShutterSpec>,
+    /// Optional physical thin-lens depth-of-field settings.
+    #[serde(default)]
+    pub lens: Option<LensSpec>,
+    /// Optional linear HDR optical bloom settings.
+    #[serde(default)]
+    pub bloom: Option<BloomSpec>,
+}
+
+/// Depth-of-field blur declaration on `camera3d`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DofSpec {
+    /// Focus distance in camera depth units (default 10).
+    #[serde(default = "default_dof_focus")]
+    pub focus_distance: f64,
+    /// Near blur range before focus (default 5).
+    #[serde(default = "default_dof_near")]
+    pub near_range: f64,
+    /// Far blur range beyond focus (default 20).
+    #[serde(default = "default_dof_far")]
+    pub far_range: f64,
+    /// Maximum blur radius in pixels (default 4).
+    #[serde(default = "default_dof_blur")]
+    pub max_blur: f64,
+}
+
+fn default_dof_focus() -> f64 {
+    10.0
+}
+fn default_dof_near() -> f64 {
+    5.0
+}
+fn default_dof_far() -> f64 {
+    20.0
+}
+fn default_dof_blur() -> f64 {
+    4.0
+}
+
+/// Validated depth-of-field settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormalizedDof {
+    /// Focus distance.
+    pub focus_distance: f64,
+    /// Near blur range.
+    pub near_range: f64,
+    /// Far blur range.
+    pub far_range: f64,
+    /// Maximum blur radius.
+    pub max_blur: f64,
+}
+
+impl DofSpec {
+    /// Validates depth-of-field settings.
+    pub fn normalize(&self) -> Result<NormalizedDof, CompileError> {
+        if !self.focus_distance.is_finite()
+            || self.focus_distance <= 0.0
+            || !self.near_range.is_finite()
+            || self.near_range < 0.0
+            || !self.far_range.is_finite()
+            || self.far_range < 0.0
+            || !self.max_blur.is_finite()
+            || self.max_blur < 0.0
+            || self.max_blur > 64.0
+        {
+            return Err(CompileError::InvalidGeometry {
+                id: "<camera3d.dof>".to_string(),
+                message: "dof requires focus_distance > 0, near_range >= 0, far_range >= 0, and 0 <= max_blur <= 64".to_string(),
+            });
+        }
+        Ok(NormalizedDof {
+            focus_distance: self.focus_distance,
+            near_range: self.near_range,
+            far_range: self.far_range,
+            max_blur: self.max_blur,
+        })
+    }
 }
 
 /// Validated camera channels.
@@ -406,6 +498,18 @@ pub struct NormalizedCamera3d {
     pub near: AnimScalar,
     /// Far plane channel.
     pub far: AnimScalar,
+    /// Optional depth-of-field settings (legacy).
+    pub dof: Option<NormalizedDof>,
+    /// Camera exposure in EV stops.
+    pub exposure_ev: f64,
+    /// Filmic tone-mapping curve.
+    pub tone_map: ToneMap,
+    /// Optional physical shutter settings.
+    pub shutter: Option<NormalizedShutter>,
+    /// Optional physical thin-lens settings.
+    pub lens: Option<NormalizedLens>,
+    /// Optional linear HDR optical bloom settings.
+    pub bloom: Option<NormalizedBloom>,
 }
 
 impl Default for NormalizedCamera3d {
@@ -417,7 +521,29 @@ impl Default for NormalizedCamera3d {
             fov_deg: AnimScalar::Static(45.0),
             near: AnimScalar::Static(0.1),
             far: AnimScalar::Static(100.0),
+            dof: None,
+            exposure_ev: 0.0,
+            tone_map: ToneMap::None,
+            shutter: None,
+            lens: None,
+            bloom: None,
         }
+    }
+}
+
+impl NormalizedCamera3d {
+    /// Returns true when any physical camera/optics feature is active and the
+    /// linear HDR camera pipeline must run instead of the legacy direct path.
+    #[must_use]
+    pub fn uses_physical_optics(&self) -> bool {
+        self.exposure_ev.abs() > 1.0e-12
+            || self.tone_map != ToneMap::None
+            || self
+                .shutter
+                .as_ref()
+                .is_some_and(|shutter| shutter.samples > 1)
+            || self.lens.is_some()
+            || self.bloom.is_some()
     }
 }
 
@@ -425,6 +551,21 @@ impl Camera3dSpec {
     /// Normalizes and validates camera channels.
     pub fn normalize(&self) -> Result<NormalizedCamera3d, CompileError> {
         let default = NormalizedCamera3d::default();
+        if self.dof.is_some() && self.lens.is_some() {
+            return Err(CompileError::InvalidGeometry {
+                id: "<camera3d>".to_string(),
+                message: "camera3d.dof and camera3d.lens cannot be combined; use lens for physical thin-lens depth of field".to_string(),
+            });
+        }
+        let exposure_ev = self.exposure_ev.unwrap_or(0.0);
+        if !exposure_ev.is_finite() || !(-30.0..=30.0).contains(&exposure_ev) {
+            return Err(CompileError::InvalidGeometry {
+                id: "<camera3d>".to_string(),
+                message: format!(
+                    "camera3d.exposure_ev must be finite and within [-30, 30], found {exposure_ev}"
+                ),
+            });
+        }
         let camera = NormalizedCamera3d {
             pos: self.pos.clone().unwrap_or(default.pos),
             target: self.target.clone().unwrap_or(default.target),
@@ -432,13 +573,31 @@ impl Camera3dSpec {
             fov_deg: self.fov_deg.clone().unwrap_or(default.fov_deg),
             near: self.near.clone().unwrap_or(default.near),
             far: self.far.clone().unwrap_or(default.far),
+            dof: match &self.dof {
+                Some(dof) => Some(dof.normalize()?),
+                None => None,
+            },
+            exposure_ev,
+            tone_map: self.tone_map.unwrap_or_default(),
+            shutter: match &self.shutter {
+                Some(shutter) => Some(shutter.normalize()?),
+                None => None,
+            },
+            lens: match &self.lens {
+                Some(lens) => Some(lens.normalize()?),
+                None => None,
+            },
+            bloom: match &self.bloom {
+                Some(bloom) => Some(bloom.normalize()?),
+                None => None,
+            },
         };
         validate_camera(&camera, 0.0, [0, 1])?;
         Ok(camera)
     }
 }
 
-fn validate_camera(
+pub(crate) fn validate_camera(
     camera: &NormalizedCamera3d,
     time: f64,
     range: [u64; 2],
@@ -467,6 +626,18 @@ fn validate_camera(
             id: id.to_string(),
             message: format!("camera3d far {far} must be finite and greater than near {near}"),
         });
+    }
+    if let Some(lens) = &camera.lens {
+        let focus = sample_scalar(&lens.focus_distance, time, range);
+        if !focus.is_finite() || focus <= lens.focal_length_mm {
+            return Err(CompileError::InvalidGeometry {
+                id: "<camera3d.lens>".to_string(),
+                message: format!(
+                    "lens.focus_distance at time {time} must be finite and > focal_length_mm ({}), found {focus}",
+                    lens.focal_length_mm
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -591,7 +762,7 @@ pub enum NormalizedLight {
     },
 }
 
-fn rgb_to_f64(rgb: Rgb) -> [f64; 3] {
+pub(crate) fn rgb_to_f64(rgb: Rgb) -> [f64; 3] {
     [
         f64::from(rgb.0[0]) / 255.0,
         f64::from(rgb.0[1]) / 255.0,
@@ -1019,7 +1190,7 @@ pub fn load_mesh(
     assets: &mut CompileAssets,
     id: &str,
     path: &str,
-) -> Result<std::rc::Rc<ObjMesh>, CompileError> {
+) -> Result<std::sync::Arc<ObjMesh>, CompileError> {
     load_obj_model(assets, id, path)
 }
 
@@ -1439,7 +1610,7 @@ pub fn render_model3d(
     Ok(buffer)
 }
 
-fn shade_pixel(
+pub(crate) fn shade_pixel(
     material: &Material3d,
     base: [f64; 3],
     normal: Vec3,

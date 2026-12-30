@@ -207,3 +207,21 @@ CLI usage:
 - `rastr stitch <file.rseq> -o <out.mp4>` renders frames through `FrameCache`
   into a temporary directory, muxes embedded audio when present, and encodes an
   MP4 with ffmpeg.
+
+### Streaming `.rseq` writer (`RseqWriter`)
+
+`rastr_ir::RseqWriter<W: Write + Seek>` emits the identical v2 byte stream as
+`encode_rseq` without holding all `.rbc` payloads in memory:
+
+- reserves the 34-byte header, streams each new unique chunk (raw or
+  deterministic Zstd) immediately after it, and tracks first-seen pool order;
+- deduplicates frames by SHA-256 digest (`SequenceWriteStats` reports frame,
+  chunk, and deduplicated counts);
+- validates every pushed frame as canonical `.rbc` with consistent canvas/FPS
+  and validates embedded WAV magic on finish;
+- appends the frame index table + `audio_len` + audio bytes, then seeks back to
+  patch the final `frame_count`/`chunk_count` header fields.
+
+`write_rseq_streaming` is a convenience wrapper for slice inputs. Unit tests
+assert byte-for-byte parity with `encode_rseq` for duplicate/dedup scenes,
+all-unique frames, incompressible/compressible chunks, and with/without audio.

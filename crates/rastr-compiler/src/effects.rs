@@ -4,7 +4,7 @@
 //! use pure integer/fixed-order floating arithmetic. All buffers are processed
 //! in a canonical row-major order so output bytes are reproducible.
 
-use crate::math::pow_f64;
+use crate::math::{pow_f64, sin_cos_deg, sqrt_f64};
 use crate::spec::CompileError;
 use rastr_ir::Rgb;
 use serde::Deserialize;
@@ -35,6 +35,70 @@ pub enum EffectSpec {
         samples: u32,
         /// Shutter angle in degrees in `(0, 360]`.
         shutter_angle: f64,
+    },
+    /// Separable Gaussian blur (`sigma = radius * 0.5`).
+    GaussianBlur {
+        /// Blur radius (`>= 0`; 0 is a no-op).
+        radius: f64,
+    },
+    /// Bright-pass bloom/glow with additive composite.
+    Glow {
+        /// Luminance threshold in `[0, 1]`.
+        threshold: f64,
+        /// Glow blur radius (`>= 0`).
+        radius: f64,
+        /// Additive intensity multiplier (`>= 0`).
+        intensity: f64,
+        /// Optional RGB tint (defaults to the source pixel color).
+        color: Option<Rgb>,
+    },
+    /// Hue rotation (degrees), saturation multiplier, and additive lightness.
+    HueSaturation {
+        /// Hue rotation in degrees.
+        hue: f64,
+        /// Saturation multiplier (`0` = grayscale, `1` = unchanged).
+        saturation: f64,
+        /// Additive lightness in `[-1, 1]`.
+        lightness: f64,
+    },
+    /// Invert color channels by `amount` in `[0, 1]`.
+    Invert {
+        /// Invert mix (`0` = unchanged, `1` = fully inverted).
+        amount: f64,
+    },
+    /// 4-neighbor Laplacian sharpening (`amount` in `[0, 100]`).
+    Sharpen {
+        /// Sharpen strength percentage.
+        amount: f64,
+    },
+    /// Unsharp mask using a Gaussian blur difference.
+    UnsharpMask {
+        /// Strength percentage (`>= 0`).
+        amount: f64,
+        /// Gaussian blur radius (`>= 0`).
+        radius: f64,
+        /// Difference threshold in `[0, 1]` below which differences are ignored.
+        threshold: f64,
+    },
+    /// Drop shadow layer style (RGBA layers).
+    DropShadow {
+        /// Pixel offset `[dx, dy]`.
+        offset: [f64; 2],
+        /// Blur radius (`>= 0`).
+        radius: f64,
+        /// Shadow color.
+        color: Rgb,
+        /// Shadow opacity in `[0, 1]`.
+        opacity: f64,
+    },
+    /// Outer stroke layer style (RGBA layers).
+    Stroke {
+        /// Stroke width in pixels (`>= 0`, max 32).
+        width: f64,
+        /// Stroke color.
+        color: Rgb,
+        /// Stroke opacity in `[0, 1]`.
+        opacity: f64,
     },
 }
 
@@ -103,6 +167,138 @@ impl EffectSpec {
                 }
                 Ok(())
             }
+            Self::GaussianBlur { radius } => {
+                if !radius.is_finite() || radius < 0.0 || radius > 128.0 {
+                    return Err(err(format!(
+                        "gaussian_blur radius must be finite and within [0, 128], found {radius}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Glow {
+                threshold,
+                radius,
+                intensity,
+                color: _,
+            } => {
+                if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+                    return Err(err(format!(
+                        "glow threshold must be within [0, 1], found {threshold}"
+                    )));
+                }
+                if !radius.is_finite() || radius < 0.0 || radius > 128.0 {
+                    return Err(err(format!(
+                        "glow radius must be finite and within [0, 128], found {radius}"
+                    )));
+                }
+                if !intensity.is_finite() || intensity < 0.0 || intensity > 10.0 {
+                    return Err(err(format!(
+                        "glow intensity must be finite and within [0, 10], found {intensity}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::HueSaturation {
+                hue,
+                saturation,
+                lightness,
+            } => {
+                if !hue.is_finite() || !saturation.is_finite() || !lightness.is_finite() {
+                    return Err(err("hue_saturation parameters must be finite".to_string()));
+                }
+                if hue.abs() > 360.0 {
+                    return Err(err(format!(
+                        "hue_saturation hue must be within [-360, 360] degrees, found {hue}"
+                    )));
+                }
+                if saturation < 0.0 || saturation > 10.0 {
+                    return Err(err(format!(
+                        "hue_saturation saturation must be within [0, 10], found {saturation}"
+                    )));
+                }
+                if !(-1.0..=1.0).contains(&lightness) {
+                    return Err(err(format!(
+                        "hue_saturation lightness must be within [-1, 1], found {lightness}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Invert { amount } => {
+                if !amount.is_finite() || !(0.0..=1.0).contains(&amount) {
+                    return Err(err(format!(
+                        "invert amount must be within [0, 1], found {amount}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Sharpen { amount } => {
+                if !amount.is_finite() || !(0.0..=100.0).contains(&amount) {
+                    return Err(err(format!(
+                        "sharpen amount must be within [0, 100], found {amount}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::UnsharpMask {
+                amount,
+                radius,
+                threshold,
+            } => {
+                if !amount.is_finite() || amount < 0.0 || amount > 500.0 {
+                    return Err(err(format!(
+                        "unsharp_mask amount must be within [0, 500], found {amount}"
+                    )));
+                }
+                if !radius.is_finite() || radius < 0.0 || radius > 128.0 {
+                    return Err(err(format!(
+                        "unsharp_mask radius must be finite and within [0, 128], found {radius}"
+                    )));
+                }
+                if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+                    return Err(err(format!(
+                        "unsharp_mask threshold must be within [0, 1], found {threshold}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::DropShadow {
+                offset,
+                radius,
+                color: _,
+                opacity,
+            } => {
+                if !offset[0].is_finite() || !offset[1].is_finite() {
+                    return Err(err("drop_shadow offset must be finite".to_string()));
+                }
+                if !radius.is_finite() || radius < 0.0 || radius > 64.0 {
+                    return Err(err(format!(
+                        "drop_shadow radius must be finite and within [0, 64], found {radius}"
+                    )));
+                }
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(err(format!(
+                        "drop_shadow opacity must be within [0, 1], found {opacity}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Stroke {
+                width,
+                color: _,
+                opacity,
+            } => {
+                if !width.is_finite() || width < 0.0 || width > 32.0 {
+                    return Err(err(format!(
+                        "stroke width must be finite and within [0, 32], found {width}"
+                    )));
+                }
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(err(format!(
+                        "stroke opacity must be within [0, 1], found {opacity}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -113,6 +309,16 @@ impl EffectSpec {
             Self::BoxBlur { radius } => *radius > 0,
             Self::ColorGrade { .. } => true,
             Self::MotionBlur { .. } => true,
+            Self::GaussianBlur { radius } => *radius > 0.0,
+            Self::Glow {
+                radius, intensity, ..
+            } => *radius > 0.0 || *intensity > 0.0,
+            Self::HueSaturation { .. }
+            | Self::Invert { .. }
+            | Self::Sharpen { .. }
+            | Self::UnsharpMask { .. }
+            | Self::DropShadow { .. }
+            | Self::Stroke { .. } => true,
         }
     }
 }
@@ -131,40 +337,13 @@ fn parse_effect(value: &serde_yaml_ng::Value) -> Result<EffectSpec, String> {
     let map = value
         .as_mapping()
         .ok_or_else(|| "effect must be a mapping with a `type` field".to_string())?;
-    let type_name = map
+    if let Some(type_name) = map
         .get(serde_yaml_ng::Value::String("type".to_string()))
-        .and_then(serde_yaml_ng::Value::as_str);
-    if let Some(type_name) = type_name {
-        return match type_name {
-            "box_blur" => {
-                reject_unknown(map, &["type", "radius"])?;
-                Ok(EffectSpec::BoxBlur {
-                    radius: required_u32(map, "radius")?,
-                })
-            }
-            "color_grade" => {
-                reject_unknown(
-                    map,
-                    &["type", "brightness", "contrast", "saturation", "gamma"],
-                )?;
-                Ok(EffectSpec::ColorGrade {
-                    brightness: optional_f64(map, "brightness")?.unwrap_or(0.0),
-                    contrast: optional_f64(map, "contrast")?.unwrap_or(1.0),
-                    saturation: optional_f64(map, "saturation")?.unwrap_or(1.0),
-                    gamma: optional_f64(map, "gamma")?.unwrap_or(1.0),
-                })
-            }
-            "motion_blur" => {
-                reject_unknown(map, &["type", "samples", "shutter_angle"])?;
-                Ok(EffectSpec::MotionBlur {
-                    samples: required_u32(map, "samples")?,
-                    shutter_angle: optional_f64(map, "shutter_angle")?.unwrap_or(180.0),
-                })
-            }
-            other => Err(format!(
-                "unknown effect type `{other}`; expected `box_blur`, `color_grade`, or `motion_blur`"
-            )),
-        };
+        .and_then(serde_yaml_ng::Value::as_str)
+    {
+        let mut fields = map.clone();
+        fields.remove(serde_yaml_ng::Value::String("type".to_string()));
+        return parse_effect_fields(type_name, &fields);
     }
     if map.len() == 1 {
         let (key, inner) = map
@@ -177,38 +356,188 @@ fn parse_effect(value: &serde_yaml_ng::Value) -> Result<EffectSpec, String> {
         let inner_map = inner
             .as_mapping()
             .ok_or_else(|| format!("effect `{name}` must map to a mapping"))?;
-        return match name {
-            "box_blur" => {
-                reject_unknown(inner_map, &["radius"])?;
-                Ok(EffectSpec::BoxBlur {
-                    radius: required_u32(inner_map, "radius")?,
-                })
-            }
-            "color_grade" => {
-                reject_unknown(
-                    inner_map,
-                    &["brightness", "contrast", "saturation", "gamma"],
-                )?;
-                Ok(EffectSpec::ColorGrade {
-                    brightness: optional_f64(inner_map, "brightness")?.unwrap_or(0.0),
-                    contrast: optional_f64(inner_map, "contrast")?.unwrap_or(1.0),
-                    saturation: optional_f64(inner_map, "saturation")?.unwrap_or(1.0),
-                    gamma: optional_f64(inner_map, "gamma")?.unwrap_or(1.0),
-                })
-            }
-            "motion_blur" => {
-                reject_unknown(inner_map, &["samples", "shutter_angle"])?;
-                Ok(EffectSpec::MotionBlur {
-                    samples: required_u32(inner_map, "samples")?,
-                    shutter_angle: optional_f64(inner_map, "shutter_angle")?.unwrap_or(180.0),
-                })
-            }
-            other => Err(format!(
-                "unknown effect `{other}`; expected box_blur, color_grade, or motion_blur"
-            )),
-        };
+        return parse_effect_fields(name, inner_map);
     }
     Err("effect mapping must contain a `type` field or exactly one effect key".to_string())
+}
+
+fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<EffectSpec, String> {
+    let normalized = name.to_ascii_lowercase();
+    match normalized.as_str() {
+        "box_blur" | "boxblur" => {
+            reject_unknown(map, &["radius"])?;
+            Ok(EffectSpec::BoxBlur {
+                radius: required_u32(map, "radius")?,
+            })
+        }
+        "gaussian_blur" | "gaussianblur" | "blur" => {
+            reject_unknown(map, &["radius"])?;
+            let radius = match get(map, "radius") {
+                Some(value) => value
+                    .as_f64()
+                    .ok_or_else(|| "gaussian_blur `radius` must be a number".to_string())?,
+                None => 2.0,
+            };
+            Ok(EffectSpec::GaussianBlur { radius })
+        }
+        "color_grade" | "colorgrade" => {
+            reject_unknown(map, &["brightness", "contrast", "saturation", "gamma"])?;
+            Ok(EffectSpec::ColorGrade {
+                brightness: optional_f64(map, "brightness")?.unwrap_or(0.0),
+                contrast: optional_f64(map, "contrast")?.unwrap_or(1.0),
+                saturation: optional_f64(map, "saturation")?.unwrap_or(1.0),
+                gamma: optional_f64(map, "gamma")?.unwrap_or(1.0),
+            })
+        }
+        "motion_blur" | "motionblur" => {
+            reject_unknown(map, &["samples", "shutter_angle"])?;
+            Ok(EffectSpec::MotionBlur {
+                samples: required_u32(map, "samples")?,
+                shutter_angle: optional_f64(map, "shutter_angle")?.unwrap_or(180.0),
+            })
+        }
+        "glow" | "bloom" => {
+            reject_unknown(
+                map,
+                &[
+                    "threshold",
+                    "radius",
+                    "intensity",
+                    "color",
+                    "exposure",
+                    "softness",
+                    "falloff",
+                ],
+            )?;
+            let threshold = optional_f64(map, "threshold")?.unwrap_or(0.5);
+            let radius = optional_f64(map, "radius")?.unwrap_or(4.0);
+            let intensity = match optional_f64(map, "intensity")? {
+                Some(value) => value,
+                None => optional_f64(map, "exposure")?.unwrap_or(1.0),
+            };
+            let color = match get(map, "color") {
+                None | Some(serde_yaml_ng::Value::Null) => None,
+                Some(value) => {
+                    let text = value
+                        .as_str()
+                        .ok_or_else(|| "glow `color` must be a `#rrggbb` string".to_string())?;
+                    Some(
+                        crate::spec::parse_color("effect.glow.color", text)
+                            .map_err(|error| error.to_string())?,
+                    )
+                }
+            };
+            // `softness` and `falloff` are accepted for Keyflow compatibility
+            // and folded into the glow kernel/intensity deterministically.
+            let softness = optional_f64(map, "softness")?.unwrap_or(1.0);
+            let falloff = optional_f64(map, "falloff")?.unwrap_or(0.0);
+            if !softness.is_finite() || softness < 0.0 {
+                return Err("glow `softness` must be finite and >= 0".to_string());
+            }
+            if !falloff.is_finite() || !(0.0..=1.0).contains(&falloff) {
+                return Err("glow `falloff` must be within [0, 1]".to_string());
+            }
+            let radius = radius * (0.5 + 0.5 * softness);
+            let intensity = intensity * (1.0 + falloff * 0.5);
+            Ok(EffectSpec::Glow {
+                threshold,
+                radius,
+                intensity,
+                color,
+            })
+        }
+        "hue_saturation" | "huesaturation" => {
+            reject_unknown(map, &["hue", "saturation", "lightness"])?;
+            Ok(EffectSpec::HueSaturation {
+                hue: optional_f64(map, "hue")?.unwrap_or(0.0),
+                saturation: optional_f64(map, "saturation")?.unwrap_or(1.0),
+                lightness: optional_f64(map, "lightness")?.unwrap_or(0.0),
+            })
+        }
+        "invert" => {
+            reject_unknown(map, &["amount"])?;
+            Ok(EffectSpec::Invert {
+                amount: optional_f64(map, "amount")?.unwrap_or(1.0),
+            })
+        }
+        "sharpen" => {
+            reject_unknown(map, &["amount"])?;
+            Ok(EffectSpec::Sharpen {
+                amount: optional_f64(map, "amount")?.unwrap_or(50.0),
+            })
+        }
+        "unsharp_mask" | "unsharp" => {
+            reject_unknown(map, &["amount", "radius", "threshold"])?;
+            Ok(EffectSpec::UnsharpMask {
+                amount: optional_f64(map, "amount")?.unwrap_or(100.0),
+                radius: optional_f64(map, "radius")?.unwrap_or(1.5),
+                threshold: optional_f64(map, "threshold")?.unwrap_or(0.0),
+            })
+        }
+        "drop_shadow" | "dropshadow" => {
+            reject_unknown(map, &["offset", "radius", "color", "opacity"])?;
+            let offset = match get(map, "offset") {
+                None => [0.0, 4.0],
+                Some(value) => {
+                    let items = value
+                        .as_sequence()
+                        .ok_or_else(|| "drop_shadow `offset` must be [dx, dy]".to_string())?;
+                    if items.len() != 2 {
+                        return Err("drop_shadow `offset` must have 2 numbers".to_string());
+                    }
+                    [
+                        items[0]
+                            .as_f64()
+                            .ok_or_else(|| "drop_shadow offset[0] must be a number".to_string())?,
+                        items[1]
+                            .as_f64()
+                            .ok_or_else(|| "drop_shadow offset[1] must be a number".to_string())?,
+                    ]
+                }
+            };
+            let radius = optional_f64(map, "radius")?.unwrap_or(4.0);
+            let color = match get(map, "color") {
+                None | Some(serde_yaml_ng::Value::Null) => Rgb([0, 0, 0]),
+                Some(value) => {
+                    let text = value.as_str().ok_or_else(|| {
+                        "drop_shadow `color` must be a `#rrggbb` string".to_string()
+                    })?;
+                    crate::spec::parse_color("effect.drop_shadow.color", text)
+                        .map_err(|error| error.to_string())?
+                }
+            };
+            let opacity = optional_f64(map, "opacity")?.unwrap_or(0.6);
+            Ok(EffectSpec::DropShadow {
+                offset,
+                radius,
+                color,
+                opacity,
+            })
+        }
+        "stroke" => {
+            reject_unknown(map, &["width", "color", "opacity"])?;
+            let width = optional_f64(map, "width")?.unwrap_or(2.0);
+            let color = match get(map, "color") {
+                None | Some(serde_yaml_ng::Value::Null) => Rgb([255, 255, 255]),
+                Some(value) => {
+                    let text = value
+                        .as_str()
+                        .ok_or_else(|| "stroke `color` must be a `#rrggbb` string".to_string())?;
+                    crate::spec::parse_color("effect.stroke.color", text)
+                        .map_err(|error| error.to_string())?
+                }
+            };
+            let opacity = optional_f64(map, "opacity")?.unwrap_or(1.0);
+            Ok(EffectSpec::Stroke {
+                width,
+                color,
+                opacity,
+            })
+        }
+        other => Err(format!(
+            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, or motion_blur"
+        )),
+    }
 }
 
 fn reject_unknown(map: &serde_yaml_ng::Mapping, allowed: &[&str]) -> Result<(), String> {
@@ -303,6 +632,8 @@ impl BlendMode {
     }
 }
 
+pub use crate::camera_optics::{linear_to_srgb, srgb_to_linear};
+
 /// Returns true when an effect chain is empty or all no-ops.
 #[must_use]
 pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
@@ -320,6 +651,20 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
                 && (gamma - 1.0).abs() < 1e-12
         }
         EffectSpec::MotionBlur { samples, .. } => *samples <= 1,
+        EffectSpec::GaussianBlur { radius } => *radius <= 0.0,
+        EffectSpec::Glow {
+            radius, intensity, ..
+        } => *radius <= 0.0 || *intensity <= 0.0,
+        EffectSpec::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+        } => hue.abs() < 1e-12 && (saturation - 1.0).abs() < 1e-12 && lightness.abs() < 1e-12,
+        EffectSpec::Invert { amount } => *amount <= 0.0,
+        EffectSpec::Sharpen { amount } => *amount <= 0.0,
+        EffectSpec::UnsharpMask { amount, .. } => *amount <= 0.0,
+        EffectSpec::DropShadow { opacity, .. } => *opacity <= 0.0,
+        EffectSpec::Stroke { width, opacity, .. } => *width <= 0.0 || *opacity <= 0.0,
     })
 }
 
@@ -593,7 +938,484 @@ pub fn apply_effect(
             id: "<buffer>".to_string(),
             message: "motion_blur requires the compositor motion-blur pass".to_string(),
         }),
+        other => {
+            // Convert packed RGB to a single-alpha RGBA buffer, run the shared
+            // RGBA implementation, and write RGB back.
+            let (w, h) = buffer_dims(rgb, width, height, "effect")?;
+            let mut rgba: Vec<[f64; 4]> = rgb
+                .chunks_exact(3)
+                .map(|pixel| {
+                    [
+                        f64::from(pixel[0]) / 255.0,
+                        f64::from(pixel[1]) / 255.0,
+                        f64::from(pixel[2]) / 255.0,
+                        1.0,
+                    ]
+                })
+                .collect();
+            apply_rgba_effect(&mut rgba, w, h, other)?;
+            for (pixel, value) in rgb.chunks_exact_mut(3).zip(rgba.iter()) {
+                for channel in 0..3 {
+                    let scaled = (value[channel].clamp(0.0, 1.0) * 255.0).round();
+                    pixel[channel] = if scaled.is_finite() {
+                        scaled.clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+/// Applies a single effect in place to premultiplied RGBA pixels.
+///
+/// This is the shared implementation used for both layer buffers and
+/// full-frame global post effects. BoxBlur/ColorGrade/MotionBlur keep their
+/// dedicated paths; new effects dispatch here.
+pub fn apply_rgba_effect(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    effect: &EffectSpec,
+) -> Result<(), CompileError> {
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| CompileError::InvalidEffect {
+            id: "<buffer>".to_string(),
+            message: "effect: region dimensions overflow".to_string(),
+        })?;
+    if pixels.len() != expected {
+        return Err(CompileError::InvalidEffect {
+            id: "<buffer>".to_string(),
+            message: format!(
+                "effect: buffer length {} does not match {width}x{height}",
+                pixels.len()
+            ),
+        });
+    }
+    match effect {
+        EffectSpec::BoxBlur { radius } => box_blur_premultiplied(pixels, width, height, *radius),
+        EffectSpec::ColorGrade {
+            brightness,
+            contrast,
+            saturation,
+            gamma,
+        } => {
+            apply_color_grade_premultiplied(pixels, *brightness, *contrast, *saturation, *gamma);
+            Ok(())
+        }
+        EffectSpec::GaussianBlur { radius } => {
+            gaussian_blur_premultiplied(pixels, width, height, *radius)
+        }
+        EffectSpec::Glow {
+            threshold,
+            radius,
+            intensity,
+            color,
+        } => apply_glow(
+            pixels, width, height, *threshold, *radius, *intensity, *color,
+        ),
+        EffectSpec::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+        } => {
+            apply_hue_saturation(pixels, *hue, *saturation, *lightness);
+            Ok(())
+        }
+        EffectSpec::Invert { amount } => {
+            apply_invert(pixels, *amount);
+            Ok(())
+        }
+        EffectSpec::Sharpen { amount } => apply_sharpen(pixels, width, height, *amount),
+        EffectSpec::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => apply_unsharp_mask(pixels, width, height, *amount, *radius, *threshold),
+        EffectSpec::DropShadow {
+            offset,
+            radius,
+            color,
+            opacity,
+        } => apply_drop_shadow(pixels, width, height, *offset, *radius, *color, *opacity),
+        EffectSpec::Stroke {
+            width: stroke_width,
+            color,
+            opacity,
+        } => apply_stroke(pixels, width, height, *stroke_width, *color, *opacity),
+        EffectSpec::MotionBlur { .. } => Err(CompileError::InvalidEffect {
+            id: "<buffer>".to_string(),
+            message: "motion_blur requires the compositor motion-blur pass".to_string(),
+        }),
+    }
+}
+
+fn gaussian_kernel(radius: f64) -> Vec<f64> {
+    let sigma = radius * 0.5;
+    if sigma <= 1e-9 {
+        return vec![1.0];
+    }
+    let half = (3.0 * sigma).ceil() as usize;
+    let half = half.min(192);
+    let mut kernel = Vec::with_capacity(half * 2 + 1);
+    let mut sum = 0.0;
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    for i in -(half as i64)..=(half as i64) {
+        let x = i as f64;
+        let w = pow_f64(std::f64::consts::E, -(x * x) * inv2s2);
+        kernel.push(w);
+        sum += w;
+    }
+    if sum > 0.0 {
+        for w in &mut kernel {
+            *w /= sum;
+        }
+    }
+    kernel
+}
+
+/// Separable Gaussian blur over premultiplied RGBA pixels (clamped edges).
+pub fn gaussian_blur_premultiplied(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    radius: f64,
+) -> Result<(), CompileError> {
+    if radius <= 0.0 || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let kernel = gaussian_kernel(radius);
+    let half = (kernel.len() / 2) as i64;
+    let mut temp = vec![[0.0_f64; 4]; pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sx = (x as i64 + k as i64 - half).clamp(0, width as i64 - 1) as usize;
+                let pixel = pixels[y * width + sx];
+                for c in 0..4 {
+                    acc[c] += pixel[c] * weight;
+                }
+            }
+            temp[y * width + x] = acc;
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sy = (y as i64 + k as i64 - half).clamp(0, height as i64 - 1) as usize;
+                let pixel = temp[sy * width + x];
+                for c in 0..4 {
+                    acc[c] += pixel[c] * weight;
+                }
+            }
+            pixels[y * width + x] = acc;
+        }
+    }
+    Ok(())
+}
+
+fn apply_glow(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    threshold: f64,
+    radius: f64,
+    intensity: f64,
+    tint: Option<Rgb>,
+) -> Result<(), CompileError> {
+    if width == 0 || height == 0 || intensity <= 0.0 {
+        return Ok(());
+    }
+    let tint = tint.map(|rgb| {
+        [
+            f64::from(rgb.0[0]) / 255.0,
+            f64::from(rgb.0[1]) / 255.0,
+            f64::from(rgb.0[2]) / 255.0,
+        ]
+    });
+    let mut glow = vec![[0.0_f64; 4]; pixels.len()];
+    let denom = (1.0 - threshold).max(1e-6);
+    for (dst, pixel) in glow.iter_mut().zip(pixels.iter()) {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        if alpha <= 1e-12 {
+            continue;
+        }
+        let color = [
+            (pixel[0] / alpha).clamp(0.0, 1.0),
+            (pixel[1] / alpha).clamp(0.0, 1.0),
+            (pixel[2] / alpha).clamp(0.0, 1.0),
+        ];
+        let luma = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+        let bright = ((luma - threshold) / denom).clamp(0.0, 1.0);
+        if bright <= 0.0 {
+            continue;
+        }
+        let source = tint.unwrap_or(color);
+        let weight = bright * alpha;
+        *dst = [
+            source[0] * weight,
+            source[1] * weight,
+            source[2] * weight,
+            weight,
+        ];
+    }
+    if radius > 0.0 {
+        gaussian_blur_premultiplied(&mut glow, width, height, radius)?;
+    }
+    for (pixel, halo) in pixels.iter_mut().zip(glow.iter()) {
+        let added_alpha = (halo[3] * intensity).clamp(0.0, 1.0);
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        // Add halo color on top of the source, expanding alpha so glow is
+        // visible outside the original shape.
+        pixel[0] = (pixel[0] + halo[0] * intensity).clamp(0.0, 1.0);
+        pixel[1] = (pixel[1] + halo[1] * intensity).clamp(0.0, 1.0);
+        pixel[2] = (pixel[2] + halo[2] * intensity).clamp(0.0, 1.0);
+        pixel[3] = (alpha + added_alpha * (1.0 - alpha)).clamp(0.0, 1.0);
+    }
+    Ok(())
+}
+
+fn apply_hue_saturation(pixels: &mut [[f64; 4]], hue: f64, saturation: f64, lightness: f64) {
+    let (sin_h, cos_h) = sin_cos_deg(hue);
+    let hue_matrix = [
+        [
+            0.213 + cos_h * 0.787 - sin_h * 0.213,
+            0.715 - cos_h * 0.715 - sin_h * 0.715,
+            0.072 - cos_h * 0.072 + sin_h * 0.928,
+        ],
+        [
+            0.213 - cos_h * 0.213 + sin_h * 0.143,
+            0.715 + cos_h * 0.285 + sin_h * 0.140,
+            0.072 - cos_h * 0.072 - sin_h * 0.283,
+        ],
+        [
+            0.213 - cos_h * 0.213 - sin_h * 0.787,
+            0.715 - cos_h * 0.715 + sin_h * 0.715,
+            0.072 + cos_h * 0.928 + sin_h * 0.072,
+        ],
+    ];
+    for pixel in pixels.iter_mut() {
+        let alpha = pixel[3];
+        if alpha <= 0.0 {
+            continue;
+        }
+        let color = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha];
+        let mut rotated = [0.0_f64; 3];
+        for row in 0..3 {
+            rotated[row] = (hue_matrix[row][0] * color[0]
+                + hue_matrix[row][1] * color[1]
+                + hue_matrix[row][2] * color[2])
+                .clamp(0.0, 1.0);
+        }
+        let luma = 0.2126 * rotated[0] + 0.7152 * rotated[1] + 0.0722 * rotated[2];
+        for channel in 0..3 {
+            let value = luma + (rotated[channel] - luma) * saturation + lightness;
+            pixel[channel] = value.clamp(0.0, 1.0) * alpha;
+        }
+    }
+}
+
+fn apply_invert(pixels: &mut [[f64; 4]], amount: f64) {
+    for pixel in pixels.iter_mut() {
+        let alpha = pixel[3];
+        if alpha <= 0.0 {
+            continue;
+        }
+        let color = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha];
+        for channel in 0..3 {
+            let inverted = color[channel] + amount * (1.0 - 2.0 * color[channel]);
+            pixel[channel] = inverted.clamp(0.0, 1.0) * alpha;
+        }
+    }
+}
+
+fn apply_sharpen(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    amount: f64,
+) -> Result<(), CompileError> {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let factor = amount / 100.0;
+    let source = pixels.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let center = source[y * width + x];
+            let left = source[y * width + x.saturating_sub(1)];
+            let right = source[y * width + (x + 1).min(width - 1)];
+            let up = source[y.saturating_sub(1) * width + x];
+            let down = source[(y + 1).min(height - 1) * width + x];
+            let mut out = [0.0_f64; 4];
+            for c in 0..4 {
+                let neighbor_avg = 0.25 * (left[c] + right[c] + up[c] + down[c]);
+                out[c] = (center[c] + factor * (center[c] - neighbor_avg)).clamp(0.0, 1.0);
+            }
+            pixels[y * width + x] = out;
+        }
+    }
+    Ok(())
+}
+
+fn apply_unsharp_mask(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    amount: f64,
+    radius: f64,
+    threshold: f64,
+) -> Result<(), CompileError> {
+    if amount <= 0.0 || radius <= 0.0 || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let mut blurred = pixels.to_vec();
+    gaussian_blur_premultiplied(&mut blurred, width, height, radius)?;
+    let factor = amount / 100.0;
+    for (pixel, blur) in pixels.iter_mut().zip(blurred.iter()) {
+        for c in 0..4 {
+            let diff = pixel[c] - blur[c];
+            if diff.abs() >= threshold {
+                pixel[c] = (pixel[c] + factor * diff).clamp(0.0, 1.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_drop_shadow(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    offset: [f64; 2],
+    radius: f64,
+    color: Rgb,
+    opacity: f64,
+) -> Result<(), CompileError> {
+    if opacity <= 0.0 || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let mut shadow = vec![[0.0_f64; 4]; pixels.len()];
+    let dx = offset[0].round() as i64;
+    let dy = offset[1].round() as i64;
+    let rgb = [
+        f64::from(color.0[0]) / 255.0,
+        f64::from(color.0[1]) / 255.0,
+        f64::from(color.0[2]) / 255.0,
+    ];
+    for y in 0..height as i64 {
+        for x in 0..width as i64 {
+            let sx = x - dx;
+            let sy = y - dy;
+            if sx < 0 || sy < 0 || sx >= width as i64 || sy >= height as i64 {
+                continue;
+            }
+            let alpha = pixels[(sy as usize) * width + sx as usize][3].clamp(0.0, 1.0) * opacity;
+            if alpha > 0.0 {
+                shadow[(y as usize) * width + x as usize] =
+                    [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
+            }
+        }
+    }
+    if radius > 0.0 {
+        gaussian_blur_premultiplied(&mut shadow, width, height, radius)?;
+    }
+    for (pixel, sh) in pixels.iter_mut().zip(shadow.iter()) {
+        // Shadow behind the source: source over shadow.
+        let sa = pixel[3].clamp(0.0, 1.0);
+        let sha = sh[3].clamp(0.0, 1.0);
+        let out_a = sa + sha * (1.0 - sa);
+        if out_a <= 1e-12 {
+            *pixel = [0.0; 4];
+            continue;
+        }
+        for c in 0..3 {
+            pixel[c] = (pixel[c] + sh[c] * (1.0 - sa)).clamp(0.0, 1.0);
+        }
+        pixel[3] = out_a.clamp(0.0, 1.0);
+    }
+    Ok(())
+}
+
+fn apply_stroke(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    stroke_width: f64,
+    color: Rgb,
+    opacity: f64,
+) -> Result<(), CompileError> {
+    if stroke_width <= 0.0 || opacity <= 0.0 || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let r = stroke_width.ceil().min(32.0) as i64;
+    let rgb = [
+        f64::from(color.0[0]) / 255.0,
+        f64::from(color.0[1]) / 255.0,
+        f64::from(color.0[2]) / 255.0,
+    ];
+    let alpha_map: Vec<f64> = pixels
+        .iter()
+        .map(|pixel| pixel[3].clamp(0.0, 1.0))
+        .collect();
+    let mut dilated = alpha_map.clone();
+    for y in 0..height as i64 {
+        for x in 0..width as i64 {
+            let mut best = 0.0_f64;
+            for dy in -r..=r {
+                let sy = y + dy;
+                if sy < 0 || sy >= height as i64 {
+                    continue;
+                }
+                let max_dx = {
+                    let rem = r * r - dy * dy;
+                    if rem < 0 {
+                        0
+                    } else {
+                        sqrt_f64(rem as f64).floor() as i64
+                    }
+                };
+                for dx in -max_dx..=max_dx {
+                    let sx = x + dx;
+                    if sx < 0 || sx >= width as i64 {
+                        continue;
+                    }
+                    let a = alpha_map[(sy as usize) * width + sx as usize];
+                    if a > best {
+                        best = a;
+                    }
+                }
+            }
+            dilated[(y as usize) * width + x as usize] = best;
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            let stroke_alpha =
+                ((dilated[index] - alpha_map[index]).max(0.0) * opacity).clamp(0.0, 1.0);
+            if stroke_alpha <= 1e-12 {
+                continue;
+            }
+            let pixel = &mut pixels[index];
+            let sa = pixel[3].clamp(0.0, 1.0);
+            let out_a = sa + stroke_alpha * (1.0 - sa);
+            if out_a <= 1e-12 {
+                continue;
+            }
+            for c in 0..3 {
+                let src = rgb[c] * stroke_alpha;
+                pixel[c] = (pixel[c] * (1.0 - stroke_alpha) + src).clamp(0.0, 1.0);
+            }
+            pixel[3] = out_a.clamp(0.0, 1.0);
+        }
+    }
+    Ok(())
 }
 
 fn buffer_dims(
@@ -763,5 +1585,156 @@ mod tests {
         assert_eq!(BlendMode::parse("normal"), Ok(BlendMode::Normal));
         assert_eq!(BlendMode::parse("multiply"), Ok(BlendMode::Multiply));
         assert!(BlendMode::parse("burn").is_err());
+    }
+
+    fn rgba_buffer(width: usize, height: usize) -> Vec<[f64; 4]> {
+        vec![[0.0; 4]; width * height]
+    }
+
+    #[test]
+    fn gaussian_blur_spreads_impulse_symmetrically_and_preserves_energy() -> Result<(), CompileError>
+    {
+        let mut pixels = rgba_buffer(9, 9);
+        pixels[4 * 9 + 4] = [1.0, 1.0, 1.0, 1.0];
+        let mut again = pixels.clone();
+        apply_rgba_effect(&mut pixels, 9, 9, &EffectSpec::GaussianBlur { radius: 2.0 })?;
+        apply_rgba_effect(&mut again, 9, 9, &EffectSpec::GaussianBlur { radius: 2.0 })?;
+        assert_eq!(pixels, again);
+        assert!(pixels[4 * 9 + 4][3] < 1.0);
+        assert!(pixels[4 * 9 + 3][3] > 0.0);
+        assert!((pixels[4 * 9 + 3][3] - pixels[4 * 9 + 5][3]).abs() < 1e-9);
+        let sum: f64 = pixels.iter().map(|p| p[3]).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "energy sum {sum}");
+        Ok(())
+    }
+
+    #[test]
+    fn glow_adds_thresholded_halo_around_bright_pixels() -> Result<(), CompileError> {
+        let mut pixels = rgba_buffer(11, 11);
+        pixels[5 * 11 + 5] = [1.0, 1.0, 1.0, 1.0];
+        let fx = EffectSpec::Glow {
+            threshold: 0.5,
+            radius: 3.0,
+            intensity: 0.8,
+            color: Some(Rgb([255, 200, 0])),
+        };
+        apply_rgba_effect(&mut pixels, 11, 11, &fx)?;
+        let neighbor = pixels[5 * 11 + 4];
+        assert!(neighbor[3] > 0.01, "glow halo should extend to neighbors");
+        assert!(neighbor[0] > neighbor[2], "glow should carry tint");
+        // Dark pixels below threshold should not glow.
+        let mut dark = rgba_buffer(7, 7);
+        dark[3 * 7 + 3] = [0.05, 0.05, 0.05, 1.0];
+        apply_rgba_effect(&mut dark, 7, 7, &fx)?;
+        assert!(dark.iter().all(|p| p[0] <= 0.06));
+        Ok(())
+    }
+
+    #[test]
+    fn hue_saturation_invert_sharpen_and_unsharp_mask_are_deterministic() -> Result<(), CompileError>
+    {
+        let base = vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.5, 0.25, 0.75, 1.0],
+        ];
+        let effects = [
+            EffectSpec::HueSaturation {
+                hue: 90.0,
+                saturation: 0.5,
+                lightness: 0.05,
+            },
+            EffectSpec::Invert { amount: 1.0 },
+            EffectSpec::Sharpen { amount: 50.0 },
+            EffectSpec::UnsharpMask {
+                amount: 100.0,
+                radius: 1.0,
+                threshold: 0.0,
+            },
+        ];
+        for effect in &effects {
+            let mut a = base.clone();
+            let mut b = base.clone();
+            apply_rgba_effect(&mut a, 2, 2, effect)?;
+            apply_rgba_effect(&mut b, 2, 2, effect)?;
+            assert_eq!(a, b);
+            assert!(a.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        }
+        let mut inverted = vec![[0.2, 0.4, 0.6, 1.0]];
+        apply_rgba_effect(&mut inverted, 1, 1, &EffectSpec::Invert { amount: 1.0 })?;
+        assert!((inverted[0][0] - 0.8).abs() < 1e-9);
+        assert!((inverted[0][1] - 0.6).abs() < 1e-9);
+        assert!((inverted[0][2] - 0.4).abs() < 1e-9);
+
+        let mut desat = vec![[1.0, 0.0, 0.0, 1.0]];
+        apply_rgba_effect(
+            &mut desat,
+            1,
+            1,
+            &EffectSpec::HueSaturation {
+                hue: 0.0,
+                saturation: 0.0,
+                lightness: 0.0,
+            },
+        )?;
+        for channel in 1..3 {
+            assert!((desat[0][channel] - desat[0][0]).abs() < 1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drop_shadow_and_stroke_layer_styles_modify_alpha_edges() -> Result<(), CompileError> {
+        let mut shadow = rgba_buffer(7, 7);
+        shadow[2 * 7 + 2] = [1.0, 1.0, 1.0, 1.0];
+        apply_rgba_effect(
+            &mut shadow,
+            7,
+            7,
+            &EffectSpec::DropShadow {
+                offset: [2.0, 1.0],
+                radius: 1.0,
+                color: Rgb([0, 0, 0]),
+                opacity: 0.5,
+            },
+        )?;
+        assert!(shadow[3 * 7 + 4][3] > 0.0, "shadow should appear at offset");
+        assert!(shadow[2 * 7 + 2][3] >= 0.99, "source remains visible");
+
+        let mut stroke = rgba_buffer(9, 9);
+        for y in 4..=6 {
+            for x in 4..=6 {
+                stroke[y * 9 + x] = [1.0, 1.0, 1.0, 1.0];
+            }
+        }
+        apply_rgba_effect(
+            &mut stroke,
+            9,
+            9,
+            &EffectSpec::Stroke {
+                width: 1.0,
+                color: Rgb([255, 0, 0]),
+                opacity: 1.0,
+            },
+        )?;
+        let edge = stroke[4 * 9 + 3];
+        assert!(edge[3] > 0.9, "stroke should expand outside alpha edge");
+        assert!(edge[0] > edge[1], "stroke should be red");
+        Ok(())
+    }
+
+    #[test]
+    fn srgb_linear_helpers_round_trip_and_match_known_points() {
+        assert!((srgb_to_linear(0.0) - 0.0).abs() < 1e-12);
+        assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-12);
+        assert!((linear_to_srgb(0.0) - 0.0).abs() < 1e-12);
+        assert!((linear_to_srgb(1.0) - 1.0).abs() < 1e-12);
+        for step in 0..=20 {
+            let v = step as f64 / 20.0;
+            let round = linear_to_srgb(srgb_to_linear(v));
+            assert!((round - v).abs() < 1e-9, "roundtrip {v} -> {round}");
+        }
+        assert!((srgb_to_linear(0.5) - 0.21404114).abs() < 1e-5);
     }
 }

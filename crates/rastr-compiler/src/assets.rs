@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Decoded immutable RGBA image (straight alpha, 8-bit channels).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,13 +29,14 @@ pub struct DecodedImage {
 }
 
 /// Per-compilation immutable asset cache and base directory.
+#[derive(Debug, Clone)]
 pub struct CompileAssets {
     /// Directory used to resolve relative asset paths.
     pub base_dir: PathBuf,
-    images: HashMap<PathBuf, Rc<DecodedImage>>,
-    video_frames: HashMap<(PathBuf, u64), Rc<DecodedImage>>,
+    images: HashMap<PathBuf, Arc<DecodedImage>>,
+    video_frames: HashMap<(PathBuf, u64), Arc<DecodedImage>>,
     video_frame_counts: HashMap<PathBuf, u64>,
-    obj_models: HashMap<PathBuf, Rc<crate::scene3d::ObjMesh>>,
+    obj_models: HashMap<PathBuf, Arc<crate::scene3d::ObjMesh>>,
 }
 
 impl CompileAssets {
@@ -557,10 +558,10 @@ pub fn load_image(
     assets: &mut CompileAssets,
     id: &str,
     path: &str,
-) -> Result<Rc<DecodedImage>, CompileError> {
+) -> Result<Arc<DecodedImage>, CompileError> {
     let resolved = assets.resolve(path);
     if let Some(image) = assets.images.get(&resolved) {
-        return Ok(Rc::clone(image));
+        return Ok(Arc::clone(image));
     }
     let bytes = fs::read(&resolved).map_err(|error| CompileError::InvalidShape {
         id: id.to_string(),
@@ -580,12 +581,12 @@ pub fn load_image(
         });
     }
     let pixels: Vec<[u8; 4]> = rgba.pixels().map(|p| p.0).collect();
-    let image = Rc::new(DecodedImage {
+    let image = Arc::new(DecodedImage {
         width,
         height,
         rgba: pixels,
     });
-    assets.images.insert(resolved, Rc::clone(&image));
+    assets.images.insert(resolved, Arc::clone(&image));
     Ok(image)
 }
 
@@ -694,7 +695,7 @@ pub fn load_video_frame(
     id: &str,
     path: &str,
     frame_index: u64,
-) -> Result<Rc<DecodedImage>, CompileError> {
+) -> Result<Arc<DecodedImage>, CompileError> {
     let resolved = assets.resolve(path);
     let metadata = fs::metadata(&resolved).map_err(|error| CompileError::InvalidShape {
         id: id.to_string(),
@@ -708,7 +709,7 @@ pub fn load_video_frame(
     }
     let key_pair = (resolved.clone(), frame_index);
     if let Some(image) = assets.video_frames.get(&key_pair) {
-        return Ok(Rc::clone(image));
+        return Ok(Arc::clone(image));
     }
     let modified = metadata
         .modified()
@@ -737,7 +738,12 @@ pub fn load_video_frame(
         })?
     } else {
         let extracted = extract_video_frame_ppm(id, &resolved, frame_index)?;
-        let temp_path = cache_dir.join(format!(".tmp-{cache_key}-{}.ppm", std::process::id()));
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = cache_dir.join(format!(
+            ".tmp-{cache_key}-{}-{serial}.ppm",
+            std::process::id()
+        ));
         fs::write(&temp_path, &extracted).map_err(|error| CompileError::InvalidShape {
             id: id.to_string(),
             message: format!(
@@ -747,19 +753,31 @@ pub fn load_video_frame(
         })?;
         if let Err(error) = fs::rename(&temp_path, &cache_path) {
             let _ = fs::remove_file(&temp_path);
-            return Err(CompileError::InvalidShape {
-                id: id.to_string(),
-                message: format!(
-                    "failed to store video cache `{}`: {error}",
-                    cache_path.display()
-                ),
-            });
+            if cache_path.is_file() {
+                // Another worker stored the identical deterministic frame first.
+                fs::read(&cache_path).map_err(|read_error| CompileError::InvalidShape {
+                    id: id.to_string(),
+                    message: format!(
+                        "failed to read video cache `{}`: {read_error}",
+                        cache_path.display()
+                    ),
+                })?
+            } else {
+                return Err(CompileError::InvalidShape {
+                    id: id.to_string(),
+                    message: format!(
+                        "failed to store video cache `{}`: {error}",
+                        cache_path.display()
+                    ),
+                });
+            }
+        } else {
+            extracted
         }
-        extracted
     };
     let decoded = parse_ppm_rgb(id, &ppm_bytes, &resolved, frame_index)?;
-    let image = Rc::new(decoded);
-    assets.video_frames.insert(key_pair, Rc::clone(&image));
+    let image = Arc::new(decoded);
+    assets.video_frames.insert(key_pair, Arc::clone(&image));
     Ok(image)
 }
 
@@ -794,8 +812,8 @@ fn extract_video_frame_ppm(
             &video_str,
             "-vf",
             &filter,
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "-frames:v",
             "1",
             "-f",
@@ -1033,10 +1051,10 @@ pub fn load_obj_model(
     assets: &mut CompileAssets,
     id: &str,
     path: &str,
-) -> Result<Rc<crate::scene3d::ObjMesh>, CompileError> {
+) -> Result<Arc<crate::scene3d::ObjMesh>, CompileError> {
     let resolved = assets.resolve(path);
     if let Some(model) = assets.obj_models.get(&resolved) {
-        return Ok(Rc::clone(model));
+        return Ok(Arc::clone(model));
     }
     let source = fs::read_to_string(&resolved).map_err(|error| CompileError::InvalidShape {
         id: id.to_string(),
@@ -1050,9 +1068,37 @@ pub fn load_obj_model(
                 resolved.display()
             ),
         })?;
-    let model = Rc::new(mesh);
-    assets.obj_models.insert(resolved, Rc::clone(&model));
+    let model = Arc::new(mesh);
+    assets.obj_models.insert(resolved, Arc::clone(&model));
     Ok(model)
+}
+
+/// Preloads immutable images and OBJ models referenced by the expanded scene
+/// and probes looped video frame counts, so parallel worker clones only read
+/// cached entries without mutating shared maps.
+pub fn preload_scene_assets(
+    scene: &crate::spec::NormalizedScene,
+    expanded: &[crate::expand::ExpandedElement],
+) -> Result<CompileAssets, CompileError> {
+    use crate::composite::ShapeSpec;
+    let mut assets = CompileAssets::new(scene.base_dir.clone());
+    for element in expanded {
+        match &element.shape {
+            ShapeSpec::Image { path, .. } => {
+                let _ = load_image(&mut assets, &element.id, path)?;
+            }
+            ShapeSpec::Model3d { path, .. } => {
+                let _ = load_obj_model(&mut assets, &element.id, path)?;
+            }
+            ShapeSpec::Video {
+                path, loop_clip, ..
+            } if *loop_clip => {
+                let _ = probe_video_frame_count(&mut assets, &element.id, path)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(assets)
 }
 
 #[cfg(test)]

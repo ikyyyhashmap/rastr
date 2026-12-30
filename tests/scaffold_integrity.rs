@@ -100,6 +100,7 @@ fn no_unsafe_code_anywhere_in_workspace() -> Result<(), Box<dyn std::error::Erro
         "crates/rastr-compiler/src/lib.rs",
         "crates/rastr-backend/src/lib.rs",
         "crates/rastr-cache/src/lib.rs",
+        "crates/rastr-audio/src/lib.rs",
         "crates/rastr-cli/src/main.rs",
     ];
     for relative in crate_sources {

@@ -50,7 +50,8 @@ optionally rendering PPM frames and stitching an MP4.
 | `--render` | no | Render every frame to PPM through the content-addressed frame cache. Requires `--out-dir`. Prints `rendered <hits> cache hits, <misses> cache misses`. |
 | `--cache-dir <DIR>` | no | Cache root for `--render`; defaults to `<out-dir>/cache`. Only used when `--render` is active. |
 | `--stitch <OUT.mp4>` | no | Stitch the rendered frames into an MP4. Requires `--render` and `--out-dir`; runs `ffmpeg`. |
-| `--emit-rseq <OUT.rseq>` | no | Pack all compiled frames (and compiled audio when the scene has audio) into one `.rseq`. Works with or without `--out-dir`. |
+| `--emit-rseq <OUT.rseq>` | no | Stream all compiled frames (and compiled audio when the scene has audio) into one `.rseq`. Works with or without `--out-dir`. |
+| `--jobs <N>` | no | Worker threads for parallel frame compilation and `.rseq` streaming (default: available parallelism). Must be `>= 1`; `--jobs 0` fails loudly. Output is byte-identical for every `N`. |
 
 ### Frame naming
 
@@ -70,7 +71,11 @@ scene writes `frame_000000.rbc` … `frame_000089.rbc` and matching `.ppm` files
   `font_path`, and audio `wav_file`) resolve against the scene YAML file's
   directory. Video shapes require `ffmpeg` (and `ffprobe` when `loop_clip` is
   enabled).
-- With `--emit-rseq`: writes canonical `.rseq` bytes; when the scene has
+- With `--emit-rseq`: streams canonical `.rseq` bytes through the bounded-memory
+  `RseqWriter` (SHA-256 chunk dedup, deterministic first-seen chunk pool order,
+  compressed unique chunks written directly to disk, final header/frame
+  index/audio patched on finish; the file is atomically replaced from a temp
+  path on success and never left partial on error). When the scene has
   `audio:`, the same compiled WAV is embedded even if `--render` was not passed.
 - With `--stitch`: detects `<out-dir>/audio.wav` and muxes it as AAC.
 - `--out-dir`, `--render`, and `--emit-rseq` do not print anything except the
@@ -159,6 +164,12 @@ rastr compile examples/hello.yaml --emit-rseq out/hello.rseq
 
   ```text
   rastr: error: `--render` requires `--out-dir <dir>`
+  ```
+
+- `--jobs 0`:
+
+  ```text
+  rastr: error: invalid `--jobs 0`: expected an integer >= 1
   ```
 
 - Invalid YAML, unknown YAML keys, invalid ranges/colors/curves, missing WAV
@@ -369,10 +380,11 @@ rastr stitch <file.rseq> -o <out.mp4>
 - Reads and strictly validates the `.rseq` container.
 - Infers rational FPS from the container header (`--fps` is not needed; if
   supplied it is ignored in `.rseq` mode).
-- Creates a temporary directory (`rastr-stitch-<pid>-<id>-rseq`), opens a
-  `FrameCache` inside it, renders every frame via `FrameCache::get_or_render_rbc`
-  as `frame_<index:0width>.ppm`, and writes embedded audio to `audio.wav` when
-  present.
+- Creates a temporary directory (`rastr-stitch-<pid>-<id>-rseq`), renders every
+  frame directly via `rastr_backend::execute_rbc` and
+  `rastr_cache::encode_image` (`ImageFormat::Ppm`) into
+  `frame_<index:0width>.ppm` (without duplicating frames into a temporary
+  `FrameCache`), and writes embedded audio to `audio.wav` when present.
 - Invokes the directory stitch path and removes the temporary directory on drop
   (success or failure).
 
@@ -390,6 +402,8 @@ A positional directory is also accepted: `rastr stitch <dir> --fps <num>/<den> -
 | `--input-dir <DIR>` | one input source | Directory with `.ppm` or `.png` frames. Cannot be combined with positional input. |
 | `--fps <num>/<den>` | required for directory input | Rational frame rate. Strict format: exactly one `/`, both sides non-zero `u32`. |
 | `-o`, `--output <OUT.mp4>` | yes | Output file; extension must be `.mp4` (case-insensitive). |
+| `--crf <0..=51>` | no | Optional H.264 Constant Rate Factor passed to `ffmpeg` as `-crf <val>`. Values outside `0..=51` fail loudly. |
+| `--preset <NAME>` | no | Optional H.264 encoding preset passed to `ffmpeg` as `-preset <val>`. Valid values: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`. |
 
 Directory behavior:
 
@@ -406,7 +420,7 @@ Directory behavior:
   ffmpeg -hide_banner -loglevel error -y \
     -framerate <num>/<den> -pattern_type glob -i '<dir>/*.<ext>' \
     [-i '<dir>/audio.wav' -c:a aac -shortest] \
-    -c:v libx264 -pix_fmt yuv420p <out.mp4>
+    -c:v libx264 [-crf <0..=51>] [-preset <name>] -pix_fmt yuv420p <out.mp4>
   ```
 
 - Fails if `ffmpeg` exits non-zero.
@@ -437,6 +451,8 @@ Explicit errors:
 - Non-`.mp4` output extension:
   `unsupported stitch output extension `.<ext>` for `<path>`; only `.mp4` is supported`.
 - Empty directory: `no frame images (`.ppm` or `.png`) found in `<dir>``.
+- Invalid `--crf`: `invalid --crf `<val>`: expected an integer in 0..=51`.
+- Invalid `--preset`: `invalid --preset `<val>`: expected one of ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow`.
 - Missing ffmpeg: error mentions `ffmpeg` is required for `rastr stitch` and
   `Install ffmpeg and ensure it is on PATH.`
 

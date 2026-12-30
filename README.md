@@ -32,7 +32,7 @@ YAML source -> strict validation + compilation -> Layer 0 IR (.rbc / .rseq)
 | Path | Responsibility |
 | --- | --- |
 | `crates/rastr-ir` | Frozen Layer 0 IR: integer frame clock, rational frame rate, self-contained frame snapshots, `.rbc` / `.rir` codecs, `.rseq` container, schema generation (`serde`/`schemars`). |
-| `crates/rastr-compiler` | Strict YAML frontend, pre-comps/repeat expansion, deterministic simulation, animation/curves/transforms, software compositor/effects, lowering, and `--plan`. |
+| `crates/rastr-compiler` | Strict YAML frontend, pre-comps/repeat expansion, deterministic simulation, animation/curves/transforms, software compositor/effects, software 3D pipeline (`scene3d`), lowering, and `--plan`. |
 | `crates/rastr-backend` | Stateless CPU executor for the frozen Layer 0 ops (the only crate permitted to host future FFI/`unsafe`; currently pure safe Rust). |
 | `crates/rastr-cache` | SHA-256 content-addressed per-frame cache (hash -> PPM/PNG), atomic writes, and image encoding. |
 | `crates/rastr-audio` | Drift-free rational sample clock, deterministic synthesis/mixing, and zero-dependency PCM16 WAV encode/decode. |
@@ -41,9 +41,10 @@ YAML source -> strict validation + compilation -> Layer 0 IR (.rbc / .rseq)
 | `vendor/` | Placeholder for embedded third-party renderer cores (e.g. standalone Cycles). |
 | `tests/` | Repository-level integration and golden-frame determinism tests. |
 
-The current implementation is a v0.1 2D pixel pipeline; 3D camera, geometry,
-material, and lighting lowering is not implemented yet. Reserved CLI stubs
-(`validate`, `plan`, `build`) fail loudly instead of guessing behavior.
+`crates/rastr-compiler/src/scene3d.rs` implements a software 3D pipeline (OBJ
+meshes, camera/lights/fog, Z-buffer shading) that renders to RGBA and composites
+into the 2D Layer 0 pipeline. Reserved CLI stubs (`validate`, `plan`, `build`)
+fail loudly instead of guessing behavior.
 
 ## Quick checks
 

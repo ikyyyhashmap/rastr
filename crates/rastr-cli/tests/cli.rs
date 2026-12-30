@@ -1034,3 +1034,136 @@ fn rseq_stitch_renders_frames_through_cache_and_muxes_audio()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn stitch_rejects_out_of_range_crf() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_path("stitch-bad-crf");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("frame_0000.ppm"), b"P6\n1 1\n255\n\x00\x00\x00")?;
+    let output_path = temp_path("bad-crf.mp4");
+    let output = rastr(&[
+        "stitch",
+        "--input-dir",
+        &path_str(&dir),
+        "--fps",
+        "30/1",
+        "--crf",
+        "52",
+        "-o",
+        &path_str(&output_path),
+    ])?;
+    assert!(!output.status.success(), "--crf 52 must fail");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("--crf") && stderr.contains("0..=51"),
+        "error should explain valid --crf range; got:\n{stderr}"
+    );
+    assert!(!output_path.exists());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn stitch_rejects_invalid_preset() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_path("stitch-bad-preset");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("frame_0000.ppm"), b"P6\n1 1\n255\n\x00\x00\x00")?;
+    let output_path = temp_path("bad-preset.mp4");
+    let output = rastr(&[
+        "stitch",
+        "--input-dir",
+        &path_str(&dir),
+        "--fps",
+        "30/1",
+        "--preset",
+        "bogus",
+        "-o",
+        &path_str(&output_path),
+    ])?;
+    assert!(!output.status.success(), "--preset bogus must fail");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("--preset") && stderr.contains("bogus") && stderr.contains("medium"),
+        "error should explain valid --preset values; got:\n{stderr}"
+    );
+    assert!(!output_path.exists());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn compile_rejects_zero_jobs() -> Result<(), Box<dyn std::error::Error>> {
+    let yaml = hello_yaml();
+    let dir = temp_path("jobs-zero");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let rseq_path = dir.join("out.rseq");
+    let output = rastr(&[
+        "compile",
+        &yaml,
+        "--emit-rseq",
+        &path_str(&rseq_path),
+        "--jobs",
+        "0",
+    ])?;
+    assert!(!output.status.success(), "`--jobs 0` must fail loudly");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("--jobs") && stderr.contains(">= 1"),
+        "error should explain valid --jobs range; got:\n{stderr}"
+    );
+    assert!(
+        !rseq_path.exists(),
+        "no container should be written on error"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn compile_jobs_one_and_four_produce_identical_rseq_digest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let yaml = showcase_yaml();
+    let dir = temp_path("jobs-parity");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let rseq_j1 = dir.join("j1.rseq");
+    let rseq_j4 = dir.join("j4.rseq");
+    let rseq_default = dir.join("default.rseq");
+    for (args, output_path) in [
+        (vec!["--jobs", "1"], &rseq_j1),
+        (vec!["--jobs", "4"], &rseq_j4),
+        (vec![], &rseq_default),
+    ] {
+        let output_str = path_str(output_path);
+        let mut command = vec!["compile", &yaml, "--emit-rseq", &output_str];
+        command.extend(args);
+        let output = rastr(&command)?;
+        assert!(
+            output.status.success(),
+            "compile {command:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output_path.is_file());
+    }
+    let a = fs::read(&rseq_j1)?;
+    let b = fs::read(&rseq_j4)?;
+    let c = fs::read(&rseq_default)?;
+    assert_eq!(a, b, "--jobs 1 and --jobs 4 must be byte-identical");
+    assert_eq!(a, c, "default jobs must match --jobs 1");
+    let inspect = rastr(&["inspect", &path_str(&rseq_j1)])?;
+    assert!(inspect.status.success());
+    let inspect_stdout = String::from_utf8(inspect.stdout)?;
+    assert!(
+        inspect_stdout.contains("frames 90"),
+        "got:\n{inspect_stdout}"
+    );
+    assert!(
+        inspect_stdout.contains("audio_bytes 576044"),
+        "got:\n{inspect_stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

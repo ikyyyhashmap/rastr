@@ -145,3 +145,94 @@ geometry, dropping of frames, or fallback defaults.
   time and rational FPS.
 - `repeat` supports `mode: linear | radial {radius,start_deg,sweep_deg} |
   grid {cols,spacing}`.
+
+
+## v3 effects, unified 3D layers, masks, and text layout
+
+- Masks: `alpha`, `alpha_inverted`/`inverted_alpha`, `luma`, `luma_inverted`;
+  `matte_only` layers are hidden from direct output and used only as mask sources.
+- Effects: `box_blur`, `gaussian_blur`, `glow`/`bloom`, `color_grade`,
+  `hue_saturation`, `invert`, `sharpen`, `unsharp_mask`, `drop_shadow`, `stroke`,
+  `motion_blur` (deterministic pure-Rust implementations on premultiplied RGBA).
+- Unified 3D: elements with `is_3d` (or nonzero `z`/`rotate_x`/`rotate_y`/
+  `rotate_z`) or scenes with `camera3d` render 2D layers as perspective-correct
+  textured quads in the same `f64` Z-buffer as `.obj` meshes, with full 3D
+  parent hierarchies, opaque-first + depth-sorted alpha compositing, and camera
+  `dof` blur. Pure 2D scenes keep the affine fast path.
+- Text: `overflow: visible|clip` fits tight boxes with padding; `animators`
+  animate per-character/per-word `opacity`, `scale`, and `y_offset` from a
+  progress channel with optional stagger.
+- Shapes: `linear_gradient {start_color, end_color, angle}`.
+
+## Physical camera & optical pipeline (`camera_optics`)
+
+Optional `camera3d` fields (all default off so existing scenes stay byte-identical):
+
+```yaml
+camera3d:
+  exposure_ev: 0.0          # EV stops, multiplier 2^ev, range [-30, 30]
+  tone_map: none            # none | reinhard | aces_filmic | agx
+  shutter:                  # physical temporal integration
+    angle_deg: 180.0        # (0, 360]
+    phase_deg: -90.0        # offset relative to frame center
+    samples: 8              # [1, 32]
+  lens:                     # physical thin-lens DOF (mutually exclusive with legacy dof)
+    focal_length_mm: 35.0
+    sensor_width_mm: 36.0
+    f_stop: 2.8
+    focus_distance: 1500.0  # > focal_length_mm, animatable AnimScalar
+    max_coc_px: 24.0
+  bloom:                    # linear HDR optical bloom
+    threshold: 1.0
+    soft_knee: 0.5
+    intensity: 0.5
+    octaves: 5              # [1, 8]
+```
+
+- **Linear HDR working space:** scene sRGB pixels are converted to linear
+  Rec.709, composited/premultiplied over the linearized background, and kept
+  unclamped until final tone mapping and sRGB encoding.
+- **Shutter motion blur:** with `samples > 1`, the entire scene (camera rig,
+  keyframes, transforms, masks/effects) is evaluated at deterministic
+  `t_k = frame + (phase_deg + (k + 0.5)/samples * angle_deg)/360` sub-frame
+  times and accumulated in linear HDR, divided by `samples`.
+- **Thin-lens DOF:** per-pixel CoC from the linear view-space Z-buffer:
+  `CoC_mm = |z - d| / z * f^2 / (N * (d - f))`, converted to pixels via
+  `width / sensor_width_mm`, clamped to `max_coc_px`; a deterministic
+  Vogel-disk gather kernel (8/16/32 taps by radius) weights neighbors by their
+  own CoC so foreground blur bleeds naturally without sharp-background haloing.
+- **Optical bloom:** soft-knee bright pass in linear HDR, multi-octave mip
+  pyramid where downsample uses exact box-overlap resampling and each level is
+  normalized Gaussian-blurred, then normalized weighted bilinear upsample and
+  additive mix.
+- **Tone maps:** `none` (linear clamp), `reinhard` (`x/(1+x)`), `aces_filmic`
+  (Narkowicz 2015 fitted curve), `agx` (log encoding + inset/outset matrices +
+  smooth sigmoid).
+- Physical `shutter.samples > 1` conflicts explicitly with global
+  `post_effects` `motion_blur`, and `lens` conflicts with legacy `dof`.
+- `plan_summary` prints `camera_optics` exposure/tone_map plus `shutter`,
+  `lens`, and `bloom` lines when active.
+- Resampling / sub-range rendering: `compile_scene_at_times(scene, times,
+  fps)` evaluates full keyframe tracks at exact continuous times without
+  slicing/clamping outer keys. `tools/convert_keyflow.py
+  --preview-start/--preview-end/--preview-fps` writes `preview.json` with the
+  exact source frame times.
+
+## Parallel frame compilation and streaming output
+
+- `compile_scene_streaming(scene, jobs, on_frame)` expands and bakes
+  simulations once, preloads immutable assets, then compiles frames with
+  `std::thread::scope` workers (pure safe Rust, no new dependencies).
+- `jobs == 1` runs sequentially on the calling thread. `jobs > 1` uses a
+  bounded in-flight window of `2 * jobs` frames and delivers `.rbc` bytes to
+  `on_frame` strictly in ascending frame index order; the first error (lowest
+  frame index) is propagated after joining all workers cleanly.
+- Asset payloads use immutable `Arc` values; each worker owns a cloned cache
+  view, and video frame extraction uses unique temp paths with atomic rename
+  and explicit error propagation.
+- `compile_scene_to_rbc_with_jobs(scene, jobs)` returns the ordered `.rbc`
+  bytes; `compile_scene_to_rbc` remains the sequential compatibility path.
+- CLI `rastr compile --emit-rseq` streams frames through `compile_scene_streaming`
+  directly into `RseqWriter`, keeping peak memory proportional to `jobs` rather
+  than total frames. `--jobs <N>` defaults to available parallelism and rejects
+  `0`; all job counts produce byte-identical `.rbc`/`.rseq` output.

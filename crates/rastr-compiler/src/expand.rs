@@ -51,12 +51,24 @@ pub struct ExpandedElement {
     pub simulation: Option<NormalizedSimulation>,
     /// Validated 3D transform channels (identity for 2D elements).
     pub transform3d: crate::scene3d::NormalizedTransform3d,
+    /// True when this element participates in the unified 3D world.
+    pub is_3d: bool,
+    /// 3D depth animation channel.
+    pub z: AnimScalar,
+    /// 3D X rotation channel.
+    pub rotate_x: AnimScalar,
+    /// 3D Y rotation channel.
+    pub rotate_y: AnimScalar,
+    /// 3D Z rotation channel.
+    pub rotate_z: AnimScalar,
     /// Vector shape primitive.
     pub shape: ShapeSpec,
     /// Blend mode.
     pub blend: BlendMode,
     /// Optional mask / track matte.
     pub mask: Option<MaskSpec>,
+    /// True when this layer only feeds masks and is not directly visible.
+    pub matte_only: bool,
     /// Per-element effect stack.
     pub effects: Vec<EffectSpec>,
     /// Rasterizer sampling mode.
@@ -161,9 +173,15 @@ fn make_expanded(
         move_effects: element.move_effects.clone(),
         simulation: element.simulation.clone(),
         transform3d: element.transform3d.clone(),
+        is_3d: element.is_3d,
+        z: element.z.clone(),
+        rotate_x: element.rotate_x.clone(),
+        rotate_y: element.rotate_y.clone(),
+        rotate_z: element.rotate_z.clone(),
         shape: element.shape.clone(),
         blend: element.blend,
         mask: element.mask.clone(),
+        matte_only: element.matte_only,
         effects: element.effects.clone(),
         sampling: element.sampling,
     }

@@ -19,11 +19,13 @@
 pub(crate) mod math;
 
 pub mod assets;
+pub mod camera_optics;
 pub mod composite;
 pub mod effects;
 pub mod eval;
 pub mod expand;
 pub mod keyframes;
+pub mod layers3d;
 pub mod lower;
 pub mod precomp;
 pub mod scene3d;
@@ -34,8 +36,15 @@ pub mod transform;
 
 pub use assets::{
     CompileAssets, DecodedImage, SvgSubpath, fit_transform, load_image, load_video_frame,
-    parse_svg_path, probe_video_frame_count, render_decoded_image, render_image, render_svg_path,
-    video_source_frame,
+    parse_svg_path, preload_scene_assets, probe_video_frame_count, render_decoded_image,
+    render_image, render_svg_path, video_source_frame,
+};
+pub use camera_optics::{
+    BloomSpec, HdrBuffer, LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter,
+    ShutterSpec, ToneMap, aces_filmic_channel, agx_rgb, apply_bloom_hdr, apply_dof_hdr,
+    coc_mm_to_pixels, display_rgba_to_hdr, exposure_multiplier, finalize_hdr_to_srgb,
+    linear_rgb_to_srgb, linear_to_srgb, reinhard_channel, shutter_sample_times, srgb_rgb_to_linear,
+    srgb_to_linear, thin_lens_coc_mm, thin_lens_coc_px, tone_map_channel, tone_map_rgb,
 };
 pub use composite::{
     Canvas, FitMode, LayerBuffer, MaskMode, MaskSampler, MaskSpec, RgbaBuffer, SamplingMode,
@@ -49,8 +58,10 @@ pub use eval::{
 pub use expand::{ExpandedElement, expand};
 pub use keyframes::{Curve, Keyframe, Lerp, Track};
 pub use lower::{
-    compile_scene, compile_scene_to_frames, compile_scene_to_rbc, compile_scene_with_base_dir,
-    compile_yaml, compile_yaml_to_rbc, compile_yaml_with_base_dir, lower_frame, plan_summary,
+    compile_scene, compile_scene_at_times, compile_scene_frame, compile_scene_frames,
+    compile_scene_streaming, compile_scene_to_frames, compile_scene_to_rbc,
+    compile_scene_to_rbc_with_jobs, compile_scene_with_base_dir, compile_yaml, compile_yaml_to_rbc,
+    compile_yaml_with_base_dir, lower_frame, plan_summary,
 };
 pub use precomp::flatten_compositions;
 pub use scene3d::{

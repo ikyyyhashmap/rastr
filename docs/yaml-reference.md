@@ -53,7 +53,7 @@ declaration order. Fields:
 | `param_overrides` | mapping | optional | Pre-comp channel overrides (only valid with `use_comp`). |
 | `pos` | `AnimVec2` | see requirements | Position channel. Required unless `track.pos`, `transform.position`, or a `particle_emitter` `simulation.pos` fallback supplies it. On a `use_comp` instance, top-level `pos` is the group origin/parent translation for the whole instance. |
 | `dim` | `AnimVec2` | see requirements | Dimension channel; all values non-negative finite. Required unless `track.dim` or a `particle_emitter` `simulation.dim` fallback supplies it. |
-| `track` | `ElementTrackSpec` | optional | Keyframe tracks for `pos`, `dim`, `anchor`, `scale`, `rotation`, `skew`, `opacity`. |
+| `track` | `ElementTrackSpec` | optional | Keyframe tracks for `pos`, `dim`, `anchor`, `scale`, `rotation`, `skew`, `opacity`, `z`, `rotate_x`, `rotate_y`, `rotate_z`. |
 | `transform` | mapping | optional | Nested channels: `position`, `anchor`, `scale`, `rotation`, `skew`, `opacity`. |
 | `transform3d` | mapping | optional | 3D channels for `model3d` shapes: `pos`, `rot_x`, `rot_y`, `rot_z`, `scale` and a `track` sub-block (`pos`, `rot_x`, `rot_y`, `rot_z`, `scale` keyframe tracks). |
 | `anchor` | `AnimVec2` | default `[0, 0]` | Shorthand for `transform.anchor`. |
@@ -67,7 +67,11 @@ declaration order. Fields:
 | `shape` | string or mapping | default plain `rect` | Shape primitive (see below). |
 | `corner_radius` | number | default `0` | Shorthand for `shape: {type: rect, corner_radius: r}`; only valid for rect shapes. |
 | `blend` | string | default `normal` | `normal`, `multiply`, `screen`, `add`, `overlay`, `difference`. |
-| `mask` | mapping `{target, mode}` | optional | `target` element id, `mode`: `alpha`, `inverted_alpha`, `luma`. |
+| `mask` | mapping `{target, mode}` | optional | `target` element id, `mode`: `alpha`, `alpha_inverted`/`inverted_alpha`, `luma`, `luma_inverted`. |
+| `matte_only` | bool (alias `is_matte`) | default `false` | Render this layer only as a mask source; it is hidden from direct output. |
+| `is_3d` | bool (alias `is3D`) | default `false` | Participate in the unified 3D world (camera, 3D parents, Z-buffer). |
+| `z` | `AnimScalar` | default `0` | 3D depth in pixels (positive = farther from camera, negative = closer). |
+| `rotate_x` / `rotate_y` / `rotate_z` | `AnimScalar` | default `0` | 3D X/Y/Z rotation in degrees (aliases `rotateX`, `rotateY`, `rotateZ`). |
 | `effects` | list of effects | default `[]` | Per-element effect stack. `post_effects` is accepted as an alias for this key on an element. |
 | `sampling` | string | default `bilinear` | Rasterizer sampling for compositor shapes: `bilinear` (2x2 supersampling) or `nearest`. |
 | `repeat` | mapping `{count, step_pos, step_delay}` | optional | Procedural copies `<id>_<i>` (see below). |
@@ -440,8 +444,16 @@ shape:
   (relative paths resolve from the scene YAML directory) via pure-safe
   `ttf-parser` and fills outlines with our deterministic rasterizer.
   `typewriter` is an optional `Track<f64>` in `[0, 1]`; at `0.0` it emits zero
-  pixels, at `1.0` the full string. An element with a text shape may omit
-  `fill` (the text color is used).
+  pixels, at `1.0` the full string. `overflow` is `visible` (default: scale and
+  pad text to fit `dim` so glyphs are never clipped) or `clip` (keep nominal
+  size and clip at the box). `animator`/`animators` adds progress-driven
+  per-character (`unit: char`) or per-word (`unit: word`) animation with
+  `progress` (`AnimScalar`), `stagger`, and `[from, to]` ranges for `opacity`,
+  `scale`, and `y_offset`. An element with a text shape may omit `fill` (the
+  text color is used).
+- `linear_gradient`: `{type: linear_gradient, start_color, end_color, angle?}`
+  fills the element box with a deterministic linear gradient (`angle` in
+  degrees, 0 = +X, 90 = down, default 90).
 - `image`: `{type: image, path, fit}` loads a PNG/JPEG (pure-Rust `image`
   crate with only `png`/`jpeg` features) once per compile into an immutable
   RGBA buffer and resizes it into `dim`. `fit` is `contain` (default,
@@ -511,6 +523,14 @@ in per-element `effects` (alias `post_effects`). Each effect is a mapping with
 | `box_blur` | `radius: u32` required | `0..=512`; radius 0 is a no-op. Separable horizontal then vertical blur. |
 | `color_grade` | `brightness`, `contrast`, `saturation`, `gamma` all optional | `brightness` default `0.0`, range `[-1, 1]`; `contrast` default `1.0`, `>= 0`; `saturation` default `1.0`, `>= 0`; `gamma` default `1.0`, `> 0`; all finite. Identity (0, 1, 1, 1) is a no-op. |
 | `motion_blur` | `samples: u32` required, `shutter_angle` optional | `samples` in `1..=64`; `shutter_angle` default `180.0`, range `(0, 360]` degrees. `samples: 1` matches the unblurred path exactly; `> 1` averages sub-frame transform samples in `[t - shutter, t]`. |
+| `gaussian_blur` | `radius` optional | Separable Gaussian blur (`sigma = radius * 0.5`), default `2.0`, range `[0, 128]`; `0` is a no-op. |
+| `glow` / `bloom` | `threshold?`, `radius?`, `intensity?`, `color?`, plus Keyflow-compatible `exposure?`, `softness?`, `falloff?` | Bright-pass threshold in `[0,1]` (default `0.5`), Gaussian halo radius (default `4`, range `[0,128]`), additive intensity (default `1`, range `[0,10]`), optional tint color. |
+| `hue_saturation` | `hue?`, `saturation?`, `lightness?` | Hue rotation in `[-360,360]` degrees, saturation multiplier `[0,10]` (default `1`), additive lightness `[-1,1]`. |
+| `invert` | `amount?` | Invert mix in `[0,1]` (default `1`). |
+| `sharpen` | `amount?` | 4-neighbor Laplacian sharpen percentage in `[0,100]` (default `50`). |
+| `unsharp_mask` | `amount?`, `radius?`, `threshold?` | Gaussian-difference unsharp mask; amount `[0,500]` (default `100`), radius `[0,128]` (default `1.5`), threshold `[0,1]`. |
+| `drop_shadow` | `offset?`, `radius?`, `color?`, `opacity?` | Layer-style shadow behind the source: `offset` default `[0,4]`, radius default `4` (max 64), color default `#000000`, opacity default `0.6`. |
+| `stroke` | `width?`, `color?`, `opacity?` | Outer layer-style stroke via alpha dilation: width default `2` (max 32), color default `#ffffff`, opacity default `1`. |
 
 Compact forms work too:
 
@@ -620,7 +640,8 @@ elements:
       scale: [1, 1, 1]
 ```
 
-- `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
+- `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
+- **Unified 3D layers:** Any element with `is_3d: true` (or nonzero `z`/`rotate_x`/`rotate_y`/`rotate_z`) or any scene with `camera3d` renders through the shared 3D world: 2D layers become perspective-correct textured quads rasterized into the same deterministic `f64` Z-buffer as `.obj` meshes, with full 3D parent hierarchies, opaque geometry first, then back-to-front depth-sorted alpha-blended quads. Pure 2D scenes (no 3D flags/camera) keep the fast 2D path byte-for-byte.
 - `lights`: each has `type: directional | point | ambient`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the 3D renderer uses full ambient white.
 - `fog`: linear depth fog on camera distance between `near` and `far` with `0 <= near < far`; blends model pixels toward `color`.
 - `transform3d`: `pos` and `scale` are `AnimVec3` (`[x,y,z]`, scalar, `{from,to,curve}` or keyframes); `rot_x`, `rot_y`, `rot_z` are `AnimScalar`; a `track:` sub-block provides keyframe tracks for any of those channels. Local matrix order is `T(pos) * Rz(rot_z) * Ry(rot_y) * Rx(rot_x) * S(scale)`.

@@ -18,12 +18,12 @@ rather than redefining their requirements.
 
 | Crate | Responsibility | Safety / determinism boundary |
 | --- | --- | --- |
-| `rastr-ir` | Frozen Layer 0 types (`Rational`, `FrameHeader`, `Rgb`, `Op`, `FrameProgram`), `.rbc` binary codec, `.rir` text codec, `.rseq` container (deduplicated Zstd-compressed chunk pool), validation errors. | Pure, safe Rust (`zstd-rs` is `no_std` + `#![forbid(unsafe_code)]`). No clocks, no I/O besides `read_rseq_file`. |
-| `rastr-compiler` | Strict YAML parse/validate (`spec`), pre-comp flattening (`precomp`), repeat expansion (`expand`), deterministic simulation bake (`sim`, plus procedural `move_effects`), per-frame evaluation (`eval`), affine transforms/parenting (`transform`), curves/keyframes (`keyframes`), software compositor (`composite`), effects/blends (`effects`), typography (`text`), media assets (`assets`: PNG/JPEG images, SVG paths, ffmpeg-backed video frame cache), software 3D pipeline (`scene3d`: OBJ meshes, camera/lights/fog, Z-buffer shading), lowering and `plan_summary` (`lower`). | Pure, safe Rust; no renderer/FFI calls. Emits validated `FrameProgram`s. |
+| `rastr-ir` | Frozen Layer 0 types (`Rational`, `FrameHeader`, `Rgb`, `Op`, `FrameProgram`), `.rbc` binary codec, `.rir` text codec, `.rseq` container (deduplicated Zstd-compressed chunk pool) plus streaming `RseqWriter` (SHA-256 dedup, bounded memory, byte-identical to `encode_rseq`), validation errors. | Pure, safe Rust (`zstd-rs` is `no_std` + `#![forbid(unsafe_code)]`). No clocks, no hidden state; file I/O only in `read_rseq_file` / CLI streaming paths. |
+| `rastr-compiler` | Strict YAML parse/validate (`spec`), pre-comp flattening (`precomp`), repeat expansion (`expand`), deterministic simulation bake (`sim`, plus procedural `move_effects`), per-frame evaluation (`eval`), affine transforms/parenting (`transform`), curves/keyframes (`keyframes`), software compositor (`composite`), effects/blends (`effects`), typography (`text`), media assets (`assets`: PNG/JPEG images, SVG paths, ffmpeg-backed video frame cache; immutable `Arc` payloads), physical camera/optics (`camera_optics`), software 3D pipeline (`scene3d`: OBJ meshes, camera/lights/fog, Z-buffer shading), lowering, bounded-window parallel streaming compilation (`compile_scene_streaming` via `std::thread::scope`), and `plan_summary` (`lower`). | Safe Rust; no FFI. Shells out to `ffmpeg` and reads file `mtime`/size in `assets.rs` for video frame extraction caching. Emits validated `FrameProgram`s in deterministic ascending frame order regardless of `--jobs`. |
 | `rastr-audio` | Exact rational sample clock, deterministic sine/noise synthesis, WAV-file decode, linear fades/pan/mix/clamp, deterministic biquad filters / soft limiter / echo (`fx`), zero-dependency PCM16 WAV encode/decode. | Pure Rust + file reads; no OS entropy; no floating-point cumulative time. |
 | `rastr-backend` | Stateless CPU executor for the four Layer 0 ops returning packed RGB bytes. | Safe Rust; the only crate that *may* contain FFI/`unsafe` in the future, but contains none today. |
 | `rastr-cache` | SHA-256 content-addressed disk cache (`SHA-256(canonical .rbc bytes) -> PPM/PNG`), atomic writes, image encoding. | Pure safe Rust; keys strictly on `.rbc` content hash. |
-| `rastr-cli` | `rastr` binary wiring `disasm`/`asm`/`inspect`/`render`/`stitch`/`compile`/`pack` and reserved `validate`/`plan`/`build` stubs. | Pure safe Rust; calls external `ffmpeg` only for `stitch`. |
+| `rastr-cli` | `rastr` binary wiring `disasm`/`asm`/`inspect`/`render`/`stitch`/`compile`/`pack` and reserved `validate`/`plan`/`build` stubs. | Pure safe Rust; calls external `ffmpeg` only for `stitch` (video frame extraction also calls `ffmpeg` from `rastr-compiler/src/assets.rs`). |
 
 Workspace-level lints in the root `Cargo.toml` set
 `unsafe_code = "forbid"`, `missing_docs = "warn"`,
@@ -227,8 +227,10 @@ Image encoding (`rastr-cache::encode`):
    platforms for the same inputs.
 3. **Seeded randomness only.** Particle emitters and noise audio clips both use
    `SplitMix64` seeded strictly from the YAML `seed`/`seed` field. There is no
-   OS entropy, wall-clock time, or hidden mutable state anywhere in the
-   pipeline.
+   OS entropy or hidden mutable state in frame evaluation; the only filesystem
+   timestamp read is in `rastr-compiler/src/assets.rs`, which reads source
+   video file `mtime` (and byte size) solely to key its on-disk `ffmpeg` frame
+   extraction cache.
 4. **Deterministic ordering.** Elements remain in declaration painter's order;
    parent matrices resolve in topological order; `BTreeMap`/`HashMap` usage for
    lookups does not affect output ordering; canonical binary/text/container
@@ -267,6 +269,22 @@ re-interpretation.
   are sampled one frame at a time via `ffmpeg` into a temp cache keyed by
   SHA-256 of `(resolved path, frame index, mtime nanos, byte size)`, with
   explicit errors when `ffmpeg` is missing or the frame is out of bounds.
+- **Unified 3D (`layers3d.rs`, `scene3d.rs`)** renders `.obj` meshes and any
+  `is_3d` 2D layer (text/image/video/shape/SVG/gradient) into one shared
+  deterministic `f64` Z-buffer: perspective-correct textured quads with near/far
+  clipping, full 3D parent hierarchies, opaque-first + depth-sorted transparent
+  compositing, camera rigs, and optional depth-of-field blur. Pure 2D scenes
+  keep the existing affine path so golden frames stay byte-identical.
+- **Effects (`effects.rs`)** implement `box_blur`, `gaussian_blur`, `glow`,
+  `color_grade`, `hue_saturation`, `invert`, `sharpen`, `unsharp_mask`,
+  `drop_shadow`, `stroke`, and `motion_blur` deterministically on premultiplied
+  RGBA layers and full-frame post stacks, with pure-arithmetic sRGB/linear
+  conversion helpers (`srgb_to_linear`, `linear_to_srgb`).
+- **Masks (`composite.rs`)** support `alpha`, `alpha_inverted`/`inverted_alpha`,
+  `luma`, and `luma_inverted`, plus `matte_only` sources hidden from direct output.
+- **Typography (`text.rs`)** adds `overflow: visible|clip` fitting and
+  per-character/per-word animators (`progress`, `stagger`, `opacity`, `scale`,
+  `y_offset`).
 - **3D (`scene3d.rs`)** implements deterministic `Vec3`/`Mat4` math, a strict
   `.obj` parser (quads fan-triangulated, missing `vn` computes face normals,
   malformed/zero/out-of-range indices error), backface culling, near/far clip
@@ -303,5 +321,5 @@ re-interpretation.
   round-trips, frame parity with standalone `.rbc`, dedup, and stitched MP4
   audio/video probing (6 unit + 23 integration).
 - `tests/scaffold_integrity.rs` — foundational files, YAML example parsing, and
-  no-`unsafe` checks; `tests/golden_frames.rs` remains an ignored placeholder
-  for future golden fixtures.
+  no-`unsafe` checks; `tests/golden_frames.rs` — deterministic golden-frame
+  rendering tests backed by checked-in P6 PPM fixtures under `tests/golden/`.

@@ -7,7 +7,7 @@
 //! path is supplied it is parsed with pure-safe `ttf-parser` and outlines are
 //! flattened and filled by the deterministic rasterizer in this module.
 
-use crate::composite::{RgbaBuffer, TextAlign};
+use crate::composite::{RgbaBuffer, TextAlign, TextAnimator, TextAnimatorUnit, TextOverflow};
 use crate::spec::CompileError;
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use rastr_ir::Rgb;
@@ -39,6 +39,91 @@ pub struct TextRasterParams<'a> {
     pub dim: [f64; 2],
     /// Directory used to resolve relative font paths.
     pub base_dir: &'a Path,
+    /// Overflow handling for tight boxes.
+    pub overflow: TextOverflow,
+    /// Per-character/per-word text animators.
+    pub animators: &'a [TextAnimator],
+    /// Element local time used to sample animator progress channels.
+    pub local_time: f64,
+    /// Element local frame range used for tween animator progress.
+    pub local_range: [u64; 2],
+}
+
+impl TextAnimator {
+    /// Samples this animator's global progress in `[0, 1]`.
+    fn sample_progress(&self, time: f64, range: [u64; 2]) -> f64 {
+        let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
+        let raw = match &self.progress {
+            crate::spec::AnimScalar::Static(value) => *value,
+            crate::spec::AnimScalar::Tween { from, to, curve } => {
+                let e = curve.apply(u);
+                from + (to - from) * e
+            }
+            crate::spec::AnimScalar::Track(track) => track.sample_f64(time),
+        };
+        raw.clamp(0.0, 1.0)
+    }
+
+    fn unit_local_progress(&self, global: f64, unit_index: usize, unit_count: usize) -> f64 {
+        if unit_count <= 1 || self.stagger <= 0.0 {
+            return global;
+        }
+        let span = 1.0 + self.stagger * (unit_count - 1) as f64;
+        (global * span - unit_index as f64 * self.stagger).clamp(0.0, 1.0)
+    }
+}
+
+fn word_indices(text: &str) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut word_index = 0_usize;
+    let mut in_word = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            in_word = false;
+            indices.push(word_index.saturating_sub(1));
+        } else {
+            if !in_word {
+                word_index += 1;
+                in_word = true;
+            }
+            indices.push(word_index - 1);
+        }
+    }
+    indices
+}
+
+#[allow(clippy::too_many_arguments)]
+fn animator_factors(
+    animators: &[TextAnimator],
+    char_indices: &[usize],
+    word_ids: &[usize],
+    char_index: usize,
+    total_chars: usize,
+    total_words: usize,
+    time: f64,
+    range: [u64; 2],
+) -> (f64, f64, f64) {
+    let mut opacity = 1.0_f64;
+    let mut scale = 1.0_f64;
+    let mut y_offset = 0.0_f64;
+    for animator in animators {
+        let global = animator.sample_progress(time, range);
+        let (unit_index, unit_count) = match animator.unit {
+            TextAnimatorUnit::Char => (
+                char_indices.get(char_index).copied().unwrap_or(0),
+                total_chars.max(1),
+            ),
+            TextAnimatorUnit::Word => (
+                word_ids.get(char_index).copied().unwrap_or(0),
+                total_words.max(1),
+            ),
+        };
+        let local = animator.unit_local_progress(global, unit_index, unit_count);
+        opacity *= animator.opacity[0] + (animator.opacity[1] - animator.opacity[0]) * local;
+        scale *= animator.scale[0] + (animator.scale[1] - animator.scale[0]) * local;
+        y_offset += animator.y_offset[0] + (animator.y_offset[1] - animator.y_offset[0]) * local;
+    }
+    (opacity.clamp(0.0, 1.0), scale.max(0.0), y_offset)
 }
 
 /// Rasterizes a text shape into a premultiplied RGBA buffer of approximately
@@ -68,12 +153,25 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
     } else {
         visible_text.split('\n').collect()
     };
+    let all_words = word_indices(&visible_text);
+    let total_words = all_words.iter().copied().max().map_or(0, |m| m + 1);
     let color = [
         f64::from(params.color.0[0]) / 255.0,
         f64::from(params.color.0[1]) / 255.0,
         f64::from(params.color.0[2]) / 255.0,
     ];
-    let line_advance = (params.font_size * params.line_height).round().max(1.0);
+    let overflow_visible = params.overflow == TextOverflow::Visible;
+    let pad = if overflow_visible { 1.5_f64 } else { 0.0_f64 };
+    // Per-character linear index offsets into visible_text, used for word/char animators.
+    let line_start_indices: Vec<usize> = {
+        let mut starts = Vec::with_capacity(lines.len());
+        let mut cursor = 0_usize;
+        for line in &lines {
+            starts.push(cursor);
+            cursor += line.chars().count() + 1;
+        }
+        starts
+    };
 
     if let Some(font_path) = params.font_path {
         let resolved = resolve_font_path(font_path, params.base_dir);
@@ -86,44 +184,140 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
             message: format!("failed to parse font `{}`: {error}", resolved.display()),
         })?;
         let units_per_em = f64::from(face.units_per_em().max(1));
-        let scale = params.font_size / units_per_em;
-        let ascent = f64::from(face.ascender()) * scale;
-        let line_widths: Vec<f64> = lines
+        let mut font_size = params.font_size;
+        let mut scale = font_size / units_per_em;
+        let ascent_units = f64::from(face.ascender().max(0));
+        let descent_units = f64::from(face.descender().min(0)).abs();
+        let mut line_widths: Vec<f64> = lines
             .iter()
             .map(|line| measure_ttf_line(&face, line, scale, params.letter_spacing))
             .collect();
+        let mut line_advance = (font_size * params.line_height).round().max(1.0);
+        let max_line_width = line_widths.iter().copied().fold(0.0_f64, f64::max);
+        let natural_height = (lines.len().saturating_sub(1)) as f64 * line_advance
+            + (ascent_units + descent_units) * scale;
+        let natural_width = max_line_width;
+        if overflow_visible && (natural_width > 0.0 || natural_height > 0.0) {
+            let avail_w = (params.dim[0] - 2.0 * pad).max(1.0);
+            let avail_h = (params.dim[1] - 2.0 * pad).max(1.0);
+            let fit = (avail_w / natural_width.max(1e-6))
+                .min(avail_h / natural_height.max(1e-6))
+                .min(1.0);
+            if fit < 1.0 {
+                font_size *= fit;
+                scale *= fit;
+                line_advance = (line_advance * fit).max(1.0);
+                line_widths = lines
+                    .iter()
+                    .map(|line| measure_ttf_line(&face, line, scale, params.letter_spacing * fit))
+                    .collect();
+            }
+        }
+        let letter_spacing = if overflow_visible {
+            params.letter_spacing * (scale * units_per_em / params.font_size.max(1e-9))
+        } else {
+            params.letter_spacing
+        };
+        let ascent = ascent_units * scale;
+        let descent = descent_units * scale;
+        let baseline_offset = pad + ascent;
         for (line_index, line) in lines.iter().enumerate() {
             let line_width = line_widths[line_index];
-            let start_x = align_offset(params.align, params.dim[0], line_width);
-            let baseline_y = line_index as f64 * line_advance + ascent;
+            let start_x = if overflow_visible {
+                let usable = (params.dim[0] - 2.0 * pad).max(0.0);
+                pad + match params.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => ((usable - line_width) * 0.5).max(0.0),
+                    TextAlign::Right => (usable - line_width).max(0.0),
+                }
+            } else {
+                align_offset(params.align, params.dim[0], line_width)
+            };
+            let baseline_y = baseline_offset + line_index as f64 * line_advance;
             let mut pen_x = start_x;
-            for ch in line.chars() {
+            let char_base_index = line_start_indices[line_index];
+            for (char_offset, ch) in line.chars().enumerate() {
+                let global_char_index = char_base_index + char_offset;
+                let (opacity, anim_scale, y_shift) = animator_factors(
+                    params.animators,
+                    &[global_char_index],
+                    &all_words,
+                    global_char_index.min(all_words.len().saturating_sub(1)),
+                    total_chars,
+                    total_words,
+                    params.local_time,
+                    params.local_range,
+                );
                 let glyph_id = match face.glyph_index(ch) {
                     Some(id) => id,
                     None => {
-                        pen_x += params.font_size * 0.5 + params.letter_spacing;
+                        pen_x += font_size * 0.5 + letter_spacing;
                         continue;
                     }
                 };
                 let advance = f64::from(face.glyph_hor_advance(glyph_id).unwrap_or(0)) * scale;
                 let mut builder = OutlineCollector::new();
-                if face.outline_glyph(glyph_id, &mut builder).is_some() {
+                if face.outline_glyph(glyph_id, &mut builder).is_some() && opacity > 0.0 {
                     let contours = builder.finish();
+                    let center_x = pen_x + advance * 0.5;
+                    let center_y = baseline_y - font_size * 0.35;
+                    let mut combined: Vec<Vec<[f64; 2]>> = Vec::with_capacity(contours.len());
                     for contour in &contours {
                         let transformed: Vec<[f64; 2]> = contour
                             .iter()
-                            .map(|point| [pen_x + point[0] * scale, baseline_y - point[1] * scale])
+                            .map(|point| {
+                                let base_x = pen_x + point[0] * scale;
+                                let base_y = baseline_y - point[1] * scale + y_shift;
+                                [
+                                    center_x + (base_x - center_x) * anim_scale,
+                                    center_y + (base_y - center_y - y_shift) * anim_scale + y_shift,
+                                ]
+                            })
                             .collect();
-                        fill_contours(&mut buffer, std::slice::from_ref(&transformed), color, 1.0);
+                        combined.push(transformed);
                     }
+                    fill_contours(&mut buffer, &combined, color, opacity);
                 }
-                pen_x += advance + params.letter_spacing;
+                let _ = (ascent, descent);
+                pen_x += advance + letter_spacing;
             }
         }
     } else {
-        let scale = (params.font_size / 8.0).round().max(1.0) as usize;
-        let glyph_w = 8 * scale;
-        let glyph_h = 8 * scale;
+        let requested_scale = (params.font_size / 8.0).round().max(1.0);
+        let mut scale = requested_scale.max(1.0);
+        let mut line_advance = (params.font_size * params.line_height).round().max(1.0);
+        let max_chars = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut glyph_w = 8.0 * scale;
+        let mut glyph_h = 8.0 * scale;
+        let natural_w = if max_chars == 0 {
+            0.0
+        } else {
+            max_chars as f64 * glyph_w + max_chars.saturating_sub(1) as f64 * params.letter_spacing
+        };
+        let natural_h = (lines.len().saturating_sub(1)) as f64 * line_advance + glyph_h;
+        if overflow_visible && (natural_w > 0.0 || natural_h > 0.0) {
+            let avail_w = (params.dim[0] - 2.0 * pad).max(1.0);
+            let avail_h = (params.dim[1] - 2.0 * pad).max(1.0);
+            let fit = (avail_w / natural_w.max(1e-6))
+                .min(avail_h / natural_h.max(1e-6))
+                .min(1.0);
+            scale = (scale * fit).max(0.25);
+            glyph_w = 8.0 * scale;
+            glyph_h = 8.0 * scale;
+            line_advance = (line_advance * fit).max(glyph_h * 0.5);
+        }
+        let letter_spacing = if overflow_visible && natural_w > 0.0 {
+            params.letter_spacing
+                * ((params.dim[0] - 2.0 * pad).min(params.dim[1] - 2.0 * pad)
+                    / natural_w.max(params.dim[0] - 2.0 * pad))
+                .clamp(0.0, 1.0)
+        } else {
+            params.letter_spacing
+        };
         let line_widths: Vec<f64> = lines
             .iter()
             .map(|line| {
@@ -131,49 +325,80 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                 if count == 0 {
                     0.0
                 } else {
-                    (count * glyph_w) as f64
-                        + (count.saturating_sub(1)) as f64 * params.letter_spacing
+                    count as f64 * glyph_w + count.saturating_sub(1) as f64 * letter_spacing
                 }
             })
             .collect();
         for (line_index, line) in lines.iter().enumerate() {
             let line_width = line_widths[line_index];
-            let start_x = align_offset(params.align, params.dim[0], line_width);
-            let line_top = (line_index as f64 * line_advance).round();
+            let start_x = if overflow_visible {
+                let usable = (params.dim[0] - 2.0 * pad).max(0.0);
+                pad + match params.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => ((usable - line_width) * 0.5).max(0.0),
+                    TextAlign::Right => (usable - line_width).max(0.0),
+                }
+            } else {
+                align_offset(params.align, params.dim[0], line_width)
+            };
+            let line_top = if overflow_visible {
+                pad + line_index as f64 * line_advance
+            } else {
+                (line_index as f64 * line_advance).round()
+            };
             let mut pen_x = start_x;
-            for ch in line.chars() {
+            let char_base_index = line_start_indices[line_index];
+            for (char_offset, ch) in line.chars().enumerate() {
+                let global_char_index = char_base_index + char_offset;
+                let (opacity, anim_scale, y_shift) = animator_factors(
+                    params.animators,
+                    &[global_char_index],
+                    &all_words,
+                    global_char_index.min(all_words.len().saturating_sub(1)),
+                    total_chars,
+                    total_words,
+                    params.local_time,
+                    params.local_range,
+                );
                 if let Some(glyph) = BASIC_FONTS.get(ch) {
-                    let gx0 = pen_x.round() as i64;
-                    let gy0 = line_top as i64;
-                    for (row, bits) in glyph.iter().enumerate() {
-                        for col in 0..8_usize {
-                            if bits & (1_u8 << col) == 0 {
-                                continue;
-                            }
-                            for sy in 0..scale {
-                                for sx in 0..scale {
-                                    let px = gx0 + (col * scale + sx) as i64;
-                                    let py = gy0 + (row * scale + sy) as i64;
-                                    if px >= 0
-                                        && py >= 0
-                                        && (px as usize) < buffer.width
-                                        && (py as usize) < buffer.height
-                                    {
-                                        buffer.set_pixel_straight(
-                                            px as usize,
-                                            py as usize,
-                                            color,
-                                            1.0,
-                                        );
-                                    }
+                    if opacity > 0.0 && anim_scale > 0.0 {
+                        let gx0 = pen_x;
+                        let gy0 = line_top + y_shift;
+                        let center_x = gx0 + glyph_w * 0.5;
+                        let center_y = gy0 + glyph_h * 0.5;
+                        let half_w = glyph_w * 0.5 * anim_scale;
+                        let half_h = glyph_h * 0.5 * anim_scale;
+                        let out_x0 = (center_x - half_w).floor().max(0.0) as i64;
+                        let out_x1 = (center_x + half_w).ceil().min(buffer.width as f64) as i64;
+                        let out_y0 = (center_y - half_h).floor().max(0.0) as i64;
+                        let out_y1 = (center_y + half_h).ceil().min(buffer.height as f64) as i64;
+                        for py in out_y0..out_y1 {
+                            for px in out_x0..out_x1 {
+                                let cell_x = ((px as f64 + 0.5 - center_x) / anim_scale
+                                    + glyph_w * 0.5)
+                                    / scale;
+                                let cell_y = ((py as f64 + 0.5 - center_y) / anim_scale
+                                    + glyph_h * 0.5)
+                                    / scale;
+                                if cell_x < 0.0 || cell_y < 0.0 || cell_x >= 8.0 || cell_y >= 8.0 {
+                                    continue;
                                 }
+                                let col = cell_x as usize;
+                                let row = cell_y as usize;
+                                if glyph[row] & (1_u8 << col) == 0 {
+                                    continue;
+                                }
+                                buffer.blend_pixel_straight(
+                                    px as usize,
+                                    py as usize,
+                                    color,
+                                    opacity,
+                                );
                             }
                         }
                     }
-                    // Consume full cell height even if glyph shorter.
-                    let _ = glyph_h;
                 }
-                pen_x += glyph_w as f64 + params.letter_spacing;
+                pen_x += glyph_w + letter_spacing;
             }
         }
     }
@@ -428,6 +653,10 @@ mod tests {
             progress,
             dim,
             base_dir: Path::new("."),
+            overflow: TextOverflow::Visible,
+            animators: &[],
+            local_time: 0.0,
+            local_range: [0, 1],
         }
     }
 
@@ -462,6 +691,83 @@ mod tests {
         let a = rasterize_text(&params("Type\nTest!", 0.75, [200.0, 100.0]))?;
         let b = rasterize_text(&params("Type\nTest!", 0.75, [200.0, 100.0]))?;
         assert_eq!(a, b);
+        Ok(())
+    }
+
+    fn animator(unit: TextAnimatorUnit, progress: f64) -> TextAnimator {
+        TextAnimator {
+            unit,
+            progress: crate::spec::AnimScalar::Static(progress),
+            stagger: 0.5,
+            opacity: [0.0, 1.0],
+            scale: [0.5, 1.0],
+            y_offset: [20.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn tight_text_box_scales_without_clipping_when_overflow_visible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut p = params("HELLO WORLD", 1.0, [90.0, 30.0]);
+        p.overflow = TextOverflow::Visible;
+        let visible = rasterize_text(&p)?;
+        let mut clipped = params("HELLO WORLD", 1.0, [90.0, 30.0]);
+        clipped.overflow = TextOverflow::Clip;
+        let clipped = rasterize_text(&clipped)?;
+        let visible_count = visible.pixels.iter().filter(|p| p[3] > 0.0).count();
+        assert!(visible_count > 0);
+        assert_ne!(
+            visible, clipped,
+            "overflow modes should differ on tight boxes"
+        );
+        let mut min_x = visible.width;
+        let mut max_x = 0_usize;
+        let mut min_y = visible.height;
+        let mut max_y = 0_usize;
+        for y in 0..visible.height {
+            for x in 0..visible.width {
+                if visible.pixels[y * visible.width + x][3] > 0.0 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            min_x >= 1 && max_x + 1 < visible.width,
+            "horizontal padding: {min_x}..{max_x}"
+        );
+        assert!(
+            min_y >= 1 && max_y + 1 < visible.height,
+            "vertical padding: {min_y}..{max_y}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn text_animators_apply_per_char_and_per_word_progress_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let anim = [animator(TextAnimatorUnit::Char, 0.0)];
+        let mut zero = params("RASTR", 1.0, [200.0, 64.0]);
+        zero.animators = &anim;
+        let zero_buf = rasterize_text(&zero)?;
+        assert!(zero_buf.pixels.iter().all(|p| p[3] <= 1e-9));
+
+        let anim_full = [animator(TextAnimatorUnit::Char, 1.0)];
+        let mut full = params("RASTR", 1.0, [200.0, 64.0]);
+        full.animators = &anim_full;
+        let full_a = rasterize_text(&full)?;
+        let full_b = rasterize_text(&full)?;
+        assert_eq!(full_a, full_b);
+        assert!(full_a.pixels.iter().any(|p| p[3] > 0.0));
+
+        let word_anim = [animator(TextAnimatorUnit::Word, 0.5)];
+        let mut word = params("ONE TWO THREE", 1.0, [300.0, 64.0]);
+        word.animators = &word_anim;
+        let word_buf = rasterize_text(&word)?;
+        assert!(word_buf.pixels.iter().any(|p| p[3] > 0.0));
+        assert!(word_buf.pixels.iter().all(|p| p[3].is_finite()));
         Ok(())
     }
 }

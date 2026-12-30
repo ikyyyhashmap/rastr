@@ -107,3 +107,11 @@ path = "tests/real_world_smoke.rs"
 [[test]]
 name = "declarative_showcase_smoke"
 path = "tests/declarative_showcase_smoke.rs"
+
+[[test]]
+name = "keyflow_render"
+path = "tests/keyflow_render.rs"
+
+[[test]]
+name = "optics_clip"
+path = "tests/optics_clip.rs"
