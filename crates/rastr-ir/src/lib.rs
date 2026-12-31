@@ -19,6 +19,7 @@ use thiserror::Error;
 pub mod binary;
 pub mod seq;
 pub mod text;
+pub mod v2;
 
 pub use binary::{decode_rbc, encode_rbc};
 pub use seq::{
@@ -448,6 +449,46 @@ pub enum IrError {
         /// 1-based line number of the offending line.
         line: usize,
         /// Actionable description of the syntax error.
+        message: String,
+    },
+    /// Binary `.rbc` v0.2 input does not start with the `RBV2` magic bytes.
+    #[error("invalid v0.2 binary magic {found:?}; expected \"RBV2\"")]
+    BadV2Magic {
+        /// The four bytes found at the start of the input.
+        found: [u8; 4],
+    },
+    /// Binary `.rbc` v0.2 input uses an unsupported format version.
+    #[error("unsupported v0.2 binary format version {found}; expected 2")]
+    UnsupportedV2Version {
+        /// The format version found in the input header.
+        found: u16,
+    },
+    /// A v0.2 camera setup failed validation.
+    #[error("invalid v0.2 camera: {message}")]
+    InvalidCameraV2 {
+        /// Actionable description of the camera validation failure.
+        message: String,
+    },
+    /// A v0.2 operation failed validation.
+    #[error("op {op_index}: invalid v0.2 operation: {message}")]
+    InvalidOpV2 {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Actionable description of the validation failure.
+        message: String,
+    },
+    /// A v0.2 program exceeds the maximum encoded size bound.
+    #[error("v0.2 program is {bytes} bytes, exceeding the {max}-byte limit")]
+    V2ProgramTooLarge {
+        /// Actual program size in bytes.
+        bytes: usize,
+        /// Enforced maximum size in bytes.
+        max: usize,
+    },
+    /// A v0.2 resource failed validation.
+    #[error("invalid v0.2 resource: {message}")]
+    InvalidResourceV2 {
+        /// Actionable description of the resource validation failure.
         message: String,
     },
     /// `.rseq` encoding was given an empty frame list.

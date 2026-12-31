@@ -1,0 +1,269 @@
+# rastr IR v0.2 Specification
+
+> Status: Draft for v0.2 development. v0.1 (`LAYER0_SCHEMA_VERSION = 0`, `.rbc`, `.rir`, `.rseq` formats) remains **completely intact and frozen**. v0.2 is a new parallel encoding that does not alter v0.1 files.
+
+## 1. Binary Framing & Versioning
+
+All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero ambiguity between the two formats.
+
+| Field            | Size  | Format         | Description                                                                         |
+|------------------|-------|----------------|-------------------------------------------------------------------------------------|
+| Magic            | 4 bytes | `b"RBV2"`      | Fixed identifier for v0.2 binary format.                                            |
+| Version          | 2 bytes | u16 LE         | Must be `2`. Decoders must reject version != 2 with `IrError::UnsupportedVersion`. |
+| Width            | 4 bytes | u32 LE         | Framebuffer width in pixels; must be non-zero.                                      |
+| Height           | 4 bytes | u32 LE         | Framebuffer height in pixels; must be non-zero.                                     |
+| Frame index      | 8 bytes | u64 LE        | Zero-based integer frame index.                                                     |
+| Rate numerator   | 4 bytes | u32 LE         | Numerator of the rational frame rate (`fps = num / den`).                           |
+| Rate denominator | 4 bytes | u32 LE         | Denominator of the rational frame rate; must be non-zero.                           |
+| Op count         | 4 bytes | u32 LE         | Number of operations in the program.                                                |
+| Op data          | Variable | —            | Sequence of operations, each starting with a 1-byte opcode tag.                     |
+
+### Opcode tags (v0.2)
+
+| Tag | Mnemonic   | Operand fields (after tag)                                                                                                                                                          |
+|-----|------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 0x01 | `clear`    | `r: u8, g: u8, b: u8`                                                                                                                                                               |
+| 0x02 | `fill_span` | `offset: u64, count: u64, r: u8, g: u8, b: u8`                                                                                                                                    |
+| 0x03 | `blit_rect` | `x: u32, y: u32, w: u32, h: u32, r: u8, g: u8, b: u8`                                                                                                                             |
+| 0x04 | `blit_pixels` | `offset: u64, stride: u64, w: u32, h: u32, byte_len: u64, pixels: [u8; byte_len]`                                                                                                 |
+| 0x05 | `set_camera` | `pos: [f64;3] LE, target: [f64;3] LE, up: [f64;3] LE, fov_deg: f64 LE, near: f64 LE, far: f64 LE`                                                                                  |
+| 0x06 | `draw_quad3d` | `corners: [[f64;3] LE;4] (world-space quad corners in CCW order: TL, TR, BR, BL), texture_id: Option<u32> LE, tint: [u8;4] LE, opacity: u8 LE, blend: u8 LE, mask: Option<u32> LE, mask_mode: u8 LE` |
+| 0x07 | `composite_target` | `source: u32 LE, blend: u8 LE, opacity: u8 LE, matte: u8 LE`                                                                                                                       |
+| 0x08 | `push_target` | (no additional fields)                                                                                                                                                              |
+| 0x09 | `pop_target`  | (no additional fields)                                                                                                                                                              |
+
+### Validation at decode time
+
+- Must begin with magic `RBV2`; else `IrError::BadMagic { found: [...] }`.
+- Version must be 2; else `IrError::UnsupportedVersion { found }`.
+- Op count must not exceed the remaining input bytes divided by `MIN_OP_LEN` (= 1). Excess bytes trigger `IrError::TrailingBytes`.
+- Each opcode tag must be one of the defined tags; unknown tags trigger `IrError::UnknownOpcode { tag, offset }`.
+- All f64 values must be finite (reject NaN/inf); non-finite triggers `IrError::InvalidCameraV2` for camera fields or `IrError::InvalidOpV2` for quad corners.
+- For `set_camera`: `near > 0`, `far > near`. If violated, `IrError::UnknownOpcode` with context "set_camera near/far invariants".
+- For `draw_quad3d`: all four corners must be finite f64; texture_id if present must fit in u32.
+- Validate that no single operation writes beyond the framebuffer bounds implied by `width`/`height` (for clear/fill_span/blit_rect/blit_pixels). For `draw_quad3d`, corner projection must produce screen coordinates within `[0, width]` × `[0, height]`; overflow triggers `IrError::UnknownOpcode` with context "draw_quad3d projects out of bounds".
+- Encode `encode_rbc_v2` validates the program first; invalid programs are **never** encoded.
+
+### Maximum bounds
+
+- `MAX_V2_OPS = 4_194_304` (2^22): encoded as u32; exceeding triggers `IrError::TooManyOps`.
+- `MAX_V2_PROGRAM_BYTES = 1_073_741_824` (1 GiB): total encoded size must not exceed this; decoder rejects oversized inputs.
+
+## 2. Content-Addressed Resource Tables
+
+Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. Resources are identified by their **SHA-256 digest**; content duplication is eliminated automatically.
+
+### Texture (RGBA / sRGB / linear metadata)
+
+| Field            | Type            | Description                                                                   |
+|------------------|-----------------|-------------------------------------------------------------------------------|
+| `content_sha256` | `[u8; 32]`      | SHA-256 of the raw pixel bytes; also serves as the content address.           |
+| `width`          | `u32`           | Texture width in pixels; must be > 0.                                         |
+| `height`         | `u32`           | Texture height in pixels; must be > 0.                                        |
+| `format`         | `PixelFormat`   | `Rgba8Unorm` or `Rgba16Float`; indicates pixel layout.                        |
+| `color_space`    | `ColorSpace`    | `SRgb` or `LinearHdr`; governs how the texture is sampled in the pipeline.    |
+| `pixels`         | `Vec<u8>`       | Tightly packed pixel bytes (`width * height * 4` for RGBA8, or `width * height * 2` per channel for 16F).        |
+| `id`             | `u32`           | Pool slot index; distinct from the SHA-256 content address.                    |
+
+### Font / glyph atlases
+
+| Field            | Type            | Description                                                                      |
+|------------------|-----------------|----------------------------------------------------------------------------------|
+| `content_sha256` | `[u8; 32]`      | SHA-256 of the combined atlas bitmap + coverage mask bytes.                      |
+| `width`          | `u32`           | Atlas width in pixels; > 0.                                                      |
+| `height`         | `u32`           | Atlas height in pixels; > 0.                                                     |
+| `glyphs`         | `Vec<GlyphRef>` | Each glyph records: ascii code, UV rect `[u0,v0,u1,v1]`, pixel advance, bearings. |
+| `id`             | `u32`           | Pool slot index.                                                                 |
+
+### Static / dynamic mesh vertex + index buffers
+
+| Field            | Type            | Description                                                                   |
+|------------------|-----------------|-------------------------------------------------------------------------------|
+| `content_sha256` | `[u8; 32]`      | SHA-256 of the concatenated position + normal + texcoord byte streams.         |
+| `vertices`       | `Vec<[f64;3]>`  | Position coordinates in model space.                                          |
+| `indices`        | `Vec<u32>`      | Triangle strip / list topology.                                               |
+| `normals`        | `Vec<[f64;3]>`  | Vertex normals (optional; if absent, flat shading).                           |
+| `texcoords`      | `Vec<[f64;2]>`  | Per-vertex texture coordinates (optional).                                    |
+| `id`             | `u32`           | Pool slot index.                                                              |
+
+### Audio tracks (existing WAV / sample contract)
+
+Unchanged from v0.1: a RIFF/WAVE payload with known chunk structure. SHA-256 of the WAV bytes serves as the content address; the pool stores the full `Vec<u8>` payload.
+
+## 3. Minimal, Orthogonal IR v0.2 Opcode Set (Undrawn Instructions)
+
+The following opcodes form the complete v0.2 instruction set. They are **undrawn**: they emit no pixels until executed by a backend. The executor (CPU golden or optional wgpu GPU) interprets them deterministically.
+
+### Implementation status (Phase 2 vertical slice)
+
+The Phase 2 codec (`rastr-ir::v2`) implements the core subset: `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`. Reserved opcodes listed above (mesh, glyph-run, post-process/optics) are added incrementally; an unsupported opcode is rejected loudly rather than silently ignored. The CPU slice executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, and `DrawQuad3D` (solid/textured, `src_over`); target/composite ops and non-`src_over` blend modes return explicit `BackendError` errors until implemented.
+
+### Frame / pass setup
+
+- **`SetCamera`** — establishes the camera for subsequent geometry draws.
+  - Fields: `pos: Vec3` (world), `target: Vec3` (world), `up: Vec3` (world), `fov_deg: f64`, `near: f64`, `far: f64`.
+  - Uses true pinhole projection: `focal = cot(fov_deg / 2)` where `cot(x) = 1 / tan(x)`. The same formula as the existing Layer 0 camera (`cos_half / sin_half` with `fov` in degrees).
+  - Builds a right-handed view matrix: `forward = normalize(target - pos)`, `right = normalize(cross(forward, up))`, `true_up = cross(right, forward)`. All must be finite and non-degenerate (cross product magnitude > 1e-12).
+
+- **`SetColorSpace`** (`srgb` / `linear_hdr`) — declares the color space of subsequent pixel operations. For the minimal slice, operations default to `srgb`; the executor applies `linear_to_srgb` conversion on output when `linear_hdr` is set. (Future expansion; not strictly required for the minimal slice.)
+
+- **`Clear`** — fills the entire framebuffer with a single RGBA color. Identical encoding to v0.1 `Clear` opcode but placed in v0.2 stream.
+
+### Geometry draws
+
+- **`DrawQuad3D`** — rasterizes a textured or solid textured quad in perspective, with a depth buffer and Porter-Duff alpha blending.
+  - Fields: four `Vec3` corners in world space (ordered `TL, TR, BR, BL` counter-clockwise when viewed from the front), `texture_id: Option<u32>`, `tint: [u8;4]` (RGBA, straight-alpha), `opacity: u8` (global opacity multiplier 0–255), `blend: BlendMode`, `mask: Option<u32>` (optional mask texture ID), `mask_mode: MaskMode` (optional mask application mode).
+  - Perspective-correct interpolation of UVs and depth (view-space z) across the quad. Uses the camera established by the most recent `SetCamera`.
+  - Depth test: `new_z <= existing_z` — later draw wins on ties (deterministic painter's-order tie-break).
+  - Porter-Duff `source-over` blend for non-premultiplied RGBA8: `out_rgb = src_rgb*src_a + dst_rgb*(1-src_a)`, `out_a = src_a + dst_a*(1-src_a)`.
+
+- **`DrawRect`** — axis-aligned 2D rectangle in screen space (convenience; equivalent to `DrawQuad3D` with corners at projected screen positions). Included for compatibility with existing pipelines; backend may reject it if only `DrawQuad3D` is supported.
+
+### Typography
+
+- **`DrawGlyphRun`** — renders positioned glyph quads from a glyph atlas. (Future; opcode present in enum for roundtrip but executor may return `UnsupportedOp` until implemented.)
+
+### Post‑process / optics ops
+
+- **`ApplyBlur`** (gaussian/box, radius) — blurs the current framebuffer. (Future.)
+- **`ApplyGlow`** (threshold, softness, radius, intensity) — glows bright areas. (Future.)
+- **`ApplyBloom`** (threshold, knee, intensity, octaves) — bloom effect. (Future.)
+- **`ApplyDof`** (thin-lens parameters + focus distance/autofocus mode) — depth of field. (Future.)
+- **`ApplyToneMap`** (`none` / `reinhard` / `aces_filmic` / `agx`) — tone mapping HDR to sRGB. (Future.)
+- **`ApplyExposure`** (value) — exposure adjustment. (Future.)
+
+### Compositing
+
+- **`PushTarget`** — saves the current canvas as a render target and switches to an offscreen target of canvas dimensions. May be nested up to a small depth (e.g., 4).
+- **`PopTarget`** — restores the previously saved canvas target; the offscreen target's contents are retained.
+- **`CompositeTarget`** — composites the offscreen target (or a named source target) onto the active canvas using the specified blend mode, opacity, and matte mode. Blend is `Porter-Duff source-over` in non-premultiplied RGBA8.
+
+## 4. Canonical `.rir` v0.2 Text Disassembly
+
+The `.rir` v0.2 text format is a 1-to-1 human-readable disassembly of the binary `.rbc` v0.2 format. It is the strict projection of the IR with no implicit defaults, no floats, and every value explicit.
+
+### Layout
+
+```text
+rastr-ir 2
+frame <u64>
+rate <num>/<den>
+size <width>x<height>
+clear #rrggbb
+set_camera [pos_x pos_y pos_z] [target_x target_y target_z] [up_x up_y up_z] <fov_deg> <near> <far>
+draw_quad3d <cx1> <cy1> <cz1> <cx2> <cy2> <cz2> <cx3> <cy3> <cz3> <cx4> <cy4> <cz4> <texture_id> <r> <g> <b> <a> <opacity> <blend_mode> <mask_id> <mask_mode>
+push_target
+pop_target
+composite_target <source> <blend> <opacity> <matte>
+fill_span <offset> <count> #rrggbb
+blit_rect <x> <y> <w> <h> #rrggbb
+```
+
+### Rules
+
+- Line 1 must be `rastr-ir 2` (format identifier and schema version).
+- The next three lines must be `frame <u64>`, `rate <num>/<den>`, and `size <width>x<height>`, in that order, with no duplicates or omissions.
+- Blank lines and `#`-prefixed comment lines are ignored. `#` inside an op line is a color token, never a comment.
+- Each remaining non-empty line is exactly one operation.
+- Colors use exact lowercase `#rrggbb`.
+- `draw_quad3d` corners are decimal f64 values; `{:?}` formatting is used (Rust shortest-roundtrip).
+- `set_camera` f64 values use `{:?}` formatting.
+- `blend_mode` and `matte_mode` use the canonical token names shown below.
+- The parser rejects unknown directives, extra/missing tokens, uppercase hex, sign prefixes, and invalid numbers with 1-based line numbers.
+
+### Blend mode tokens (`.rir` text)
+
+| Token       | Meaning                              |
+|-------------|--------------------------------------|
+| `src_over`  | Porter-Duff source-over (default)    |
+| `multiply`  | Multiply blend mode                  |
+| `screen`    | Screen blend mode                    |
+| `overlay`   | Overlay blend mode                   |
+| `src_in`    | Source-in                            |
+| `src_out`   | Source-out                           |
+| `dst_in`    | Destination-in                       |
+
+### Matte mode tokens (`.rir` text)
+
+| Token  | Meaning                |
+|--------|------------------------|
+| `alpha`| Alpha matte (source a) |
+| `luminance` | Luminance matte   |
+
+### Disassembly function
+
+```
+pub fn disasm_v2(program: &ProgramV2) -> String
+```
+
+Produces the canonical layout with a single trailing newline and no comments or blank lines. 1-to-1 round-trip with `asm_v2` (parse).
+
+### Assembly function
+
+```
+pub fn asm_v2(text: &str) -> Result<ProgramV2, IrError>
+```
+
+Parses `.rir` v0.2 text into a validated `ProgramV2`. Errors include 1-based line number and actionable message. Rejects malformed f64, out-of-range u32, duplicate header directives, and unknown directives with precise line reporting.
+
+## 5. Determinism & Parity Contract
+
+### CPU golden reference
+
+- The CPU backend executes `execute_frame_v2(&ProgramV2, &ResourcePoolV2)` and produces a `Vec<u8>` of RGBA8 bytes (width * height * 4) in row-major order.
+- Every frame snapshot is **self-contained**: the same `ProgramV2` + `ResourcePoolV2` always yields identical output, regardless of frame order or prior frames.
+- Integer frame indices + rational `fps`; no floating-point seconds stored at Layer 0.
+- The exact pinhole projection is: given camera `(pos, target, up, focal)` with `focal = 1 / tan(fov_deg * pi / 360)`, a world point `P` in camera space `(x, y, z)` projects to NDC `(x * focal / z, y * focal / z)`, then to screen `((ndc_x + 1) * width / 2, (1 - ndc_y) * height / 2)`. This matches the existing `scene3d.rs` pinhole formula (`focal = cos_half / sin_half`).
+
+### GPU executor (optional `wgpu`, default OFF)
+
+- The optional GPU backend (`--features gpu`) takes the **exact same** `ProgramV2` + `ResourcePoolV2` and executes the instruction stream on `/dev/dri/renderD128` via `wgpu`.
+- **Parity test**: render a representative suite of frames through both CPU and GPU executors; compute per-pixel absolute difference. The maximum absolute error (MAE) must be `<= 1 / 255` (i.e., at most one u8 channel off by one count). Any pixel error > 1/255 is a failure.
+- GPU test is gated behind `cfg(feature = "gpu")`; when the feature is off, no GPU test runs.
+- The GPU executor **must not** introduce non-determinism (e.g., no shader constants that vary across runs). All shader math must be deterministic given the same inputs.
+
+### Bounded MAE contract
+
+- For every pixel, `|cpu_rgb[i] - gpu_rgb[i]| <= 1/255` (per-channel), where values are interpreted as `f64 / 255.0`.
+- If any pixel exceeds this bound, the parity test fails. The test records the maximum error and the pixel coordinate(s) responsible.
+
+## 6. Migration Path
+
+### From v0.1 to v0.2
+
+1. **Compiler unchanged**: `rastr-compiler` continues emitting v0.1 `.rbc` / `.rseq` as before. No v0.1 files are modified or invalidated.
+2. **New emit mode**: When the compiler is invoked with `--emit v0.2` (or a future CLI flag), it processes the YAML scene and emits **IR v0.2 instructions** into `.rbc_v2` and `.rseq_v2` containers instead of rasterizing final pixels. The compiler still emits a plain-text `--plan` summary, but the plan now references IR v0.2 opcodes instead of v0.1 pixel ops.
+3. **Backend addition**: `rastr-backend` is extended with `execute_frame_v2`; the existing `execute_frame` / `execute_rbc` remain for v0.1 compatibility.
+4. **`.rseq` pool**: v0.2 `.rseq` containers are layered **above** the frozen `.rbc` bitcode, sharing the same `.rbc` payloads for deduplication. The chunk pool entries reference the same `.rbc` bytes; no duplicate raster data is stored.
+5. **No breaking changes**: All existing v0.1 golden fixtures (`golden_frames.rs`, `tests/` PPM files) remain byte-identical. Integration tests must continue to pass unmodified. New `--emit v0.2` output is a separate pipeline branch.
+
+### Opt-in gating
+
+- v0.2 is **off** by default. The CLI default remains `rastr compile <scene.yaml> --output my.rbc` (v0.1).
+- Enabling v0.2: `rastr compile <scene.yaml> --features v0.2 --output my.rbv2` (or future CLI). The `--features v0.2` flag gates the new opcode set and the CPU golden executor; GPU `--features gpu` is separate.
+- During transition, the compiler may emit both v0.1 and v0.2 outputs side-by-side; the user chooses the path.
+
+## 7. Host GPU Probe Findings (at HEAD `21afd37`)
+
+- **Device**: `/dev/dri/renderD128` — Intel Alder Lake-UP3 GT2 Iris Xe, driver `i915`.
+- **Vulkan/wgpu status**: `wgpu` is **not installed** in the current environment; the optional GPU backend requires `wgpu` 1.x with `i915` Vulkan/GFX backend. When `wgpu` is available, the GPU executor will target this specific hardware.
+- **Driver notes**: The `i915` Vulkan driver supports the `VK_KHR_swapchain` and `VK_KHR_dedicated_allocation` extensions. No additional FFI or `unsafe` code is required beyond the `wgpu` crate, which is layered behind a Cargo feature gate.
+
+---
+
+### Appendix A: Canonical `.rir` blend and matte tokens
+
+```
+# Blend mode tokens (lowercase, one per line in .rir):
+src_over
+multiply
+screen
+overlay
+src_in
+src_out
+dst_in
+
+# Matte mode tokens (lowercase, one per line in .rir):
+alpha
+luminance
+```

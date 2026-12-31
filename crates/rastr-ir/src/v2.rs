@@ -1,0 +1,2664 @@
+//! rastr IR v0.2: undrawn draw-instruction bytecode.
+//!
+//! This module is additive: it does not modify the frozen v0.1 types,
+//! `.rbc` layout, `.rir` text format, or `.rseq` container. v0.2 programs use
+//! an independent magic (`RBV2`) and version (`2`) so v0.1 and v0.2 files can
+//! never be confused.
+//!
+//! The v0.2 frame program contains only undrawn instructions. Content-addressed
+//! resources (textures, glyph atlases, meshes, audio) live in a
+//! [`ResourcePoolV2`] shared across frames; instruction operands reference pool
+//! slots by index and the pool stores each resource's SHA-256 content ID.
+//!
+//! See `specs/ir-v0.2.md` for the normative specification.
+
+use crate::{FrameHeader, IrError, Rational};
+use sha2::{Digest, Sha256};
+
+/// Four-byte magic prefix of every `.rbc` v0.2 file.
+pub const V2_MAGIC: [u8; 4] = *b"RBV2";
+
+/// Current `.rbc` v0.2 format version.
+pub const V2_FORMAT_VERSION: u16 = 2;
+
+/// Fixed size of the `.rbc` v0.2 header in bytes.
+pub const V2_HEADER_LEN: usize = 34;
+
+/// Maximum number of operations allowed in a v0.2 program.
+pub const MAX_V2_OPS: usize = 4_194_304;
+
+/// Maximum encoded size of a v0.2 program in bytes (1 GiB).
+pub const MAX_V2_PROGRAM_BYTES: usize = 1_073_741_824;
+
+/// Opcode tag for [`OpV2::Clear`].
+pub const OPCODE_V2_CLEAR: u8 = 0x01;
+/// Opcode tag for [`OpV2::FillSpan`].
+pub const OPCODE_V2_FILL_SPAN: u8 = 0x02;
+/// Opcode tag for [`OpV2::BlitRect`].
+pub const OPCODE_V2_BLIT_RECT: u8 = 0x03;
+/// Opcode tag for [`OpV2::BlitPixels`].
+pub const OPCODE_V2_BLIT_PIXELS: u8 = 0x04;
+/// Opcode tag for [`OpV2::SetCamera`].
+pub const OPCODE_V2_SET_CAMERA: u8 = 0x05;
+/// Opcode tag for [`OpV2::DrawQuad3D`].
+pub const OPCODE_V2_DRAW_QUAD3D: u8 = 0x06;
+/// Opcode tag for [`OpV2::CompositeTarget`].
+pub const OPCODE_V2_COMPOSITE_TARGET: u8 = 0x07;
+/// Opcode tag for [`OpV2::PushTarget`].
+pub const OPCODE_V2_PUSH_TARGET: u8 = 0x08;
+/// Opcode tag for [`OpV2::PopTarget`].
+pub const OPCODE_V2_POP_TARGET: u8 = 0x09;
+
+const MIN_OP_LEN: usize = 1;
+
+/// Compositing / blending mode for a v0.2 draw or composite instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    /// Porter-Duff source-over (default).
+    SrcOver,
+    /// Multiply blend.
+    Multiply,
+    /// Screen blend.
+    Screen,
+    /// Overlay blend.
+    Overlay,
+    /// Porter-Duff source-in.
+    SrcIn,
+    /// Porter-Duff source-out.
+    SrcOut,
+    /// Porter-Duff destination-in.
+    DstIn,
+}
+
+impl BlendMode {
+    /// Encodes the blend mode as its canonical byte value.
+    #[must_use]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::SrcOver => 0,
+            Self::Multiply => 1,
+            Self::Screen => 2,
+            Self::Overlay => 3,
+            Self::SrcIn => 4,
+            Self::SrcOut => 5,
+            Self::DstIn => 6,
+        }
+    }
+
+    /// Decodes a canonical byte value into a blend mode.
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::SrcOver),
+            1 => Some(Self::Multiply),
+            2 => Some(Self::Screen),
+            3 => Some(Self::Overlay),
+            4 => Some(Self::SrcIn),
+            5 => Some(Self::SrcOut),
+            6 => Some(Self::DstIn),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `.rir` token for this blend mode.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::SrcOver => "src_over",
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+            Self::Overlay => "overlay",
+            Self::SrcIn => "src_in",
+            Self::SrcOut => "src_out",
+            Self::DstIn => "dst_in",
+        }
+    }
+
+    /// Parses a canonical `.rir` token into a blend mode.
+    #[must_use]
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token {
+            "src_over" => Some(Self::SrcOver),
+            "multiply" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            "overlay" => Some(Self::Overlay),
+            "src_in" => Some(Self::SrcIn),
+            "src_out" => Some(Self::SrcOut),
+            "dst_in" => Some(Self::DstIn),
+            _ => None,
+        }
+    }
+}
+
+/// Mask application mode for a textured mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskMode {
+    /// Use the mask texture's alpha channel.
+    Alpha,
+    /// Use the mask texture's luminance.
+    Luminance,
+}
+
+impl MaskMode {
+    /// Encodes the mask mode as its canonical byte value.
+    #[must_use]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Alpha => 0,
+            Self::Luminance => 1,
+        }
+    }
+
+    /// Decodes a canonical byte value into a mask mode.
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Alpha),
+            1 => Some(Self::Luminance),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `.rir` token for this mask mode.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Alpha => "alpha",
+            Self::Luminance => "luminance",
+        }
+    }
+
+    /// Parses a canonical `.rir` token into a mask mode.
+    #[must_use]
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token {
+            "alpha" => Some(Self::Alpha),
+            "luminance" => Some(Self::Luminance),
+            _ => None,
+        }
+    }
+}
+
+/// Matte application mode for [`OpV2::CompositeTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatteMode {
+    /// Use the source alpha as the matte.
+    Alpha,
+    /// Use the source luminance as the matte.
+    Luminance,
+}
+
+impl MatteMode {
+    /// Encodes the matte mode as its canonical byte value.
+    #[must_use]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Alpha => 0,
+            Self::Luminance => 1,
+        }
+    }
+
+    /// Decodes a canonical byte value into a matte mode.
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Alpha),
+            1 => Some(Self::Luminance),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `.rir` token for this matte mode.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Alpha => "alpha",
+            Self::Luminance => "luminance",
+        }
+    }
+
+    /// Parses a canonical `.rir` token into a matte mode.
+    #[must_use]
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token {
+            "alpha" => Some(Self::Alpha),
+            "luminance" => Some(Self::Luminance),
+            _ => None,
+        }
+    }
+}
+
+/// Pixel storage format of a v0.2 texture resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// 8-bit unsigned normalized RGBA (`4` bytes per pixel).
+    Rgba8Unorm,
+    /// 16-bit float RGBA (`8` bytes per pixel).
+    Rgba16Float,
+}
+
+impl PixelFormat {
+    /// Returns the number of bytes per pixel for this format.
+    #[must_use]
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8Unorm => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+
+    /// Encodes the format as its canonical byte value.
+    #[must_use]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Rgba8Unorm => 0,
+            Self::Rgba16Float => 1,
+        }
+    }
+
+    /// Decodes a canonical byte value into a pixel format.
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Rgba8Unorm),
+            1 => Some(Self::Rgba16Float),
+            _ => None,
+        }
+    }
+}
+
+/// Color space metadata attached to a v0.2 texture resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSpace {
+    /// sRGB-encoded bytes.
+    Srgb,
+    /// Linear high-dynamic-range values.
+    LinearHdr,
+}
+
+impl ColorSpace {
+    /// Encodes the color space as its canonical byte value.
+    #[must_use]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Srgb => 0,
+            Self::LinearHdr => 1,
+        }
+    }
+
+    /// Decodes a canonical byte value into a color space.
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Srgb),
+            1 => Some(Self::LinearHdr),
+            _ => None,
+        }
+    }
+}
+
+/// World-space camera setup used by subsequent `DrawQuad3D` operations.
+///
+/// The projection is a true pinhole: `focal = cot(fov_deg / 2)`, computed as
+/// `cos_half / sin_half`. Degenerate FOVs and degenerate camera bases are
+/// rejected during validation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraV2 {
+    /// Camera position in world space.
+    pub pos: [f64; 3],
+    /// Look-at target in world space.
+    pub target: [f64; 3],
+    /// Up vector hint in world space.
+    pub up: [f64; 3],
+    /// Vertical field of view in degrees, strictly between 0 and 180.
+    pub fov_deg: f64,
+    /// Near clip plane distance along the camera forward axis.
+    pub near: f64,
+    /// Far clip plane distance along the camera forward axis.
+    pub far: f64,
+}
+
+impl CameraV2 {
+    /// Validates finiteness, FOV degeneracy, near/far ordering, and basis.
+    pub fn validate(&self) -> Result<(), IrError> {
+        let values = [
+            self.pos[0],
+            self.pos[1],
+            self.pos[2],
+            self.target[0],
+            self.target[1],
+            self.target[2],
+            self.up[0],
+            self.up[1],
+            self.up[2],
+            self.fov_deg,
+            self.near,
+            self.far,
+        ];
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(IrError::InvalidCameraV2 {
+                message: "camera fields must all be finite".to_string(),
+            });
+        }
+        if self.fov_deg <= 0.0 || self.fov_deg >= 180.0 {
+            return Err(IrError::InvalidCameraV2 {
+                message: format!(
+                    "fov_deg must be strictly between 0 and 180, found {}",
+                    self.fov_deg
+                ),
+            });
+        }
+        let half = self.fov_deg.to_radians() * 0.5;
+        let sin_half = half.sin();
+        if sin_half.abs() <= 1.0e-12 {
+            return Err(IrError::InvalidCameraV2 {
+                message: format!("fov_deg {} is degenerate (sin_half ~ 0)", self.fov_deg),
+            });
+        }
+        if self.near <= 0.0 {
+            return Err(IrError::InvalidCameraV2 {
+                message: format!("near must be > 0, found {}", self.near),
+            });
+        }
+        if self.far <= self.near {
+            return Err(IrError::InvalidCameraV2 {
+                message: format!("far {} must be > near {}", self.far, self.near),
+            });
+        }
+        let forward = sub3(self.target, self.pos);
+        if len3(forward) <= 1.0e-12 {
+            return Err(IrError::InvalidCameraV2 {
+                message: "camera target coincides with position".to_string(),
+            });
+        }
+        let right = cross3(forward, self.up);
+        if len3(right) <= 1.0e-12 {
+            return Err(IrError::InvalidCameraV2 {
+                message: "camera up vector is parallel to the view direction".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the pinhole focal length `cos_half / sin_half` (`cot(fov/2)`).
+    pub fn focal(&self) -> Result<f64, IrError> {
+        self.validate()?;
+        let half = self.fov_deg.to_radians() * 0.5;
+        let sin_half = half.sin();
+        let cos_half = half.cos();
+        let focal = cos_half / sin_half;
+        if !focal.is_finite() || focal <= 0.0 {
+            return Err(IrError::InvalidCameraV2 {
+                message: format!("fov_deg {} yields a degenerate focal length", self.fov_deg),
+            });
+        }
+        Ok(focal)
+    }
+}
+
+/// A perspective-projected textured or solid quad in world space.
+///
+/// Corners are ordered `TL, TR, BR, BL` (top-left, top-right, bottom-right,
+/// bottom-left) when viewed from the front. The implicit UVs are
+/// `(0,0), (1,0), (1,1), (0,1)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawQuad3DV2 {
+    /// Four world-space corner positions.
+    pub corners: [[f64; 3]; 4],
+    /// Optional texture pool slot; `None` renders the solid tint color.
+    pub texture: Option<u32>,
+    /// Straight-alpha RGBA tint multiplied into the sampled color.
+    pub tint: [u8; 4],
+    /// Global opacity multiplier `0..=255`.
+    pub opacity: u8,
+    /// Blend mode.
+    pub blend: BlendMode,
+    /// Optional mask texture pool slot.
+    pub mask: Option<u32>,
+    /// How the mask texture modulates the source alpha.
+    pub mask_mode: MaskMode,
+}
+
+/// A single undrawn instruction in a v0.2 frame program.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpV2 {
+    /// Fills the entire framebuffer with an opaque RGB color (alpha 255).
+    Clear {
+        /// Fill color.
+        rgb: [u8; 3],
+    },
+    /// Fills a contiguous run of flat pixel offsets with an opaque RGB color.
+    FillSpan {
+        /// Starting pixel offset into the framebuffer (row-major flat index).
+        offset: usize,
+        /// Number of contiguous pixels to fill.
+        count: usize,
+        /// Fill color.
+        rgb: [u8; 3],
+    },
+    /// Fills an axis-aligned rectangle with an opaque RGB color.
+    BlitRect {
+        /// Left edge in pixels.
+        x: u32,
+        /// Top edge in pixels.
+        y: u32,
+        /// Rectangle width in pixels.
+        w: u32,
+        /// Rectangle height in pixels.
+        h: u32,
+        /// Fill color.
+        rgb: [u8; 3],
+    },
+    /// Copies a tightly packed RGB pixel block into strided framebuffer rows.
+    BlitPixels {
+        /// Starting pixel offset of the first row (row-major flat index).
+        offset: usize,
+        /// Distance in pixels between consecutive framebuffer row starts.
+        stride: usize,
+        /// Block width in pixels.
+        w: u32,
+        /// Block height in pixels.
+        h: u32,
+        /// Tightly packed RGB bytes (`w * h * 3` bytes).
+        pixels: Vec<u8>,
+    },
+    /// Establishes the camera used by subsequent 3D draw instructions.
+    SetCamera(CameraV2),
+    /// Rasterizes a textured or solid quad with depth test and blending.
+    DrawQuad3D(DrawQuad3DV2),
+    /// Composites another render target onto the active canvas.
+    CompositeTarget {
+        /// Source target identifier.
+        source: u32,
+        /// Blend mode applied during compositing.
+        blend: BlendMode,
+        /// Compositing opacity `0..=255`.
+        opacity: u8,
+        /// Matte mode applied during compositing.
+        matte: MatteMode,
+    },
+    /// Pushes an offscreen render target and makes it active.
+    PushTarget,
+    /// Pops the active render target and restores the previous one.
+    PopTarget,
+}
+
+/// A validated, self-contained v0.2 frame program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramV2 {
+    /// Frame header and geometry constraints.
+    pub header: FrameHeader,
+    /// Undrawn instructions in execution order.
+    pub ops: Vec<OpV2>,
+}
+
+impl ProgramV2 {
+    /// Validates the header and every v0.2 operation's structure.
+    ///
+    /// Resource references are validated separately by
+    /// [`ProgramV2::validate_with_pool`] because the resource pool is external
+    /// to the frame program.
+    pub fn validate(&self) -> Result<(), IrError> {
+        self.header.validate()?;
+        if self.ops.len() > MAX_V2_OPS {
+            return Err(IrError::TooManyOps {
+                count: self.ops.len(),
+            });
+        }
+        let total_pixels = self.header.pixel_count()?;
+        for (op_index, op) in self.ops.iter().enumerate() {
+            match op {
+                OpV2::Clear { .. } => {}
+                OpV2::FillSpan { offset, count, .. } => {
+                    validate_fill_span(op_index, *offset, *count, total_pixels)?;
+                }
+                OpV2::BlitRect { x, y, w, h, .. } => {
+                    validate_blit_rect(
+                        op_index,
+                        *x,
+                        *y,
+                        *w,
+                        *h,
+                        self.header.width,
+                        self.header.height,
+                    )?;
+                }
+                OpV2::BlitPixels {
+                    offset,
+                    stride,
+                    w,
+                    h,
+                    pixels,
+                } => {
+                    validate_blit_pixels(op_index, *offset, *stride, *w, *h, pixels, total_pixels)?;
+                }
+                OpV2::SetCamera(camera) => {
+                    camera.validate()?;
+                }
+                OpV2::DrawQuad3D(quad) => {
+                    validate_quad(op_index, quad)?;
+                }
+                OpV2::CompositeTarget { .. } | OpV2::PushTarget | OpV2::PopTarget => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the program and all referenced resource pool slots.
+    pub fn validate_with_pool(&self, pool: &ResourcePoolV2) -> Result<(), IrError> {
+        self.validate()?;
+        pool.validate()?;
+        for (op_index, op) in self.ops.iter().enumerate() {
+            if let OpV2::DrawQuad3D(quad) = op {
+                if let Some(texture_id) = quad.texture {
+                    if pool.texture(texture_id).is_none() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "draw_quad3d references missing texture slot {texture_id}"
+                            ),
+                        });
+                    }
+                }
+                if let Some(mask_id) = quad.mask {
+                    if pool.texture(mask_id).is_none() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!("draw_quad3d references missing mask slot {mask_id}"),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_fill_span(
+    op_index: usize,
+    offset: usize,
+    count: usize,
+    total_pixels: usize,
+) -> Result<(), IrError> {
+    match offset.checked_add(count) {
+        Some(end) if offset <= total_pixels && end <= total_pixels => Ok(()),
+        Some(_) => Err(IrError::FillSpanOutOfBounds {
+            op_index,
+            offset,
+            count,
+            total_pixels,
+        }),
+        None => Err(IrError::SpanArithmeticOverflow {
+            op_index,
+            offset,
+            count,
+        }),
+    }
+}
+
+fn validate_blit_rect(
+    op_index: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<(), IrError> {
+    let right = u64::from(x) + u64::from(w);
+    let bottom = u64::from(y) + u64::from(h);
+    if right > u64::from(frame_width) || bottom > u64::from(frame_height) {
+        return Err(IrError::BlitRectOutOfBounds {
+            op_index,
+            x,
+            y,
+            w,
+            h,
+            frame_width,
+            frame_height,
+        });
+    }
+    Ok(())
+}
+
+fn validate_blit_pixels(
+    op_index: usize,
+    offset: usize,
+    stride: usize,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    total_pixels: usize,
+) -> Result<(), IrError> {
+    let w_usize =
+        usize::try_from(w).map_err(|_| IrError::BlitPixelsArithmeticOverflow { op_index })?;
+    let h_usize =
+        usize::try_from(h).map_err(|_| IrError::BlitPixelsArithmeticOverflow { op_index })?;
+    let expected = w_usize
+        .checked_mul(h_usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or(IrError::BlitPixelsArithmeticOverflow { op_index })?;
+    if pixels.len() != expected {
+        return Err(IrError::BlitPixelsLengthMismatch {
+            op_index,
+            w,
+            h,
+            expected,
+            actual: pixels.len(),
+        });
+    }
+    if offset > total_pixels {
+        return Err(IrError::BlitPixelsOutOfBounds {
+            op_index,
+            offset,
+            stride,
+            w,
+            h,
+            total_pixels,
+        });
+    }
+    if h_usize > 0 {
+        let last_row_start = (h_usize - 1)
+            .checked_mul(stride)
+            .and_then(|delta| offset.checked_add(delta))
+            .ok_or(IrError::BlitPixelsArithmeticOverflow { op_index })?;
+        let last_row_end = last_row_start
+            .checked_add(w_usize)
+            .ok_or(IrError::BlitPixelsArithmeticOverflow { op_index })?;
+        if last_row_end > total_pixels {
+            return Err(IrError::BlitPixelsOutOfBounds {
+                op_index,
+                offset,
+                stride,
+                w,
+                h,
+                total_pixels,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_quad(op_index: usize, quad: &DrawQuad3DV2) -> Result<(), IrError> {
+    for (corner_index, corner) in quad.corners.iter().enumerate() {
+        for &coordinate in corner {
+            if !coordinate.is_finite() {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "draw_quad3d corner {corner_index} has a non-finite coordinate"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A texture resource: RGBA pixel bytes plus format, color space, and SHA-256
+/// content address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureV2 {
+    /// Pool slot index (must equal the position in [`ResourcePoolV2::textures`]).
+    pub id: u32,
+    /// Texture width in pixels; must be non-zero.
+    pub width: u32,
+    /// Texture height in pixels; must be non-zero.
+    pub height: u32,
+    /// Pixel storage format.
+    pub format: PixelFormat,
+    /// Color space metadata.
+    pub color_space: ColorSpace,
+    /// Tightly packed pixel bytes.
+    pub pixels: Vec<u8>,
+    /// SHA-256 content address of `pixels`.
+    pub sha256: [u8; 32],
+}
+
+impl TextureV2 {
+    /// Constructs a validated texture resource, computing its SHA-256 content ID.
+    pub fn new(
+        id: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        pixels: Vec<u8>,
+    ) -> Result<Self, IrError> {
+        let texture = Self {
+            id,
+            width,
+            height,
+            format,
+            color_space,
+            sha256: sha256_bytes(&[&pixels]),
+            pixels,
+        };
+        texture.validate()?;
+        Ok(texture)
+    }
+
+    /// Validates dimensions, byte length, and SHA-256 content address.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "texture {} has zero dimension {}x{}",
+                    self.id, self.width, self.height
+                ),
+            });
+        }
+        let pixels_count = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .ok_or_else(|| IrError::InvalidResourceV2 {
+                message: format!("texture {} dimensions overflow usize", self.id),
+            })?;
+        let expected = pixels_count
+            .checked_mul(self.format.bytes_per_pixel())
+            .ok_or_else(|| IrError::InvalidResourceV2 {
+                message: format!("texture {} byte length overflows usize", self.id),
+            })?;
+        if self.pixels.len() != expected {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "texture {} pixel buffer length {} does not match {expected}",
+                    self.id,
+                    self.pixels.len()
+                ),
+            });
+        }
+        let digest = sha256_bytes(&[&self.pixels]);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("texture {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A single glyph entry in a v0.2 glyph atlas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphV2 {
+    /// Unicode scalar code point.
+    pub code: u32,
+    /// Atlas UV rectangle `[u0, v0, u1, v1]`.
+    pub uv: [f64; 4],
+    /// Horizontal advance in pixels.
+    pub advance: f64,
+    /// Horizontal/vertical bearing in pixels.
+    pub bearing: [f64; 2],
+}
+
+/// A glyph atlas resource: RGBA bitmap plus coverage mask and glyph UV rects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphAtlasV2 {
+    /// Pool slot index.
+    pub id: u32,
+    /// Atlas width in pixels; must be non-zero.
+    pub width: u32,
+    /// Atlas height in pixels; must be non-zero.
+    pub height: u32,
+    /// Tightly packed RGBA8 bitmap (`width * height * 4` bytes).
+    pub bitmap: Vec<u8>,
+    /// Single-channel coverage mask (`width * height` bytes).
+    pub coverage: Vec<u8>,
+    /// Glyph entries referencing UV rectangles inside the atlas.
+    pub glyphs: Vec<GlyphV2>,
+    /// SHA-256 content address over the bitmap and coverage bytes.
+    pub sha256: [u8; 32],
+}
+
+impl GlyphAtlasV2 {
+    /// Constructs a validated glyph atlas, computing its SHA-256 content ID.
+    pub fn new(
+        id: u32,
+        width: u32,
+        height: u32,
+        bitmap: Vec<u8>,
+        coverage: Vec<u8>,
+        glyphs: Vec<GlyphV2>,
+    ) -> Result<Self, IrError> {
+        let digest = sha256_bytes(&[&bitmap, &coverage]);
+        let atlas = Self {
+            id,
+            width,
+            height,
+            bitmap,
+            coverage,
+            glyphs,
+            sha256: digest,
+        };
+        atlas.validate()?;
+        Ok(atlas)
+    }
+
+    /// Validates dimensions, buffer lengths, glyph UV rects, and content address.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "glyph atlas {} has zero dimension {}x{}",
+                    self.id, self.width, self.height
+                ),
+            });
+        }
+        let pixels = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .ok_or_else(|| IrError::InvalidResourceV2 {
+                message: format!("glyph atlas {} dimensions overflow usize", self.id),
+            })?;
+        let expected_bitmap = pixels
+            .checked_mul(4)
+            .ok_or_else(|| IrError::InvalidResourceV2 {
+                message: format!("glyph atlas {} bitmap length overflows usize", self.id),
+            })?;
+        if self.bitmap.len() != expected_bitmap || self.coverage.len() != pixels {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "glyph atlas {} buffer lengths ({} bitmap, {} coverage) do not match {}x{}",
+                    self.id,
+                    self.bitmap.len(),
+                    self.coverage.len(),
+                    self.width,
+                    self.height
+                ),
+            });
+        }
+        for glyph in &self.glyphs {
+            if glyph.uv.iter().any(|value| !value.is_finite())
+                || !glyph.advance.is_finite()
+                || glyph.bearing.iter().any(|value| !value.is_finite())
+            {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("glyph atlas {} contains a non-finite glyph metric", self.id),
+                });
+            }
+            if glyph.uv[0] < 0.0
+                || glyph.uv[1] < 0.0
+                || glyph.uv[2] > 1.0
+                || glyph.uv[3] > 1.0
+                || glyph.uv[0] > glyph.uv[2]
+                || glyph.uv[1] > glyph.uv[3]
+            {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "glyph atlas {} has an out-of-range UV rect for code {}",
+                        self.id, glyph.code
+                    ),
+                });
+            }
+        }
+        let digest = sha256_bytes(&[&self.bitmap, &self.coverage]);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("glyph atlas {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A static or dynamic mesh resource: vertex/index buffers with optional normals
+/// and texture coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshV2 {
+    /// Pool slot index.
+    pub id: u32,
+    /// Model-space vertex positions.
+    pub vertices: Vec<[f64; 3]>,
+    /// Triangle index list.
+    pub indices: Vec<u32>,
+    /// Optional per-vertex normals (empty or same length as `vertices`).
+    pub normals: Vec<[f64; 3]>,
+    /// Optional per-vertex texture coordinates (empty or same length as `vertices`).
+    pub texcoords: Vec<[f64; 2]>,
+    /// SHA-256 content address over the vertex/index/normal/texcoord streams.
+    pub sha256: [u8; 32],
+}
+
+impl MeshV2 {
+    /// Constructs a validated mesh, computing its SHA-256 content ID.
+    pub fn new(
+        id: u32,
+        vertices: Vec<[f64; 3]>,
+        indices: Vec<u32>,
+        normals: Vec<[f64; 3]>,
+        texcoords: Vec<[f64; 2]>,
+    ) -> Result<Self, IrError> {
+        let mesh = Self {
+            id,
+            sha256: mesh_hash(&vertices, &indices, &normals, &texcoords),
+            vertices,
+            indices,
+            normals,
+            texcoords,
+        };
+        mesh.validate()?;
+        Ok(mesh)
+    }
+
+    /// Validates finite coordinates, buffer lengths, index bounds, and content ID.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.vertices.is_empty() {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("mesh {} has no vertices", self.id),
+            });
+        }
+        if !self.normals.is_empty() && self.normals.len() != self.vertices.len() {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("mesh {} normal count does not match vertex count", self.id),
+            });
+        }
+        if !self.texcoords.is_empty() && self.texcoords.len() != self.vertices.len() {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "mesh {} texcoord count does not match vertex count",
+                    self.id
+                ),
+            });
+        }
+        for vertex in &self.vertices {
+            if vertex.iter().any(|value| !value.is_finite()) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("mesh {} has a non-finite vertex", self.id),
+                });
+            }
+        }
+        for normal in &self.normals {
+            if normal.iter().any(|value| !value.is_finite()) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("mesh {} has a non-finite normal", self.id),
+                });
+            }
+        }
+        for texcoord in &self.texcoords {
+            if texcoord.iter().any(|value| !value.is_finite()) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("mesh {} has a non-finite texcoord", self.id),
+                });
+            }
+        }
+        let vertex_count =
+            u32::try_from(self.vertices.len()).map_err(|_| IrError::InvalidResourceV2 {
+                message: format!("mesh {} vertex count does not fit in u32", self.id),
+            })?;
+        for &index in &self.indices {
+            if index >= vertex_count {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "mesh {} index {index} out of range for {vertex_count} vertices",
+                        self.id
+                    ),
+                });
+            }
+        }
+        let digest = mesh_hash(
+            &self.vertices,
+            &self.indices,
+            &self.normals,
+            &self.texcoords,
+        );
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("mesh {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// An audio track resource carrying a RIFF/WAVE payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackV2 {
+    /// Pool slot index.
+    pub id: u32,
+    /// Raw RIFF/WAVE bytes.
+    pub wav: Vec<u8>,
+    /// SHA-256 content address of the WAV bytes.
+    pub sha256: [u8; 32],
+}
+
+impl AudioTrackV2 {
+    /// Constructs a validated audio track, computing its SHA-256 content ID.
+    pub fn new(id: u32, wav: Vec<u8>) -> Result<Self, IrError> {
+        let track = Self {
+            id,
+            sha256: sha256_bytes(&[&wav]),
+            wav,
+        };
+        track.validate()?;
+        Ok(track)
+    }
+
+    /// Validates RIFF/WAVE framing and the SHA-256 content address.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.wav.len() < 12 || &self.wav[0..4] != b"RIFF" || &self.wav[8..12] != b"WAVE" {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("audio track {} is not a RIFF/WAVE payload", self.id),
+            });
+        }
+        let digest = sha256_bytes(&[&self.wav]);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("audio track {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Shared content-addressed resource pool for v0.2 frame programs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResourcePoolV2 {
+    /// Texture resources indexed by pool slot.
+    pub textures: Vec<TextureV2>,
+    /// Glyph atlas resources indexed by pool slot.
+    pub glyph_atlases: Vec<GlyphAtlasV2>,
+    /// Mesh resources indexed by pool slot.
+    pub meshes: Vec<MeshV2>,
+    /// Audio track resources indexed by pool slot.
+    pub audio: Vec<AudioTrackV2>,
+}
+
+impl ResourcePoolV2 {
+    /// Creates an empty resource pool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the texture at pool slot `id`, if present.
+    #[must_use]
+    pub fn texture(&self, id: u32) -> Option<&TextureV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.textures.get(slot))
+    }
+
+    /// Returns the glyph atlas at pool slot `id`, if present.
+    #[must_use]
+    pub fn glyph_atlas(&self, id: u32) -> Option<&GlyphAtlasV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.glyph_atlases.get(slot))
+    }
+
+    /// Returns the mesh at pool slot `id`, if present.
+    #[must_use]
+    pub fn mesh(&self, id: u32) -> Option<&MeshV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.meshes.get(slot))
+    }
+
+    /// Returns the audio track at pool slot `id`, if present.
+    #[must_use]
+    pub fn audio_track(&self, id: u32) -> Option<&AudioTrackV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.audio.get(slot))
+    }
+
+    /// Validates every resource and enforces `id == slot index` invariants.
+    pub fn validate(&self) -> Result<(), IrError> {
+        for (slot, texture) in self.textures.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "texture pool exceeds u32 slot indices".to_string(),
+            })?;
+            if texture.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "texture slot {slot} has id {}, expected {expected}",
+                        texture.id
+                    ),
+                });
+            }
+            texture.validate()?;
+        }
+        for (slot, atlas) in self.glyph_atlases.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "glyph atlas pool exceeds u32 slot indices".to_string(),
+            })?;
+            if atlas.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "glyph atlas slot {slot} has id {}, expected {expected}",
+                        atlas.id
+                    ),
+                });
+            }
+            atlas.validate()?;
+        }
+        for (slot, mesh) in self.meshes.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "mesh pool exceeds u32 slot indices".to_string(),
+            })?;
+            if mesh.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("mesh slot {slot} has id {}, expected {expected}", mesh.id),
+                });
+            }
+            mesh.validate()?;
+        }
+        for (slot, track) in self.audio.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "audio pool exceeds u32 slot indices".to_string(),
+            })?;
+            if track.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("audio slot {slot} has id {}, expected {expected}", track.id),
+                });
+            }
+            track.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn sha256_bytes(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    digest.into()
+}
+
+fn mesh_hash(
+    vertices: &[[f64; 3]],
+    indices: &[u32],
+    normals: &[[f64; 3]],
+    texcoords: &[[f64; 2]],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((vertices.len() as u64).to_le_bytes());
+    for vertex in vertices {
+        for coordinate in vertex {
+            hasher.update(coordinate.to_bits().to_le_bytes());
+        }
+    }
+    hasher.update((indices.len() as u64).to_le_bytes());
+    for index in indices {
+        hasher.update(index.to_le_bytes());
+    }
+    hasher.update((normals.len() as u64).to_le_bytes());
+    for normal in normals {
+        for coordinate in normal {
+            hasher.update(coordinate.to_bits().to_le_bytes());
+        }
+    }
+    hasher.update((texcoords.len() as u64).to_le_bytes());
+    for texcoord in texcoords {
+        for coordinate in texcoord {
+            hasher.update(coordinate.to_bits().to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    digest.into()
+}
+
+/// Encodes a validated v0.2 frame program into canonical `.rbc` v0.2 bytes.
+///
+/// Invalid programs are never encoded.
+pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
+    program.validate()?;
+
+    let op_count = u32::try_from(program.ops.len()).map_err(|_| IrError::TooManyOps {
+        count: program.ops.len(),
+    })?;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&V2_MAGIC);
+    write_u16(&mut out, V2_FORMAT_VERSION);
+    write_u32(&mut out, program.header.width);
+    write_u32(&mut out, program.header.height);
+    write_u64(&mut out, program.header.frame_index);
+    write_u32(&mut out, program.header.rate.num);
+    write_u32(&mut out, program.header.rate.den);
+    write_u32(&mut out, op_count);
+
+    for op in &program.ops {
+        match op {
+            OpV2::Clear { rgb } => {
+                out.push(OPCODE_V2_CLEAR);
+                out.extend_from_slice(rgb);
+            }
+            OpV2::FillSpan { offset, count, rgb } => {
+                out.push(OPCODE_V2_FILL_SPAN);
+                write_u64(&mut out, usize_to_u64(*offset, "fill_span offset")?);
+                write_u64(&mut out, usize_to_u64(*count, "fill_span count")?);
+                out.extend_from_slice(rgb);
+            }
+            OpV2::BlitRect { x, y, w, h, rgb } => {
+                out.push(OPCODE_V2_BLIT_RECT);
+                write_u32(&mut out, *x);
+                write_u32(&mut out, *y);
+                write_u32(&mut out, *w);
+                write_u32(&mut out, *h);
+                out.extend_from_slice(rgb);
+            }
+            OpV2::BlitPixels {
+                offset,
+                stride,
+                w,
+                h,
+                pixels,
+            } => {
+                out.push(OPCODE_V2_BLIT_PIXELS);
+                write_u64(&mut out, usize_to_u64(*offset, "blit_pixels offset")?);
+                write_u64(&mut out, usize_to_u64(*stride, "blit_pixels stride")?);
+                write_u32(&mut out, *w);
+                write_u32(&mut out, *h);
+                write_u64(
+                    &mut out,
+                    usize_to_u64(pixels.len(), "blit_pixels byte_len")?,
+                );
+                out.extend_from_slice(pixels);
+            }
+            OpV2::SetCamera(camera) => {
+                out.push(OPCODE_V2_SET_CAMERA);
+                for value in camera.pos {
+                    write_f64(&mut out, value);
+                }
+                for value in camera.target {
+                    write_f64(&mut out, value);
+                }
+                for value in camera.up {
+                    write_f64(&mut out, value);
+                }
+                write_f64(&mut out, camera.fov_deg);
+                write_f64(&mut out, camera.near);
+                write_f64(&mut out, camera.far);
+            }
+            OpV2::DrawQuad3D(quad) => {
+                out.push(OPCODE_V2_DRAW_QUAD3D);
+                for corner in quad.corners {
+                    for value in corner {
+                        write_f64(&mut out, value);
+                    }
+                }
+                write_opt_u32(&mut out, quad.texture);
+                out.extend_from_slice(&quad.tint);
+                out.push(quad.opacity);
+                out.push(quad.blend.to_u8());
+                write_opt_u32(&mut out, quad.mask);
+                out.push(quad.mask_mode.to_u8());
+            }
+            OpV2::CompositeTarget {
+                source,
+                blend,
+                opacity,
+                matte,
+            } => {
+                out.push(OPCODE_V2_COMPOSITE_TARGET);
+                write_u32(&mut out, *source);
+                out.push(blend.to_u8());
+                out.push(*opacity);
+                out.push(matte.to_u8());
+            }
+            OpV2::PushTarget => {
+                out.push(OPCODE_V2_PUSH_TARGET);
+            }
+            OpV2::PopTarget => {
+                out.push(OPCODE_V2_POP_TARGET);
+            }
+        }
+    }
+
+    if out.len() > MAX_V2_PROGRAM_BYTES {
+        return Err(IrError::V2ProgramTooLarge {
+            bytes: out.len(),
+            max: MAX_V2_PROGRAM_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// Decodes canonical `.rbc` v0.2 bytes into a validated [`ProgramV2`].
+pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
+    if bytes.len() > MAX_V2_PROGRAM_BYTES {
+        return Err(IrError::V2ProgramTooLarge {
+            bytes: bytes.len(),
+            max: MAX_V2_PROGRAM_BYTES,
+        });
+    }
+    let mut cursor = Cursor::new(bytes);
+
+    let magic = cursor.read_array::<4>("magic")?;
+    if magic != V2_MAGIC {
+        return Err(IrError::BadV2Magic { found: magic });
+    }
+
+    let version = cursor.read_u16("format version")?;
+    if version != V2_FORMAT_VERSION {
+        return Err(IrError::UnsupportedV2Version { found: version });
+    }
+
+    let width = cursor.read_u32("width")?;
+    let height = cursor.read_u32("height")?;
+    let frame_index = cursor.read_u64("frame_index")?;
+    let rate_num = cursor.read_u32("rate_num")?;
+    let rate_den = cursor.read_u32("rate_den")?;
+    let op_count = cursor.read_u32("op_count")?;
+
+    let remaining = cursor.remaining();
+    let op_count_usize = usize::try_from(op_count).map_err(|_| IrError::IntegerOutOfRange {
+        value: u64::from(op_count),
+        context: "op_count",
+    })?;
+    if op_count_usize > remaining / MIN_OP_LEN {
+        return Err(IrError::UnexpectedEof {
+            context: "op_count exceeds remaining input",
+            offset: cursor.position(),
+        });
+    }
+    if op_count_usize > MAX_V2_OPS {
+        return Err(IrError::TooManyOps {
+            count: op_count_usize,
+        });
+    }
+
+    let mut ops = Vec::with_capacity(op_count_usize);
+    for op_index in 0..op_count_usize {
+        let tag_offset = cursor.position();
+        let tag = cursor.read_u8("opcode tag")?;
+        let op = match tag {
+            OPCODE_V2_CLEAR => {
+                let rgb = cursor.read_array::<3>("clear rgb")?;
+                OpV2::Clear { rgb }
+            }
+            OPCODE_V2_FILL_SPAN => {
+                let offset = cursor.read_usize("fill_span offset")?;
+                let count = cursor.read_usize("fill_span count")?;
+                let rgb = cursor.read_array::<3>("fill_span rgb")?;
+                OpV2::FillSpan { offset, count, rgb }
+            }
+            OPCODE_V2_BLIT_RECT => {
+                let x = cursor.read_u32("blit_rect x")?;
+                let y = cursor.read_u32("blit_rect y")?;
+                let w = cursor.read_u32("blit_rect w")?;
+                let h = cursor.read_u32("blit_rect h")?;
+                let rgb = cursor.read_array::<3>("blit_rect rgb")?;
+                OpV2::BlitRect { x, y, w, h, rgb }
+            }
+            OPCODE_V2_BLIT_PIXELS => {
+                let offset = cursor.read_usize("blit_pixels offset")?;
+                let stride = cursor.read_usize("blit_pixels stride")?;
+                let w = cursor.read_u32("blit_pixels w")?;
+                let h = cursor.read_u32("blit_pixels h")?;
+                let byte_len_u64 = cursor.read_u64("blit_pixels byte_len")?;
+                let byte_len =
+                    usize::try_from(byte_len_u64).map_err(|_| IrError::IntegerOutOfRange {
+                        value: byte_len_u64,
+                        context: "blit_pixels byte_len",
+                    })?;
+                if byte_len > cursor.remaining() {
+                    return Err(IrError::UnexpectedEof {
+                        context: "blit_pixels pixel data",
+                        offset: cursor.position(),
+                    });
+                }
+                let pixels = cursor.read_bytes(byte_len)?.to_vec();
+                OpV2::BlitPixels {
+                    offset,
+                    stride,
+                    w,
+                    h,
+                    pixels,
+                }
+            }
+            OPCODE_V2_SET_CAMERA => {
+                let pos = [
+                    cursor.read_f64("set_camera pos.x")?,
+                    cursor.read_f64("set_camera pos.y")?,
+                    cursor.read_f64("set_camera pos.z")?,
+                ];
+                let target = [
+                    cursor.read_f64("set_camera target.x")?,
+                    cursor.read_f64("set_camera target.y")?,
+                    cursor.read_f64("set_camera target.z")?,
+                ];
+                let up = [
+                    cursor.read_f64("set_camera up.x")?,
+                    cursor.read_f64("set_camera up.y")?,
+                    cursor.read_f64("set_camera up.z")?,
+                ];
+                let fov_deg = cursor.read_f64("set_camera fov_deg")?;
+                let near = cursor.read_f64("set_camera near")?;
+                let far = cursor.read_f64("set_camera far")?;
+                OpV2::SetCamera(CameraV2 {
+                    pos,
+                    target,
+                    up,
+                    fov_deg,
+                    near,
+                    far,
+                })
+            }
+            OPCODE_V2_DRAW_QUAD3D => {
+                let mut corners = [[0.0_f64; 3]; 4];
+                for corner in &mut corners {
+                    for coordinate in corner.iter_mut() {
+                        *coordinate = cursor.read_f64("draw_quad3d corner")?;
+                    }
+                }
+                let texture = read_opt_u32(&mut cursor, op_index, "draw_quad3d texture")?;
+                let tint = cursor.read_array::<4>("draw_quad3d tint")?;
+                let opacity = cursor.read_u8("draw_quad3d opacity")?;
+                let blend_byte = cursor.read_u8("draw_quad3d blend")?;
+                let blend = BlendMode::from_u8(blend_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!("draw_quad3d has unknown blend mode byte {blend_byte}"),
+                })?;
+                let mask = read_opt_u32(&mut cursor, op_index, "draw_quad3d mask")?;
+                let mask_byte = cursor.read_u8("draw_quad3d mask_mode")?;
+                let mask_mode =
+                    MaskMode::from_u8(mask_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_quad3d has unknown mask mode byte {mask_byte}"),
+                    })?;
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners,
+                    texture,
+                    tint,
+                    opacity,
+                    blend,
+                    mask,
+                    mask_mode,
+                })
+            }
+            OPCODE_V2_COMPOSITE_TARGET => {
+                let source = cursor.read_u32("composite_target source")?;
+                let blend_byte = cursor.read_u8("composite_target blend")?;
+                let blend = BlendMode::from_u8(blend_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!("composite_target has unknown blend mode byte {blend_byte}"),
+                })?;
+                let opacity = cursor.read_u8("composite_target opacity")?;
+                let matte_byte = cursor.read_u8("composite_target matte")?;
+                let matte = MatteMode::from_u8(matte_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!("composite_target has unknown matte mode byte {matte_byte}"),
+                })?;
+                OpV2::CompositeTarget {
+                    source,
+                    blend,
+                    opacity,
+                    matte,
+                }
+            }
+            OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
+            OPCODE_V2_POP_TARGET => OpV2::PopTarget,
+            other => {
+                return Err(IrError::UnknownOpcode {
+                    tag: other,
+                    offset: tag_offset,
+                });
+            }
+        };
+        ops.push(op);
+    }
+
+    if cursor.remaining() != 0 {
+        return Err(IrError::TrailingBytes {
+            offset: cursor.position(),
+            count: cursor.remaining(),
+        });
+    }
+
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width,
+            height,
+            frame_index,
+            rate: Rational {
+                num: rate_num,
+                den: rate_den,
+            },
+        },
+        ops,
+    };
+    program.validate()?;
+    Ok(program)
+}
+
+fn read_opt_u32(
+    cursor: &mut Cursor<'_>,
+    op_index: usize,
+    context: &'static str,
+) -> Result<Option<u32>, IrError> {
+    let presence = cursor.read_u8(context)?;
+    match presence {
+        0 => Ok(None),
+        1 => Ok(Some(cursor.read_u32(context)?)),
+        other => Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!("{context} presence byte {other} must be 0 or 1"),
+        }),
+    }
+}
+
+/// Renders a validated v0.2 program as canonical `.rir` v0.2 text.
+///
+/// The output is deterministic, ends with exactly one trailing newline, and
+/// round-trips byte-for-byte through [`asm_v2`].
+#[must_use]
+pub fn disasm_v2(program: &ProgramV2) -> String {
+    let mut out = String::new();
+    out.push_str("rastr-ir 2\n");
+    out.push_str(&format!("frame {}\n", program.header.frame_index));
+    out.push_str(&format!(
+        "rate {}/{}\n",
+        program.header.rate.num, program.header.rate.den
+    ));
+    out.push_str(&format!(
+        "size {}x{}\n",
+        program.header.width, program.header.height
+    ));
+    for op in &program.ops {
+        match op {
+            OpV2::Clear { rgb } => {
+                out.push_str(&format!("clear {}\n", format_rgb(*rgb)));
+            }
+            OpV2::FillSpan { offset, count, rgb } => {
+                out.push_str(&format!(
+                    "fill_span {} {} {}\n",
+                    offset,
+                    count,
+                    format_rgb(*rgb)
+                ));
+            }
+            OpV2::BlitRect { x, y, w, h, rgb } => {
+                out.push_str(&format!(
+                    "blit_rect {} {} {} {} {}\n",
+                    x,
+                    y,
+                    w,
+                    h,
+                    format_rgb(*rgb)
+                ));
+            }
+            OpV2::BlitPixels {
+                offset,
+                stride,
+                w,
+                h,
+                pixels,
+            } => {
+                out.push_str(&format!(
+                    "blit_pixels {} {} {} {} {}\n",
+                    offset,
+                    stride,
+                    w,
+                    h,
+                    format_hex_bytes(pixels)
+                ));
+            }
+            OpV2::SetCamera(camera) => {
+                out.push_str(&format!(
+                    "set_camera {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                    camera.pos[0],
+                    camera.pos[1],
+                    camera.pos[2],
+                    camera.target[0],
+                    camera.target[1],
+                    camera.target[2],
+                    camera.up[0],
+                    camera.up[1],
+                    camera.up[2],
+                    camera.fov_deg,
+                    camera.near,
+                    camera.far
+                ));
+            }
+            OpV2::DrawQuad3D(quad) => {
+                let texture = match quad.texture {
+                    Some(id) => id.to_string(),
+                    None => "none".to_string(),
+                };
+                let mask = match quad.mask {
+                    Some(id) => id.to_string(),
+                    None => "none".to_string(),
+                };
+                out.push_str(&format!(
+                    "draw_quad3d {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {texture} {} {} {} {mask} {}\n",
+                    quad.corners[0][0],
+                    quad.corners[0][1],
+                    quad.corners[0][2],
+                    quad.corners[1][0],
+                    quad.corners[1][1],
+                    quad.corners[1][2],
+                    quad.corners[2][0],
+                    quad.corners[2][1],
+                    quad.corners[2][2],
+                    quad.corners[3][0],
+                    quad.corners[3][1],
+                    quad.corners[3][2],
+                    format_rgba(quad.tint),
+                    quad.opacity,
+                    quad.blend.token(),
+                    quad.mask_mode.token(),
+                ));
+            }
+            OpV2::CompositeTarget {
+                source,
+                blend,
+                opacity,
+                matte,
+            } => {
+                out.push_str(&format!(
+                    "composite_target {} {} {} {}\n",
+                    source,
+                    blend.token(),
+                    opacity,
+                    matte.token()
+                ));
+            }
+            OpV2::PushTarget => out.push_str("push_target\n"),
+            OpV2::PopTarget => out.push_str("pop_target\n"),
+        }
+    }
+    out
+}
+
+/// Parses canonical `.rir` v0.2 text into a validated [`ProgramV2`].
+///
+/// Errors include the 1-based line number and an actionable message.
+pub fn asm_v2(text: &str) -> Result<ProgramV2, IrError> {
+    let mut frame: Option<u64> = None;
+    let mut rate: Option<Rational> = None;
+    let mut size: Option<(u32, u32)> = None;
+    let mut magic_seen = false;
+    let mut ops: Vec<OpV2> = Vec::new();
+
+    for (line_index, raw_line) in text.lines().enumerate() {
+        let line_number = line_index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+
+        if !magic_seen {
+            if tokens.as_slice() != ["rastr-ir", "2"] {
+                return Err(text_error(
+                    line_number,
+                    format!("expected first directive `rastr-ir 2`, found `{line}`"),
+                ));
+            }
+            magic_seen = true;
+            continue;
+        }
+
+        match tokens[0] {
+            "frame" => {
+                if frame.is_some() {
+                    return Err(text_error(line_number, "duplicate `frame` directive"));
+                }
+                if !ops.is_empty() {
+                    return Err(text_error(
+                        line_number,
+                        "`frame` directive must precede all operations",
+                    ));
+                }
+                expect_token_count(&tokens, 2, line_number, "frame <index>")?;
+                frame = Some(parse_u64(tokens[1], line_number, "frame index")?);
+            }
+            "rate" => {
+                if rate.is_some() {
+                    return Err(text_error(line_number, "duplicate `rate` directive"));
+                }
+                if frame.is_none() {
+                    return Err(text_error(line_number, "`rate` must follow `frame`"));
+                }
+                if !ops.is_empty() {
+                    return Err(text_error(
+                        line_number,
+                        "`rate` directive must precede all operations",
+                    ));
+                }
+                expect_token_count(&tokens, 2, line_number, "rate <num>/<den>")?;
+                rate = Some(parse_rate(tokens[1], line_number)?);
+            }
+            "size" => {
+                if size.is_some() {
+                    return Err(text_error(line_number, "duplicate `size` directive"));
+                }
+                if rate.is_none() {
+                    return Err(text_error(line_number, "`size` must follow `rate`"));
+                }
+                if !ops.is_empty() {
+                    return Err(text_error(
+                        line_number,
+                        "`size` directive must precede all operations",
+                    ));
+                }
+                expect_token_count(&tokens, 2, line_number, "size <width>x<height>")?;
+                let (width, height) = parse_size(tokens[1], line_number)?;
+                if width == 0 {
+                    return Err(text_error(line_number, "frame width must be non-zero"));
+                }
+                if height == 0 {
+                    return Err(text_error(line_number, "frame height must be non-zero"));
+                }
+                size = Some((width, height));
+            }
+            _ => {
+                if frame.is_none() || rate.is_none() || size.is_none() {
+                    return Err(text_error(
+                        line_number,
+                        format!(
+                            "unexpected directive `{}` before complete header \
+                             (`frame`, `rate`, `size` required in order)",
+                            tokens[0]
+                        ),
+                    ));
+                }
+                ops.push(parse_op(&tokens, line_number)?);
+            }
+        }
+    }
+
+    if !magic_seen {
+        return Err(text_error(1, "missing `rastr-ir 2` header"));
+    }
+    let frame_index = frame.ok_or_else(|| text_error(1, "missing `frame` directive"))?;
+    let rate = rate.ok_or_else(|| text_error(1, "missing `rate` directive"))?;
+    let (width, height) = size.ok_or_else(|| text_error(1, "missing `size` directive"))?;
+
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width,
+            height,
+            frame_index,
+            rate,
+        },
+        ops,
+    };
+    program.validate()?;
+    Ok(program)
+}
+
+fn text_error(line: usize, message: impl Into<String>) -> IrError {
+    IrError::TextSyntax {
+        line,
+        message: message.into(),
+    }
+}
+
+fn expect_token_count(
+    tokens: &[&str],
+    expected: usize,
+    line: usize,
+    usage: &str,
+) -> Result<(), IrError> {
+    if tokens.len() != expected {
+        return Err(text_error(
+            line,
+            format!(
+                "expected {} token(s) for `{usage}`, found {}",
+                expected,
+                tokens.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_u64(token: &str, line: usize, what: &str) -> Result<u64, IrError> {
+    if token.starts_with('+') || token.starts_with('-') {
+        return Err(text_error(
+            line,
+            format!("invalid {what} `{token}`: sign prefix is not allowed"),
+        ));
+    }
+    token.parse::<u64>().map_err(|_| {
+        text_error(
+            line,
+            format!("invalid {what} `{token}`: expected decimal u64"),
+        )
+    })
+}
+
+fn parse_u32(token: &str, line: usize, what: &str) -> Result<u32, IrError> {
+    if token.starts_with('+') || token.starts_with('-') {
+        return Err(text_error(
+            line,
+            format!("invalid {what} `{token}`: sign prefix is not allowed"),
+        ));
+    }
+    token.parse::<u32>().map_err(|_| {
+        text_error(
+            line,
+            format!("invalid {what} `{token}`: expected decimal u32"),
+        )
+    })
+}
+
+fn parse_usize(token: &str, line: usize, what: &str) -> Result<usize, IrError> {
+    if token.starts_with('+') || token.starts_with('-') {
+        return Err(text_error(
+            line,
+            format!("invalid {what} `{token}`: sign prefix is not allowed"),
+        ));
+    }
+    token.parse::<usize>().map_err(|_| {
+        text_error(
+            line,
+            format!("invalid {what} `{token}`: expected decimal usize"),
+        )
+    })
+}
+
+fn parse_f64(token: &str, line: usize, what: &str) -> Result<f64, IrError> {
+    let value = token.parse::<f64>().map_err(|_| {
+        text_error(
+            line,
+            format!("invalid {what} `{token}`: expected decimal f64"),
+        )
+    })?;
+    if !value.is_finite() {
+        return Err(text_error(
+            line,
+            format!("invalid {what} `{token}`: value must be finite"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_rate(token: &str, line: usize) -> Result<Rational, IrError> {
+    let Some((num_str, den_str)) = token.split_once('/') else {
+        return Err(text_error(
+            line,
+            format!("invalid rate `{token}`: expected <num>/<den>"),
+        ));
+    };
+    if den_str.contains('/') {
+        return Err(text_error(
+            line,
+            format!("invalid rate `{token}`: expected exactly one `/`"),
+        ));
+    }
+    let num = parse_u32(num_str, line, "rate numerator")?;
+    let den = parse_u32(den_str, line, "rate denominator")?;
+    let rate = Rational { num, den };
+    rate.validate().map_err(|_| {
+        text_error(
+            line,
+            format!("invalid rate `{token}`: denominator must be non-zero"),
+        )
+    })?;
+    Ok(rate)
+}
+
+fn parse_size(token: &str, line: usize) -> Result<(u32, u32), IrError> {
+    let Some((width_str, height_str)) = token.split_once('x') else {
+        return Err(text_error(
+            line,
+            format!("invalid size `{token}`: expected <width>x<height>"),
+        ));
+    };
+    if height_str.contains('x') || width_str.contains('X') || height_str.contains('X') {
+        return Err(text_error(
+            line,
+            format!("invalid size `{token}`: expected lowercase `<width>x<height>`"),
+        ));
+    }
+    let width = parse_u32(width_str, line, "width")?;
+    let height = parse_u32(height_str, line, "height")?;
+    Ok((width, height))
+}
+
+fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
+    match tokens[0] {
+        "clear" => {
+            expect_token_count(tokens, 2, line, "clear <#rrggbb>")?;
+            Ok(OpV2::Clear {
+                rgb: parse_rgb(tokens[1], line)?,
+            })
+        }
+        "fill_span" => {
+            expect_token_count(tokens, 4, line, "fill_span <offset> <count> <#rrggbb>")?;
+            Ok(OpV2::FillSpan {
+                offset: parse_usize(tokens[1], line, "fill_span offset")?,
+                count: parse_usize(tokens[2], line, "fill_span count")?,
+                rgb: parse_rgb(tokens[3], line)?,
+            })
+        }
+        "blit_rect" => {
+            expect_token_count(tokens, 6, line, "blit_rect <x> <y> <w> <h> <#rrggbb>")?;
+            Ok(OpV2::BlitRect {
+                x: parse_u32(tokens[1], line, "blit_rect x")?,
+                y: parse_u32(tokens[2], line, "blit_rect y")?,
+                w: parse_u32(tokens[3], line, "blit_rect w")?,
+                h: parse_u32(tokens[4], line, "blit_rect h")?,
+                rgb: parse_rgb(tokens[5], line)?,
+            })
+        }
+        "blit_pixels" => {
+            expect_token_count(
+                tokens,
+                6,
+                line,
+                "blit_pixels <offset> <stride> <w> <h> <hex>",
+            )?;
+            Ok(OpV2::BlitPixels {
+                offset: parse_usize(tokens[1], line, "blit_pixels offset")?,
+                stride: parse_usize(tokens[2], line, "blit_pixels stride")?,
+                w: parse_u32(tokens[3], line, "blit_pixels w")?,
+                h: parse_u32(tokens[4], line, "blit_pixels h")?,
+                pixels: parse_hex_bytes(tokens[5], line)?,
+            })
+        }
+        "set_camera" => {
+            expect_token_count(
+                tokens,
+                13,
+                line,
+                "set_camera <pos xyz> <target xyz> <up xyz> <fov_deg> <near> <far>",
+            )?;
+            let mut values = [0.0_f64; 12];
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = parse_f64(tokens[index + 1], line, "set_camera value")?;
+            }
+            Ok(OpV2::SetCamera(CameraV2 {
+                pos: [values[0], values[1], values[2]],
+                target: [values[3], values[4], values[5]],
+                up: [values[6], values[7], values[8]],
+                fov_deg: values[9],
+                near: values[10],
+                far: values[11],
+            }))
+        }
+        "draw_quad3d" => {
+            expect_token_count(
+                tokens,
+                19,
+                line,
+                "draw_quad3d <4 corners xyz> <texture|none> <#rrggbbaa> <opacity> <blend> <mask|none> <mask_mode>",
+            )?;
+            let mut values = [0.0_f64; 12];
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = parse_f64(tokens[index + 1], line, "draw_quad3d corner")?;
+            }
+            let texture = parse_opt_u32(tokens[13], line, "draw_quad3d texture")?;
+            let tint = parse_rgba(tokens[14], line)?;
+            let opacity = parse_u8(tokens[15], line, "draw_quad3d opacity")?;
+            let blend = BlendMode::parse_token(tokens[16]).ok_or_else(|| {
+                text_error(
+                    line,
+                    format!("unknown draw_quad3d blend mode `{}`", tokens[16]),
+                )
+            })?;
+            let mask = parse_opt_u32(tokens[17], line, "draw_quad3d mask")?;
+            let mask_mode = MaskMode::parse_token(tokens[18]).ok_or_else(|| {
+                text_error(
+                    line,
+                    format!("unknown draw_quad3d mask mode `{}`", tokens[18]),
+                )
+            })?;
+            Ok(OpV2::DrawQuad3D(DrawQuad3DV2 {
+                corners: [
+                    [values[0], values[1], values[2]],
+                    [values[3], values[4], values[5]],
+                    [values[6], values[7], values[8]],
+                    [values[9], values[10], values[11]],
+                ],
+                texture,
+                tint,
+                opacity,
+                blend,
+                mask,
+                mask_mode,
+            }))
+        }
+        "composite_target" => {
+            expect_token_count(
+                tokens,
+                5,
+                line,
+                "composite_target <source> <blend> <opacity> <matte>",
+            )?;
+            let source = parse_u32(tokens[1], line, "composite_target source")?;
+            let blend = BlendMode::parse_token(tokens[2]).ok_or_else(|| {
+                text_error(
+                    line,
+                    format!("unknown composite_target blend mode `{}`", tokens[2]),
+                )
+            })?;
+            let opacity = parse_u8(tokens[3], line, "composite_target opacity")?;
+            let matte = MatteMode::parse_token(tokens[4]).ok_or_else(|| {
+                text_error(
+                    line,
+                    format!("unknown composite_target matte mode `{}`", tokens[4]),
+                )
+            })?;
+            Ok(OpV2::CompositeTarget {
+                source,
+                blend,
+                opacity,
+                matte,
+            })
+        }
+        "push_target" => {
+            expect_token_count(tokens, 1, line, "push_target")?;
+            Ok(OpV2::PushTarget)
+        }
+        "pop_target" => {
+            expect_token_count(tokens, 1, line, "pop_target")?;
+            Ok(OpV2::PopTarget)
+        }
+        other => Err(text_error(line, format!("unknown operation `{other}`"))),
+    }
+}
+
+fn parse_opt_u32(token: &str, line: usize, what: &str) -> Result<Option<u32>, IrError> {
+    if token == "none" {
+        Ok(None)
+    } else {
+        Ok(Some(parse_u32(token, line, what)?))
+    }
+}
+
+fn parse_u8(token: &str, line: usize, what: &str) -> Result<u8, IrError> {
+    if token.starts_with('+') || token.starts_with('-') {
+        return Err(text_error(
+            line,
+            format!("invalid {what} `{token}`: sign prefix is not allowed"),
+        ));
+    }
+    token.parse::<u8>().map_err(|_| {
+        text_error(
+            line,
+            format!("invalid {what} `{token}`: expected decimal u8"),
+        )
+    })
+}
+
+fn parse_rgb(token: &str, line: usize) -> Result<[u8; 3], IrError> {
+    let Some(hex) = token.strip_prefix('#') else {
+        return Err(text_error(
+            line,
+            format!("invalid color `{token}`: expected `#rrggbb`"),
+        ));
+    };
+    if hex.len() != 6 {
+        return Err(text_error(
+            line,
+            format!("invalid color `{token}`: expected exactly 6 hex digits"),
+        ));
+    }
+    if !hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(text_error(
+            line,
+            format!("invalid color `{token}`: only lowercase hex digits are allowed"),
+        ));
+    }
+    let mut rgb = [0_u8; 3];
+    for (index, byte) in rgb.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&hex[start..start + 2], 16)
+            .map_err(|_| text_error(line, format!("invalid color `{token}`: malformed hex")))?;
+    }
+    Ok(rgb)
+}
+
+fn parse_rgba(token: &str, line: usize) -> Result<[u8; 4], IrError> {
+    let Some(hex) = token.strip_prefix('#') else {
+        return Err(text_error(
+            line,
+            format!("invalid color `{token}`: expected `#rrggbbaa`"),
+        ));
+    };
+    if hex.len() != 8 {
+        return Err(text_error(
+            line,
+            format!("invalid color `{token}`: expected exactly 8 hex digits"),
+        ));
+    }
+    if !hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(text_error(
+            line,
+            format!("invalid color `{token}`: only lowercase hex digits are allowed"),
+        ));
+    }
+    let mut rgba = [0_u8; 4];
+    for (index, byte) in rgba.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&hex[start..start + 2], 16)
+            .map_err(|_| text_error(line, format!("invalid color `{token}`: malformed hex")))?;
+    }
+    Ok(rgba)
+}
+
+fn parse_hex_bytes(token: &str, line: usize) -> Result<Vec<u8>, IrError> {
+    if token.len() % 2 != 0 {
+        return Err(text_error(
+            line,
+            format!(
+                "invalid hex byte string: expected an even number of digits, found {}",
+                token.len()
+            ),
+        ));
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(text_error(
+            line,
+            "invalid hex byte string: only lowercase hex digits are allowed",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(token.len() / 2);
+    for pair in token.as_bytes().chunks_exact(2) {
+        let pair_str =
+            std::str::from_utf8(pair).map_err(|_| text_error(line, "invalid hex byte string"))?;
+        let byte = u8::from_str_radix(pair_str, 16)
+            .map_err(|_| text_error(line, format!("invalid hex byte `{pair_str}`")))?;
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
+fn format_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn format_rgba(rgba: [u8; 4]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}{:02x}",
+        rgba[0], rgba[1], rgba[2], rgba[3]
+    )
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn write_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_f64(out: &mut Vec<u8>, value: f64) {
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
+}
+
+fn write_opt_u32(out: &mut Vec<u8>, value: Option<u32>) {
+    match value {
+        Some(id) => {
+            out.push(1);
+            write_u32(out, id);
+        }
+        None => out.push(0),
+    }
+}
+
+fn usize_to_u64(value: usize, context: &'static str) -> Result<u64, IrError> {
+    u64::try_from(value).map_err(|_| IrError::UsizeTooLarge { context })
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn len3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], IrError> {
+        let end = self.pos.checked_add(len).ok_or(IrError::UnexpectedEof {
+            context: "field length",
+            offset: self.pos,
+        })?;
+        if end > self.bytes.len() {
+            return Err(IrError::UnexpectedEof {
+                context: "field",
+                offset: self.pos,
+            });
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self, context: &'static str) -> Result<[u8; N], IrError> {
+        let start = self.pos;
+        let slice = self.read_bytes(N).map_err(|_| IrError::UnexpectedEof {
+            context,
+            offset: start,
+        })?;
+        let mut array = [0_u8; N];
+        array.copy_from_slice(slice);
+        Ok(array)
+    }
+
+    fn read_u8(&mut self, context: &'static str) -> Result<u8, IrError> {
+        Ok(self.read_array::<1>(context)?[0])
+    }
+
+    fn read_u16(&mut self, context: &'static str) -> Result<u16, IrError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>(context)?))
+    }
+
+    fn read_u32(&mut self, context: &'static str) -> Result<u32, IrError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>(context)?))
+    }
+
+    fn read_u64(&mut self, context: &'static str) -> Result<u64, IrError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>(context)?))
+    }
+
+    fn read_usize(&mut self, context: &'static str) -> Result<usize, IrError> {
+        let value = self.read_u64(context)?;
+        usize::try_from(value).map_err(|_| IrError::IntegerOutOfRange { value, context })
+    }
+
+    fn read_f64(&mut self, context: &'static str) -> Result<f64, IrError> {
+        let bits = self.read_u64(context)?;
+        Ok(f64::from_bits(bits))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(width: u32, height: u32) -> FrameHeader {
+        FrameHeader {
+            width,
+            height,
+            frame_index: 7,
+            rate: Rational { num: 24, den: 1 },
+        }
+    }
+
+    fn camera() -> CameraV2 {
+        CameraV2 {
+            pos: [0.0, 0.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 60.0,
+            near: 0.1,
+            far: 100.0,
+        }
+    }
+
+    fn sample_program() -> ProgramV2 {
+        ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::Clear { rgb: [10, 20, 30] },
+                OpV2::FillSpan {
+                    offset: 0,
+                    count: 4,
+                    rgb: [1, 2, 3],
+                },
+                OpV2::BlitRect {
+                    x: 1,
+                    y: 1,
+                    w: 2,
+                    h: 2,
+                    rgb: [200, 100, 50],
+                },
+                OpV2::BlitPixels {
+                    offset: 0,
+                    stride: 8,
+                    w: 2,
+                    h: 2,
+                    pixels: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+                },
+                OpV2::SetCamera(camera()),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-1.0, 1.0, 0.0],
+                        [1.0, 1.0, 0.0],
+                        [1.0, -1.0, 0.0],
+                        [-1.0, -1.0, 0.0],
+                    ],
+                    texture: Some(0),
+                    tint: [255, 128, 64, 200],
+                    opacity: 128,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                }),
+                OpV2::PushTarget,
+                OpV2::PopTarget,
+                OpV2::CompositeTarget {
+                    source: 1,
+                    blend: BlendMode::Multiply,
+                    opacity: 200,
+                    matte: MatteMode::Luminance,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn round_trip_preserves_program() -> Result<(), IrError> {
+        let program = sample_program();
+        let bytes = encode_rbc_v2(&program)?;
+        assert_eq!(decode_rbc_v2(&bytes)?, program);
+        Ok(())
+    }
+
+    #[test]
+    fn encoding_is_deterministic() -> Result<(), IrError> {
+        let program = sample_program();
+        assert_eq!(encode_rbc_v2(&program)?, encode_rbc_v2(&program)?);
+        Ok(())
+    }
+
+    #[test]
+    fn header_layout_is_fixed_little_endian() -> Result<(), IrError> {
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 0x0403_0201,
+                height: 0x0807_0605,
+                frame_index: 0x100f_0e0d_0c0b_0a09,
+                rate: Rational {
+                    num: 0x1413_1211,
+                    den: 0x1817_1615,
+                },
+            },
+            ops: vec![],
+        };
+        let bytes = encode_rbc_v2(&program)?;
+        assert_eq!(&bytes[0..4], b"RBV2");
+        assert_eq!(&bytes[4..6], &2_u16.to_le_bytes());
+        assert_eq!(&bytes[6..10], &0x0403_0201_u32.to_le_bytes());
+        assert_eq!(&bytes[10..14], &0x0807_0605_u32.to_le_bytes());
+        assert_eq!(&bytes[14..22], &0x100f_0e0d_0c0b_0a09_u64.to_le_bytes());
+        assert_eq!(&bytes[22..26], &0x1413_1211_u32.to_le_bytes());
+        assert_eq!(&bytes[26..30], &0x1817_1615_u32.to_le_bytes());
+        assert_eq!(&bytes[30..34], &0_u32.to_le_bytes());
+        assert_eq!(bytes.len(), V2_HEADER_LEN);
+        Ok(())
+    }
+
+    #[test]
+    fn text_round_trip_is_byte_exact() -> Result<(), IrError> {
+        let program = sample_program();
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        let text = disasm_v2(&decoded);
+        let assembled = asm_v2(&text)?;
+        let reencoded = encode_rbc_v2(&assembled)?;
+        assert_eq!(reencoded, bytes);
+        assert_eq!(assembled, program);
+        Ok(())
+    }
+
+    #[test]
+    fn disasm_asm_disasm_is_stable() -> Result<(), IrError> {
+        let program = sample_program();
+        let once = disasm_v2(&program);
+        let twice = disasm_v2(&asm_v2(&once)?);
+        assert_eq!(once, twice);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_bad_magic() -> Result<(), IrError> {
+        let mut bytes = encode_rbc_v2(&sample_program())?;
+        bytes[0] = b'X';
+        assert_eq!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::BadV2Magic { found: *b"XBV2" })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_unsupported_version() -> Result<(), IrError> {
+        let mut bytes = encode_rbc_v2(&sample_program())?;
+        bytes[4..6].copy_from_slice(&3_u16.to_le_bytes());
+        assert_eq!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::UnsupportedV2Version { found: 3 })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_truncation_at_every_byte() -> Result<(), IrError> {
+        let bytes = encode_rbc_v2(&sample_program())?;
+        for len in 0..bytes.len() {
+            assert!(
+                decode_rbc_v2(&bytes[..len]).is_err(),
+                "truncation at {len} bytes must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes() -> Result<(), IrError> {
+        let mut bytes = encode_rbc_v2(&sample_program())?;
+        let full_len = bytes.len();
+        bytes.push(0);
+        assert_eq!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::TrailingBytes {
+                offset: full_len,
+                count: 1
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_unknown_opcode() -> Result<(), IrError> {
+        let mut bytes = encode_rbc_v2(&sample_program())?;
+        bytes[V2_HEADER_LEN] = 0x7f;
+        assert_eq!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::UnknownOpcode {
+                tag: 0x7f,
+                offset: V2_HEADER_LEN
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_op_count_exceeding_input() -> Result<(), IrError> {
+        let mut bytes = encode_rbc_v2(&sample_program())?;
+        bytes[30..34].copy_from_slice(&1_000_000_u32.to_le_bytes());
+        assert!(matches!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::UnexpectedEof {
+                context: "op_count exceeds remaining input",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rejects_invalid_camera() {
+        let mut program = sample_program();
+        program.ops = vec![OpV2::SetCamera(CameraV2 {
+            fov_deg: 0.0,
+            ..camera()
+        })];
+        assert!(matches!(
+            encode_rbc_v2(&program),
+            Err(IrError::InvalidCameraV2 { .. })
+        ));
+
+        let mut nan_fov = sample_program();
+        nan_fov.ops = vec![OpV2::SetCamera(CameraV2 {
+            fov_deg: f64::NAN,
+            ..camera()
+        })];
+        assert!(matches!(
+            encode_rbc_v2(&nan_fov),
+            Err(IrError::InvalidCameraV2 { .. })
+        ));
+
+        let mut bad_near = sample_program();
+        bad_near.ops = vec![OpV2::SetCamera(CameraV2 {
+            near: 0.0,
+            ..camera()
+        })];
+        assert!(matches!(
+            encode_rbc_v2(&bad_near),
+            Err(IrError::InvalidCameraV2 { .. })
+        ));
+
+        let mut bad_far = sample_program();
+        bad_far.ops = vec![OpV2::SetCamera(CameraV2 {
+            far: 0.05,
+            ..camera()
+        })];
+        assert!(matches!(
+            encode_rbc_v2(&bad_far),
+            Err(IrError::InvalidCameraV2 { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_non_finite_camera_and_corner() -> Result<(), IrError> {
+        let camera_program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::SetCamera(camera())],
+        };
+        let mut bytes = encode_rbc_v2(&camera_program)?;
+        assert_eq!(bytes[V2_HEADER_LEN], OPCODE_V2_SET_CAMERA);
+        bytes[V2_HEADER_LEN + 1..V2_HEADER_LEN + 9]
+            .copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        assert!(matches!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::InvalidCameraV2 { .. })
+        ));
+
+        let quad_program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetCamera(camera()),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-1.0, 1.0, 0.0],
+                        [1.0, 1.0, 0.0],
+                        [1.0, -1.0, 0.0],
+                        [-1.0, -1.0, 0.0],
+                    ],
+                    texture: None,
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                }),
+            ],
+        };
+        let mut bytes = encode_rbc_v2(&quad_program)?;
+        let quad_offset = bytes
+            .windows(1)
+            .position(|window| window == [OPCODE_V2_DRAW_QUAD3D])
+            .ok_or(IrError::UnknownOpcode {
+                tag: OPCODE_V2_DRAW_QUAD3D,
+                offset: 0,
+            })?;
+        bytes[quad_offset + 1..quad_offset + 9]
+            .copy_from_slice(&f64::INFINITY.to_bits().to_le_bytes());
+        assert!(matches!(
+            decode_rbc_v2(&bytes),
+            Err(IrError::InvalidOpV2 { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn asm_rejects_malformed_text() {
+        for text in [
+            "rastr-ir 0\nframe 0\nrate 1/1\nsize 1x1\n",
+            "rastr-ir 2\nframe 0\nrate 1/1\nsize 1x1\nbogus\n",
+            "rastr-ir 2\nframe 0\nrate 1/1\nsize 1x1\nset_camera 0 0 0 0 0 0 0 0 0 nan 0.1 100\n",
+            "rastr-ir 2\nframe 0\nrate 1/1\nsize 1x1\ndraw_quad3d 0 0 0 1 0 0 1 1 0 0 1 0 none #ffffffff 255 src_over none alpha extra\n",
+        ] {
+            assert!(asm_v2(text).is_err(), "expected error for:\n{text}");
+        }
+    }
+
+    #[test]
+    fn resource_pool_validates_and_hashes_content() -> Result<(), IrError> {
+        let texture = TextureV2::new(
+            0,
+            1,
+            1,
+            PixelFormat::Rgba8Unorm,
+            ColorSpace::Srgb,
+            vec![1, 2, 3, 4],
+        )?;
+        let pool = ResourcePoolV2 {
+            textures: vec![texture],
+            ..ResourcePoolV2::default()
+        };
+        pool.validate()?;
+        assert_eq!(pool.texture(0).map(|t| t.width), Some(1));
+        assert_eq!(pool.texture(1), None);
+        Ok(())
+    }
+}

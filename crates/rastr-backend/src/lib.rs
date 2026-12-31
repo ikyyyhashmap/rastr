@@ -14,6 +14,10 @@
 use rastr_ir::{FrameHeader, FrameProgram, IrError, Op, decode_rbc};
 use thiserror::Error;
 
+mod v2;
+
+pub use v2::{execute_frame_v2, execute_rbc_v2};
+
 /// Errors produced by the pixel executor.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BackendError {
@@ -32,6 +36,52 @@ pub enum BackendError {
         op_index: usize,
         /// Human-readable operation description.
         op: &'static str,
+    },
+    /// The v0.2 framebuffer byte size overflowed `usize`.
+    #[error("framebuffer size overflow for {width}x{height} RGBA frame")]
+    FramebufferOverflow {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
+    },
+    /// A `DrawQuad3D` instruction appeared before any `SetCamera`.
+    #[error("op {op_index}: draw_quad3d requires a prior set_camera")]
+    MissingCamera {
+        /// Index of the offending operation.
+        op_index: usize,
+    },
+    /// A v0.2 instruction is not implemented by the CPU slice executor.
+    #[error("op {op_index}: v0.2 operation `{op}` is not supported by the CPU executor")]
+    UnsupportedV2Op {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Human-readable operation name.
+        op: &'static str,
+    },
+    /// A v0.2 draw references a texture id absent from the resource pool.
+    #[error("op {op_index}: unknown texture id {texture_id}")]
+    UnknownTexture {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Missing texture slot id.
+        texture_id: u32,
+    },
+    /// A v0.2 draw uses a blend mode not implemented by the CPU slice.
+    #[error("op {op_index}: blend mode `{mode}` is not supported by the CPU executor")]
+    UnsupportedBlendMode {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Blend mode token.
+        mode: &'static str,
+    },
+    /// A v0.2 draw references a texture format the CPU slice cannot sample.
+    #[error("op {op_index}: texture {texture_id} uses an unsupported pixel format")]
+    UnsupportedTextureFormat {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Texture slot id.
+        texture_id: u32,
     },
 }
 
