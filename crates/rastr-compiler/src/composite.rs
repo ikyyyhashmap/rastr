@@ -1341,6 +1341,52 @@ impl Canvas {
         }
     }
 
+    /// Blends a deterministic radial-falloff soft sprite (bokeh orb) centered
+    /// at `center` with `radius` pixels, using source-over normal blending.
+    ///
+    /// The alpha profile is `opacity * (1 - r^2 / radius^2)^2`, zero at the
+    /// bounding circle edge and peak `opacity` at the center. Pixels are
+    /// processed in deterministic row-major order with the crate's `f64` math.
+    pub fn blend_soft_sprite(&mut self, center: [f64; 2], radius: f64, rgb: Rgb, opacity: f64) {
+        if !radius.is_finite() || radius <= 0.0 || !opacity.is_finite() || opacity <= 0.0 {
+            return;
+        }
+        let x0 = (center[0] - radius).floor().max(0.0) as i64;
+        let y0 = (center[1] - radius).floor().max(0.0) as i64;
+        let x1 = (center[0] + radius).ceil().min(self.width as f64) as i64;
+        let y1 = (center[1] + radius).ceil().min(self.height as f64) as i64;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let color = [
+            f64::from(rgb.0[0]) / 255.0,
+            f64::from(rgb.0[1]) / 255.0,
+            f64::from(rgb.0[2]) / 255.0,
+        ];
+        let radius_sq = radius * radius;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dx = px as f64 + 0.5 - center[0];
+                let dy = py as f64 + 0.5 - center[1];
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq >= radius_sq {
+                    continue;
+                }
+                let t = 1.0 - dist_sq / radius_sq;
+                let alpha = (opacity * t * t).clamp(0.0, 1.0);
+                if alpha <= 1e-12 {
+                    continue;
+                }
+                let index = py as usize * self.width + px as usize;
+                for channel in 0..3 {
+                    self.pixels[index][channel] = (self.pixels[index][channel] * (1.0 - alpha)
+                        + color[channel] * alpha)
+                        .clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+
     /// Composites a premultiplied RGBA layer over this canvas.
     pub fn composite_layer(&mut self, layer: &LayerBuffer, blend: BlendMode) {
         let canvas_w = self.width as i64;

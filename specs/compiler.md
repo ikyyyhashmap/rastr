@@ -44,10 +44,13 @@ to validated Layer 0 `FrameProgram`s (`Clear`, `FillSpan`, `BlitRect`,
   drag? }` integrates the element from its evaluated start position, bouncing
   against canvas bounds (`restitution` in `0..=1`, `drag >= 0`).
 - `simulation: { type: particle_emitter, seed, spawn_rate, lifetime, pos?,
-  spread, speed, gravity, dim?, fill_over_life?, restitution? }` uses
+  spread, speed, gravity, dim?, fill_over_life?, restitution?, pre_roll?,
+  soft? }` uses
   SplitMix64 seeded only by `seed`; particle colors interpolate through
   `fill_over_life` stops (`#rrggbb`); particles bounce against canvas bounds.
-  Same seed + YAML produces byte-identical trajectories.
+  Same seed + YAML produces byte-identical trajectories. `soft: true` renders
+  each particle with a deterministic radial-falloff bokeh sprite instead of a
+  hard rect (default `false`, existing outputs unchanged).
 
 ## Compositing, shapes, masks, and effects (`composite`, `effects`)
 
@@ -197,6 +200,12 @@ camera3d:
   keyframes, transforms, masks/effects) is evaluated at deterministic
   `t_k = frame + (phase_deg + (k + 0.5)/samples * angle_deg)/360` sub-frame
   times and accumulated in linear HDR, divided by `samples`.
+- **Adaptive shutter sampling:** stateless per frame, the compiler estimates
+  max projected screen displacement of active elements + camera across the
+  shutter interval. `<= 0.25 px` uses one center sample (bit-identical to
+  `samples: 1`); larger motion scales in powers of two with target step
+  `<= 0.5 px` up to configured `samples`; non-finite motion (element/particle
+  state appearing or disappearing inside the window) uses full `samples`.
 - **Thin-lens DOF:** per-pixel CoC from the linear view-space Z-buffer:
   `CoC_mm = |z - d| / z * f^2 / (N * (d - f))`, converted to pixels via
   `width / sensor_width_mm`, clamped to `max_coc_px`; a deterministic
@@ -212,7 +221,7 @@ camera3d:
 - Physical `shutter.samples > 1` conflicts explicitly with global
   `post_effects` `motion_blur`, and `lens` conflicts with legacy `dof`.
 - `plan_summary` prints `camera_optics` exposure/tone_map plus `shutter`,
-  `lens`, and `bloom` lines when active.
+  `shutter_adaptive`, `lens`, and `bloom` lines when active.
 - Resampling / sub-range rendering: `compile_scene_at_times(scene, times,
   fps)` evaluates full keyframe tracks at exact continuous times without
   slicing/clamping outer keys. `tools/convert_keyflow.py

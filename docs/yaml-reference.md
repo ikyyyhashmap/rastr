@@ -404,6 +404,9 @@ simulation:
   Non-integer or negative values are rejected.
 - If the element omits `fill`, the first `fill_over_life` stop is used as the
   element fill.
+- `soft` (bool, default `false`): render each particle as a deterministic
+  radial-falloff soft sprite (`alpha = (1 - r^2/R^2)^2`) instead of an opaque
+  hard rectangle, giving glowing bokeh-like orbs on the fast 2D particle path.
 - **Rendering constraint:** particle clouds currently require the fast path:
   plain rect shape (`corner_radius == 0`), normal blend, constant opacity 1,
   constant rotation 0, skew 0, scale `[1, 1]`, anchor `[0, 0]`, no mask, no-op
@@ -651,7 +654,7 @@ elements:
       scale: [1, 1, 1]
 ```
 
-- `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
+- `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur; `shutter: {angle_deg, phase_deg, samples}` enables linear-HDR temporal shutter integration with stateless adaptive sample counts (static frames `<= 0.25 px` use one center sample bit-identical to `samples: 1`, larger motion scales in powers of two up to `samples` with target step `<= 0.5 px`); `lens`, `bloom`, `exposure_ev`, and `tone_map` enable the physical camera path. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
 - **Unified 3D layers:** Any element with `is_3d: true` (or nonzero `z`/`rotate_x`/`rotate_y`/`rotate_z`) or any scene with `camera3d` renders through the shared 3D world: 2D layers become perspective-correct textured quads rasterized into the same deterministic `f64` Z-buffer as `.obj` meshes, with full 3D parent hierarchies, opaque geometry first, then back-to-front depth-sorted alpha-blended quads. Pure 2D scenes (no 3D flags/camera) keep the fast 2D path byte-for-byte.
 - `lights`: each has `type: directional | point | ambient`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the 3D renderer uses full ambient white.
 - `fog`: linear depth fog on camera distance between `near` and `far` with `0 <= near < far`; blends model pixels toward `color`.

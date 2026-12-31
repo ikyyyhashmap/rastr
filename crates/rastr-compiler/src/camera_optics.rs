@@ -783,6 +783,43 @@ pub fn shutter_sample_times(frame: f64, shutter: &NormalizedShutter) -> Vec<f64>
     times
 }
 
+/// Screen-space motion threshold below which adaptive shutter sampling uses a
+/// single center-frame sample (pixels across the shutter interval).
+pub const ADAPTIVE_SHUTTER_STATIC_PX: f64 = 0.25;
+
+/// Target maximum projected displacement per sub-frame sample (pixels).
+pub const ADAPTIVE_SHUTTER_STEP_PX: f64 = 0.5;
+
+/// Chooses a deterministic, stateless sample count for the configured shutter.
+///
+/// `max_displacement_px` is the maximum projected screen-space displacement of
+/// any active element or the camera across the shutter open interval. When the
+/// displacement is at or below [`ADAPTIVE_SHUTTER_STATIC_PX`], one center-frame
+/// sample is used (bit-identical to `samples: 1`). Otherwise the count scales
+/// up in powers of two until each sub-frame step is at most
+/// [`ADAPTIVE_SHUTTER_STEP_PX`], capped at `configured_samples`. Non-finite
+/// displacement (for example, an element appearing/disappearing inside the
+/// shutter window) always uses the full configured sample count.
+#[must_use]
+pub fn adaptive_shutter_sample_count(configured_samples: u32, max_displacement_px: f64) -> u32 {
+    if configured_samples <= 1 {
+        return 1;
+    }
+    if !max_displacement_px.is_finite() {
+        return configured_samples;
+    }
+    if max_displacement_px <= ADAPTIVE_SHUTTER_STATIC_PX {
+        return 1;
+    }
+    let mut count = 2_u32.min(configured_samples);
+    while count < configured_samples
+        && f64::from(count) * ADAPTIVE_SHUTTER_STEP_PX < max_displacement_px
+    {
+        count = count.saturating_mul(2).min(configured_samples);
+    }
+    count.max(2).min(configured_samples)
+}
+
 /// Thin-lens circle of confusion in millimetres (magnitude).
 ///
 /// Implements `CoC_mm = |z - d| / z * (f^2 / (N * (d - f)))` where `f` is
@@ -1335,6 +1372,34 @@ mod tests {
             focus_mode: FocusMode::Manual,
             focus_target_id: None,
             af_smoothing: 0.0,
+        }
+    }
+
+    #[test]
+    fn adaptive_shutter_sample_count_scales_deterministically() {
+        for (configured, displacement, expected) in [
+            (1_u32, 0.0_f64, 1_u32),
+            (1, 100.0, 1),
+            (8, 0.0, 1),
+            (8, 0.25, 1),
+            (8, 0.26, 2),
+            (8, 0.5, 2),
+            (8, 1.0, 2),
+            (8, 1.01, 4),
+            (8, 2.0, 4),
+            (8, 2.01, 8),
+            (8, 100.0, 8),
+            (8, f64::INFINITY, 8),
+            (8, f64::NAN, 8),
+            (4, 2.01, 4),
+            (2, 100.0, 2),
+            (32, 8.1, 32),
+        ] {
+            assert_eq!(
+                adaptive_shutter_sample_count(configured, displacement),
+                expected,
+                "configured={configured} displacement={displacement}"
+            );
         }
     }
 

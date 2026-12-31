@@ -15,8 +15,12 @@ use rastr_ir::{FrameHeader, FrameProgram, IrError, Op, decode_rbc};
 use thiserror::Error;
 
 mod v2;
+#[cfg(feature = "gpu")]
+mod v2_gpu;
 
 pub use v2::{execute_frame_v2, execute_rbc_v2};
+#[cfg(feature = "gpu")]
+pub use v2_gpu::{execute_frame_v2_gpu, probe_gpu_adapter};
 
 /// Errors produced by the pixel executor.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -83,6 +87,10 @@ pub enum BackendError {
         /// Texture slot id.
         texture_id: u32,
     },
+    /// The optional wgpu GPU backend could not be initialized or executed.
+    #[cfg(feature = "gpu")]
+    #[error("gpu backend error: {0}")]
+    Gpu(String),
 }
 
 /// Executes a validated [`FrameProgram`] into a packed RGB framebuffer.

@@ -40,8 +40,9 @@ pub use assets::{
     render_image, render_svg_path, video_source_frame,
 };
 pub use camera_optics::{
-    BloomSpec, FocusMode, HdrBuffer, LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter,
-    ShutterSpec, ToneMap, aces_filmic_channel, agx_rgb, apply_bloom_hdr, apply_dof_hdr,
+    ADAPTIVE_SHUTTER_STATIC_PX, ADAPTIVE_SHUTTER_STEP_PX, BloomSpec, FocusMode, HdrBuffer,
+    LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter, ShutterSpec, ToneMap,
+    aces_filmic_channel, adaptive_shutter_sample_count, agx_rgb, apply_bloom_hdr, apply_dof_hdr,
     autofocus_center_depth, coc_mm_to_pixels, display_rgba_to_hdr, exposure_multiplier,
     finalize_hdr_to_srgb, linear_rgb_to_srgb, linear_to_srgb, reinhard_channel,
     shutter_sample_times, srgb_rgb_to_linear, srgb_to_linear, thin_lens_coc_mm, thin_lens_coc_px,
@@ -62,7 +63,7 @@ pub use lower::{
     compile_scene, compile_scene_at_times, compile_scene_frame, compile_scene_frames,
     compile_scene_streaming, compile_scene_to_frames, compile_scene_to_rbc,
     compile_scene_to_rbc_with_jobs, compile_scene_with_base_dir, compile_yaml, compile_yaml_to_rbc,
-    compile_yaml_with_base_dir, lower_frame, plan_summary,
+    compile_yaml_with_base_dir, lower_frame, plan_summary, shutter_adaptive_sample_count,
 };
 pub use precomp::flatten_compositions;
 pub use scene3d::{

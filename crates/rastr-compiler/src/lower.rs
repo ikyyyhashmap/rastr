@@ -527,12 +527,35 @@ fn render_base(
         message: "canvas height does not fit usize".to_string(),
     })?;
     if scene_uses_3d(scene, expanded) {
-        let rendered = if scene
-            .camera3d
-            .as_ref()
-            .is_some_and(|camera| camera.uses_physical_optics())
-        {
-            render_3d_physical(scene, expanded, baked, time, assets, width, height)?
+        let camera = scene.camera3d.as_ref();
+        let uses_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
+        let adaptive_samples = if uses_physical {
+            match camera.and_then(|camera| camera.shutter) {
+                Some(shutter) => adaptive_shutter_samples_for_frame(
+                    scene, expanded, baked, time, width, height, shutter,
+                )?,
+                None => 1,
+            }
+        } else {
+            1
+        };
+        let only_shutter_optics = camera.is_some_and(|camera| {
+            camera.exposure_ev.abs() <= 1.0e-12
+                && camera.tone_map == crate::camera_optics::ToneMap::None
+                && camera.lens.is_none()
+                && camera.bloom.is_none()
+        });
+        let rendered = if uses_physical && !(only_shutter_optics && adaptive_samples == 1) {
+            render_3d_physical(
+                scene,
+                expanded,
+                baked,
+                time,
+                assets,
+                width,
+                height,
+                adaptive_samples,
+            )?
         } else {
             let simulated = evaluate_scene_simulated(expanded, time, baked)?;
             render_base_3d(scene, expanded, &simulated, time, assets, width, height)?
@@ -659,8 +682,60 @@ fn render_base(
                 )?;
                 continue;
             }
+            let soft = matches!(
+                meta.simulation,
+                Some(NormalizedSimulation::ParticleEmitter(ref emitter)) if emitter.soft
+            );
             for (particle_index, particle) in particles.iter().enumerate() {
                 let id = format!("{}[{particle_index}]", resolved.id);
+                if soft {
+                    let center = [
+                        particle.pos[0] + particle.dim[0] * 0.5,
+                        particle.pos[1] + particle.dim[1] * 0.5,
+                    ];
+                    let radius = (particle.dim[0].min(particle.dim[1]) * 0.5).max(0.5);
+                    let bbox = clip_fast_rect(
+                        &id,
+                        particle.pos[0],
+                        particle.pos[1],
+                        particle.dim[0],
+                        particle.dim[1],
+                        scene.width,
+                        scene.height,
+                    )?;
+                    canvas.blend_soft_sprite(center, radius, particle.rgb, 1.0);
+                    if collect_ops && let Some((x, y, w, h)) = bbox {
+                        let bytes = canvas.region_rgb_bytes(
+                            i64::from(x),
+                            i64::from(y),
+                            usize::try_from(w)
+                                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?,
+                            usize::try_from(h)
+                                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?,
+                        );
+                        canvas.quantize_region_from_bytes(
+                            i64::from(x),
+                            i64::from(y),
+                            usize::try_from(w)
+                                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?,
+                            usize::try_from(h)
+                                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?,
+                            &bytes,
+                        );
+                        ops.push(Op::BlitPixels {
+                            offset: usize::try_from(y)
+                                .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?
+                                * width
+                                + usize::try_from(x)
+                                    .map_err(|_| CompileError::ClipGeometry { id: id.clone() })?,
+                            stride: width,
+                            w,
+                            h,
+                            pixels: bytes,
+                        });
+                    }
+                    continue;
+                }
                 if let Some((x, y, w, h)) = clip_fast_rect(
                     &id,
                     particle.pos[0],
@@ -1395,8 +1470,30 @@ fn composite_fast_particles(
         else {
             continue;
         };
+        let soft = matches!(
+            element.simulation,
+            Some(NormalizedSimulation::ParticleEmitter(ref emitter)) if emitter.soft
+        );
         for (particle_index, particle) in particles.iter().enumerate() {
             let id = format!("{}[{particle_index}]", element.id);
+            if soft {
+                let center = [
+                    particle.pos[0] + particle.dim[0] * 0.5,
+                    particle.pos[1] + particle.dim[1] * 0.5,
+                ];
+                let radius = (particle.dim[0].min(particle.dim[1]) * 0.5).max(0.5);
+                let _ = clip_fast_rect(
+                    &id,
+                    particle.pos[0],
+                    particle.pos[1],
+                    particle.dim[0],
+                    particle.dim[1],
+                    scene.width,
+                    scene.height,
+                )?;
+                canvas.blend_soft_sprite(center, radius, particle.rgb, 1.0);
+                continue;
+            }
             if let Some((x, y, w, h)) = clip_fast_rect(
                 &id,
                 particle.pos[0],
@@ -1590,8 +1687,59 @@ fn build_3d_objects(
     Ok((quads, meshes))
 }
 
+/// Computes the deterministic, stateless adaptive shutter sample count for one
+/// frame from the maximum projected screen displacement across the configured
+/// shutter open interval.
+fn adaptive_shutter_samples_for_frame(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    baked: &BakedSimulation,
+    time: f64,
+    width: usize,
+    height: usize,
+    shutter: crate::camera_optics::NormalizedShutter,
+) -> Result<u32, CompileError> {
+    if shutter.samples <= 1 {
+        return Ok(1);
+    }
+    let start_time = time + shutter.phase_deg / 360.0;
+    let end_time = time + (shutter.phase_deg + shutter.angle_deg) / 360.0;
+    let max_displacement = crate::layers3d::max_projected_screen_displacement(
+        scene, expanded, baked, start_time, end_time, width, height,
+    )?;
+    Ok(crate::camera_optics::adaptive_shutter_sample_count(
+        shutter.samples,
+        max_displacement,
+    ))
+}
+
+/// Returns the deterministic adaptive shutter sample count for one frame time.
+///
+/// This is a pure stateless query over a scene's current camera shutter and
+/// active element/camera motion; it does not render pixels or retain state.
+pub fn shutter_adaptive_sample_count(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    baked: &BakedSimulation,
+    time: f64,
+) -> Result<u32, CompileError> {
+    let width = usize::try_from(scene.width).map_err(|_| CompileError::InvalidGeometry {
+        id: "<scene>".to_string(),
+        message: "canvas width does not fit usize".to_string(),
+    })?;
+    let height = usize::try_from(scene.height).map_err(|_| CompileError::InvalidGeometry {
+        id: "<scene>".to_string(),
+        message: "canvas height does not fit usize".to_string(),
+    })?;
+    let Some(shutter) = scene.camera3d.as_ref().and_then(|camera| camera.shutter) else {
+        return Ok(1);
+    };
+    adaptive_shutter_samples_for_frame(scene, expanded, baked, time, width, height, shutter)
+}
+
 /// Physical camera path: temporal shutter integration in linear HDR, lens DOF,
 /// exposure, optical bloom, filmic tone mapping, and sRGB encoding.
+#[allow(clippy::too_many_arguments)]
 fn render_3d_physical(
     scene: &NormalizedScene,
     expanded: &[ExpandedElement],
@@ -1600,6 +1748,7 @@ fn render_3d_physical(
     assets: &mut CompileAssets,
     width: usize,
     height: usize,
+    adaptive_samples: u32,
 ) -> Result<Canvas, CompileError> {
     let camera = scene
         .camera3d
@@ -1609,6 +1758,10 @@ fn render_3d_physical(
             message: "physical camera path requires camera3d".to_string(),
         })?;
     let shutter = camera.shutter.unwrap_or_default();
+    let shutter = crate::camera_optics::NormalizedShutter {
+        samples: adaptive_samples.max(1),
+        ..shutter
+    };
     let samples = shutter_sample_times(time, &shutter);
     if samples.is_empty() {
         return Err(CompileError::InvalidGeometry {
@@ -1974,6 +2127,11 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
                 out.push_str(&format!(
                     "  shutter angle_deg {:.4} phase_deg {:.4} samples {}\n",
                     shutter.angle_deg, shutter.phase_deg, shutter.samples
+                ));
+                out.push_str(&format!(
+                    "  shutter_adaptive static_px {:.4} step_px {:.4}\n",
+                    crate::camera_optics::ADAPTIVE_SHUTTER_STATIC_PX,
+                    crate::camera_optics::ADAPTIVE_SHUTTER_STEP_PX
                 ));
             }
             if let Some(lens) = &camera.lens {
@@ -2846,6 +3004,154 @@ elements:
     }
 
     #[test]
+    fn soft_particle_emitter_renders_deterministically_and_differs_from_hard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = |soft: bool| -> String {
+            format!(
+                "\
+canvas:
+  width: 48
+  height: 48
+  fps: 30/1
+  frames: 2
+  background: \"#000000\"
+elements:
+  - id: sparks
+    range: [0, 2]
+    pos: [0, 0]
+    dim: [8, 8]
+    shape: rect
+    fill: \"#a0a0a0\"
+    simulation:
+      type: particle_emitter
+      seed: 7
+      spawn_rate: 2
+      lifetime: 4
+      pos: [24, 40]
+      spread: 70
+      speed: 120
+      gravity: [0, 180]
+      dim: [8, 8]
+      fill_over_life: [\"#a0a0a0\"]
+      restitution: 0.0
+      soft: {soft}
+"
+            )
+        };
+        let hard_scene = compile_scene(&yaml(false))?;
+        let soft_scene = compile_scene(&yaml(true))?;
+        let hard_a = compile_scene_to_frames(&hard_scene)?;
+        let soft_a = compile_scene_to_frames(&soft_scene)?;
+        let soft_b = compile_scene_to_frames(&soft_scene)?;
+        assert_eq!(soft_a, soft_b, "soft particle render must be deterministic");
+        assert_ne!(hard_a, soft_a, "soft mode must change particle pixels");
+        let rgb = execute_rbc(&encode_rbc(&soft_a[1])?)?.1;
+        assert!(rgb.iter().any(|&value| value > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_shutter_static_matches_samples_one_and_fast_uses_all()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let static_yaml = |samples: u32| -> String {
+            format!(
+                "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 3
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+  shutter: {{angle_deg: 180, phase_deg: -90, samples: {samples}}}
+elements:
+  - id: card
+    range: [0, 3]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: \"#ff8800\"
+    z: 0.5
+"
+            )
+        };
+        let static_one = compile_scene(&static_yaml(1))?;
+        let static_eight = compile_scene(&static_yaml(8))?;
+        let one_frames = compile_scene_to_frames(&static_one)?;
+        let eight_frames = compile_scene_to_frames(&static_eight)?;
+        assert_eq!(
+            execute_rbc(&encode_rbc(&one_frames[1])?)?.1,
+            execute_rbc(&encode_rbc(&eight_frames[1])?)?.1,
+            "static adaptive shutter must match samples:1 bit-identically"
+        );
+
+        let moving_yaml = |samples: u32| -> String {
+            format!(
+                "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 3
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+  shutter: {{angle_deg: 360, phase_deg: -180, samples: {samples}}}
+elements:
+  - id: mover
+    range: [0, 3]
+    is_3d: true
+    pos:
+      from: [12, 32]
+      to: [52, 32]
+      curve: linear
+    anchor: [4, 4]
+    dim: [8, 8]
+    fill: \"#ffffff\"
+"
+            )
+        };
+        let moving_eight = compile_scene(&moving_yaml(8))?;
+        let expanded = crate::expand::expand(&moving_eight)?;
+        let baked = crate::sim::bake_simulations(&moving_eight, &expanded)?;
+        let shutter = moving_eight
+            .camera3d
+            .as_ref()
+            .and_then(|camera| camera.shutter)
+            .ok_or("missing shutter")?;
+        let count = adaptive_shutter_samples_for_frame(
+            &moving_eight,
+            &expanded,
+            &baked,
+            1.0,
+            64,
+            64,
+            shutter,
+        )?;
+        assert_eq!(count, 8, "fast-moving scene must keep full samples:8");
+        let moving_one = compile_scene(&moving_yaml(1))?;
+        let one_rgb = execute_rbc(&encode_rbc(&compile_scene_to_frames(&moving_one)?[1])?)?.1;
+        let eight_rgb = execute_rbc(&encode_rbc(&compile_scene_to_frames(&moving_eight)?[1])?)?.1;
+        assert_ne!(
+            one_rgb, eight_rgb,
+            "fast-moving adaptive shutter must still blur motion"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shutter_temporal_integration_matches_linear_subframe_average()
     -> Result<(), Box<dyn std::error::Error>> {
         let yaml = "\
@@ -2879,12 +3185,23 @@ elements:
         let expanded = crate::expand::expand(&scene)?;
         let baked = crate::sim::bake_simulations(&scene, &expanded)?;
         let mut assets = CompileAssets::new(scene.base_dir.clone());
-        let blurred = render_3d_physical(&scene, &expanded, &baked, 1.0, &mut assets, 64, 64)?;
         let shutter = scene
             .camera3d
             .as_ref()
             .and_then(|camera| camera.shutter)
             .ok_or("missing shutter")?;
+        let adaptive =
+            adaptive_shutter_samples_for_frame(&scene, &expanded, &baked, 1.0, 64, 64, shutter)?;
+        let blurred = render_3d_physical(
+            &scene,
+            &expanded,
+            &baked,
+            1.0,
+            &mut assets,
+            64,
+            64,
+            adaptive,
+        )?;
         let times = crate::camera_optics::shutter_sample_times(1.0, &shutter);
         let mut single_scene = scene.clone();
         if let Some(camera) = &mut single_scene.camera3d {
@@ -2900,6 +3217,7 @@ elements:
                 &mut assets,
                 64,
                 64,
+                1,
             )?;
             for (acc, pixel) in linear_acc.iter_mut().zip(canvas.pixels.iter()) {
                 for channel in 0..3 {
@@ -2962,7 +3280,8 @@ elements:
             let expanded = crate::expand::expand(&scene)?;
             let baked = crate::sim::bake_simulations(&scene, &expanded)?;
             let mut assets = CompileAssets::new(scene.base_dir.clone());
-            let canvas = render_3d_physical(&scene, &expanded, &baked, 0.0, &mut assets, 48, 48)?;
+            let canvas =
+                render_3d_physical(&scene, &expanded, &baked, 0.0, &mut assets, 48, 48, 1)?;
             Ok(canvas.pixels)
         };
         let plain = render("")?;

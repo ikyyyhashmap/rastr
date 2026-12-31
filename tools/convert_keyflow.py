@@ -64,6 +64,16 @@ def frame_of(ms):
     return int(round(float(ms) * CURRENT_FPS / 1000.0))
 
 
+def range_frame_of(ms):
+    """Maps a layer in/out time to the first output frame at or after it.
+
+    Layers are active for frames whose timestamp satisfies
+    `inPointMs <= frame_time_ms < outPointMs`; the half-open integer frame
+    range is therefore `[ceil(in*fps/1000), ceil(out*fps/1000))`.
+    """
+    return int(math.ceil(float(ms) * CURRENT_FPS / 1000.0 - 1e-9))
+
+
 def number(v):
     return round(float(v), 4)
 
@@ -654,8 +664,8 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info, by_id):
     elem = {"id": lid, "depth_test": False}
     in_ms = float(layer.get("inPointMs", 0.0))
     out_ms = float(layer.get("outPointMs", 45067.0))
-    start = max(0, frame_of(in_ms))
-    end = max(start + 1, frame_of(out_ms))
+    start = max(0, range_frame_of(in_ms))
+    end = max(start + 1, range_frame_of(out_ms))
     end = min(end, 4056)
     if start >= end:
         start = max(0, end - 1)
@@ -755,10 +765,12 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info, by_id):
     is3d = bool(layer.get("is3D")) or bool(rx_track) or bool(ry_track) or bool(z_track) or elem.get("z", 0) != 0
     if is3d:
         elem["is_3d"] = True
-    # Keyflow renders 3D layers with a shared depth buffer, while 2D layers
-    # composite in painter order. Non-3D layers must not write/reject against
-    # the 3D z-buffer (e.g. the white flash solid and cut solids).
-    elem["depth_test"] = bool(is3d)
+    # Keyflow composites every layer strictly in painter (layer-panel) order:
+    # 3D `transformZ` affects perspective projection/scale but sibling layers
+    # never occlude each other through a cross-layer Z-buffer. Emit
+    # `depth_test: false` so rastr uses the same painter-order compositing
+    # while still projecting each quad with its Z depth.
+    elem["depth_test"] = False
 
     if ltype in ("GROUP", "NULL"):
         if anchor_px != [0.0, 0.0]:
@@ -900,10 +912,10 @@ def convert_particular_particles(layer, base_elem, entry):
         raw = vals.get(name, default)
         return default if raw is None else float(raw)
 
-    # Keyflow's `feather` softens a 15px sparkle; the deterministic 2D fast
-    # path renders hard squares, so approximate the soft core with a ~40%
-    # footprint and mid-gray fill to avoid over-brightening.
-    size = number(max(1.0, value("size", 15.0) * 0.4))
+    # Keyflow's particular sparkles are soft bokeh orbs (size 15 with
+    # feather=1 and opacity 0.9). Emit a larger soft radial-falloff sprite so
+    # the fast 2D particle path renders glowing orbs instead of crisp dots.
+    size = number(max(1.0, value("size", 15.0) * 0.8))
     particle = {
         "id": layer["id"] + "_particles",
         "depth_test": False,
@@ -935,6 +947,7 @@ def convert_particular_particles(layer, base_elem, entry):
         "dim": [size, size],
         "fill_over_life": ["#a0a0a0"],
         "restitution": 0.0,
+        "soft": True,
     }
     return particle
 
@@ -1018,6 +1031,35 @@ def main():
 
     layers = list(reversed(project["layers"]))
     by_id = {l["id"]: l for l in project["layers"]}
+    # Keyflow renders contiguous runs of direct 3D visual siblings under an
+    # `is3D` NULL parent in forward project.json order rather than reversed 2D
+    # layer-panel order (verified frame-by-frame at 13-15s: bubbles "growing
+    # at", "the end", "of town" sit strictly above their photo/video cards).
+    visual_types = {"IMAGE", "VIDEO", "TEXT", "SHAPE", "SOLID"}
+    i = 0
+    while i < len(layers):
+        parent_id = layers[i].get("parentId")
+        parent = by_id.get(parent_id) if parent_id else None
+        if (
+            parent
+            and parent.get("type") == "NULL"
+            and bool(parent.get("is3D"))
+            and layers[i].get("type") in visual_types
+            and bool(layers[i].get("is3D"))
+        ):
+            j = i + 1
+            while (
+                j < len(layers)
+                and layers[j].get("parentId") == parent_id
+                and layers[j].get("type") in visual_types
+                and bool(layers[j].get("is3D"))
+            ):
+                j += 1
+            if j - i >= 2:
+                layers[i:j] = list(reversed(layers[i:j]))
+            i = j
+        else:
+            i += 1
     fx_map_data = project.get("fx", {}) or {}
     mask_modes = project.get("maskMode", {}) or {}
 

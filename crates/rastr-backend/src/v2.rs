@@ -237,7 +237,7 @@ struct Canvas {
     height: usize,
 }
 
-struct CameraFrame {
+pub(crate) struct CameraFrame {
     pos: [f64; 3],
     right: [f64; 3],
     true_up: [f64; 3],
@@ -251,7 +251,11 @@ struct CameraFrame {
 }
 
 impl CameraFrame {
-    fn from_camera(camera: &CameraV2, width: usize, height: usize) -> Result<Self, BackendError> {
+    pub(crate) fn from_camera(
+        camera: &CameraV2,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, BackendError> {
         camera.validate()?;
         let forward = normalize3(sub3(camera.target, camera.pos)).ok_or_else(|| {
             BackendError::Ir(IrError::InvalidCameraV2 {
@@ -300,6 +304,72 @@ impl CameraFrame {
         })
     }
 
+    /// Projects a quad's clipped polygon into GPU clip-space triangles.
+    ///
+    /// Clip coordinates use `w = camera_z`, `x = ndc_x * w`, `y = ndc_y * w`,
+    /// and `z = far / (far - near) * (camera_z - near)`, which maps `near`
+    /// to depth 0 and `far` to depth 1 while preserving the CPU perspective
+    /// depth ordering and near/far polygon clipping.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_triangles(
+        &self,
+        corners: [[f64; 3]; 4],
+        op_index: usize,
+    ) -> Result<Vec<[GpuVertex; 3]>, BackendError> {
+        let mut polygon: Vec<QuadVertex> = corners
+            .iter()
+            .enumerate()
+            .map(|(index, &corner)| QuadVertex {
+                cam: self.to_camera(corner),
+                uv: QUAD_UVS[index],
+            })
+            .collect();
+        polygon = clip_polygon(&polygon, self.near, true);
+        if polygon.len() < 3 {
+            return Ok(Vec::new());
+        }
+        polygon = clip_polygon(&polygon, self.far, false);
+        if polygon.len() < 3 {
+            return Ok(Vec::new());
+        }
+        let mut vertices = Vec::with_capacity(polygon.len());
+        for vertex in &polygon {
+            let z = vertex.cam[2];
+            if !z.is_finite() || z <= 0.0 {
+                return Err(BackendError::Ir(IrError::InvalidOpV2 {
+                    op_index,
+                    message:
+                        "draw_quad3d projected a GPU vertex with non-positive or non-finite depth"
+                            .to_string(),
+                }));
+            }
+            let w = z;
+            let ndc_x = (vertex.cam[0] * self.focal / self.aspect) / z;
+            let ndc_y = (vertex.cam[1] * self.focal) / z;
+            let clip_z = self.far * (z - self.near) / (self.far - self.near);
+            if !ndc_x.is_finite() || !ndc_y.is_finite() || !clip_z.is_finite() {
+                return Err(BackendError::Ir(IrError::InvalidOpV2 {
+                    op_index,
+                    message: "draw_quad3d projected a non-finite GPU clip coordinate".to_string(),
+                }));
+            }
+            vertices.push(GpuVertex {
+                clip: [
+                    (ndc_x * w) as f32,
+                    (ndc_y * w) as f32,
+                    clip_z as f32,
+                    w as f32,
+                ],
+                uv: [vertex.uv[0] as f32, vertex.uv[1] as f32],
+            });
+        }
+        let mut triangles = Vec::with_capacity(vertices.len() - 2);
+        for index in 1..vertices.len() - 1 {
+            triangles.push([vertices[0], vertices[index], vertices[index + 1]]);
+        }
+        Ok(triangles)
+    }
+
     fn to_camera(&self, world: [f64; 3]) -> [f64; 3] {
         let relative = sub3(world, self.pos);
         [
@@ -322,6 +392,16 @@ impl CameraFrame {
         let screen_y = (1.0 - (ndc_y * 0.5 + 0.5)) * self.height as f64;
         Some(([screen_x, screen_y], cam[2]))
     }
+}
+
+/// A clipped quad vertex in GPU clip space plus source UV.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+pub(crate) struct GpuVertex {
+    #[allow(missing_docs)]
+    pub clip: [f32; 4],
+    #[allow(missing_docs)]
+    pub uv: [f32; 2],
 }
 
 #[derive(Clone, Copy)]

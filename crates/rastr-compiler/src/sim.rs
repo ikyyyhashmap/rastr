@@ -70,6 +70,8 @@ pub struct ParticleEmitterSpec {
     pub restitution: Option<f64>,
     /// Optional number of frames to simulate before the element's active range.
     pub pre_roll: u64,
+    /// Render particles as soft radial falloff sprites instead of hard rects.
+    pub soft: bool,
 }
 
 /// Validated simulation with colors parsed.
@@ -119,6 +121,8 @@ pub struct NormalizedParticleEmitter {
     pub restitution: f64,
     /// Frames simulated before the element's active range.
     pub pre_roll: u64,
+    /// Render particles as soft radial falloff sprites instead of hard rects.
+    pub soft: bool,
 }
 
 /// Deterministic SplitMix64 PRNG (no OS entropy, no external crates).
@@ -320,6 +324,7 @@ pub fn normalize_simulation(
                     fill_over_life,
                     restitution,
                     pre_roll: emitter.pre_roll,
+                    soft: emitter.soft,
                 },
             ))
         }
@@ -386,6 +391,7 @@ fn parse_simulation_value(value: &serde_yaml_ng::Value) -> Result<SimulationSpec
                     "fill_over_life",
                     "restitution",
                     "pre_roll",
+                    "soft",
                 ],
             )?;
             let seed = required_u64(map, "seed")?;
@@ -399,6 +405,12 @@ fn parse_simulation_value(value: &serde_yaml_ng::Value) -> Result<SimulationSpec
             let fill_over_life = optional_color_list(map, "fill_over_life")?;
             let restitution = optional_f64(map, "restitution")?;
             let pre_roll = optional_u64(map, "pre_roll")?.unwrap_or(0);
+            let soft = match map.get(serde_yaml_ng::Value::String("soft".to_string())) {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| "particle_emitter `soft` must be a boolean".to_string())?,
+            };
             Ok(SimulationSpec::ParticleEmitter(ParticleEmitterSpec {
                 seed,
                 spawn_rate,
@@ -411,6 +423,7 @@ fn parse_simulation_value(value: &serde_yaml_ng::Value) -> Result<SimulationSpec
                 fill_over_life,
                 restitution,
                 pre_roll,
+                soft,
             }))
         }
         other => Err(format!(

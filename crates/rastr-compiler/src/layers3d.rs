@@ -330,6 +330,144 @@ impl CameraFrame {
     }
 }
 
+/// Estimates the maximum projected screen-space displacement of active
+/// elements and the camera between two scene times (in scene frame units).
+///
+/// This is a pure stateless query used by adaptive shutter sampling: it does
+/// not load textures or rasterize pixels, only evaluates transforms, camera
+/// matrices, and projects element corner points. Elements that change active
+/// state inside the interval, or particle clouds whose baked state changes
+/// between the two endpoint frames, return `f64::INFINITY` so the caller uses
+/// the full configured shutter sample count instead of under-sampling.
+pub(crate) fn max_projected_screen_displacement(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    baked: &crate::sim::BakedSimulation,
+    time_a: f64,
+    time_b: f64,
+    width: usize,
+    height: usize,
+) -> Result<f64, CompileError> {
+    let camera_a = resolve_camera(scene, false, time_a, width, height)?;
+    let camera_b = resolve_camera(scene, false, time_b, width, height)?;
+    let simulated_a = crate::eval::evaluate_scene_simulated(expanded, time_a, baked)?;
+    let simulated_b = crate::eval::evaluate_scene_simulated(expanded, time_b, baked)?;
+    let worlds_a = resolve_world_matrices(scene, expanded, &simulated_a, time_a)?;
+    let worlds_b = resolve_world_matrices(scene, expanded, &simulated_b, time_b)?;
+    let state_a: BTreeMap<&str, &crate::eval::SimulatedElement> = simulated_a
+        .iter()
+        .map(|item| (item.element.id.as_str(), item))
+        .collect();
+    let state_b: BTreeMap<&str, &crate::eval::SimulatedElement> = simulated_b
+        .iter()
+        .map(|item| (item.element.id.as_str(), item))
+        .collect();
+    let mut max_displacement = 0.0_f64;
+    for element in expanded {
+        if element.matte_only {
+            continue;
+        }
+        let state_a = state_a.get(element.id.as_str()).copied();
+        let state_b = state_b.get(element.id.as_str()).copied();
+        let active_a = state_a.is_some_and(|item| {
+            item.element.active
+                && item.element.local.opacity > 0.0
+                && item.element.dim[0] > 0.0
+                && item.element.dim[1] > 0.0
+        });
+        let active_b = state_b.is_some_and(|item| {
+            item.element.active
+                && item.element.local.opacity > 0.0
+                && item.element.dim[0] > 0.0
+                && item.element.dim[1] > 0.0
+        });
+        if !active_a && !active_b {
+            continue;
+        }
+        if matches!(
+            element.simulation,
+            Some(crate::sim::NormalizedSimulation::ParticleEmitter(_))
+        ) {
+            if active_a != active_b {
+                return Ok(f64::INFINITY);
+            }
+            let particles_a = state_a
+                .and_then(|item| item.particles.as_deref())
+                .unwrap_or(&[]);
+            let particles_b = state_b
+                .and_then(|item| item.particles.as_deref())
+                .unwrap_or(&[]);
+            if particles_a.len() != particles_b.len() {
+                return Ok(f64::INFINITY);
+            }
+            for (particle_a, particle_b) in particles_a.iter().zip(particles_b.iter()) {
+                let center_a = [
+                    particle_a.pos[0] + particle_a.dim[0] * 0.5,
+                    particle_a.pos[1] + particle_a.dim[1] * 0.5,
+                ];
+                let center_b = [
+                    particle_b.pos[0] + particle_b.dim[0] * 0.5,
+                    particle_b.pos[1] + particle_b.dim[1] * 0.5,
+                ];
+                let dx = center_b[0] - center_a[0];
+                let dy = center_b[1] - center_a[1];
+                max_displacement = max_displacement.max((dx * dx + dy * dy).sqrt());
+            }
+            continue;
+        }
+        if active_a != active_b {
+            return Ok(f64::INFINITY);
+        }
+        let (Some(state_a), Some(state_b)) = (state_a, state_b) else {
+            continue;
+        };
+        let (Some(world_a), Some(world_b)) = (
+            worlds_a.get(element.id.as_str()),
+            worlds_b.get(element.id.as_str()),
+        ) else {
+            return Err(CompileError::WorldMatrixMissing {
+                id: element.id.clone(),
+            });
+        };
+        let corners_a = quad_bounds_corners(*world_a, state_a.element.dim);
+        let corners_b = quad_bounds_corners(*world_b, state_b.element.dim);
+        let all_behind_a = corners_a
+            .iter()
+            .all(|corner| camera_a.camera_coords(*corner)[2] <= camera_a.near);
+        let all_behind_b = corners_b
+            .iter()
+            .all(|corner| camera_b.camera_coords(*corner)[2] <= camera_b.near);
+        if all_behind_a && all_behind_b {
+            continue;
+        }
+        for (corner_a, corner_b) in corners_a.iter().zip(corners_b.iter()) {
+            let cam_a = camera_a.camera_coords(*corner_a);
+            let cam_b = camera_b.camera_coords(*corner_b);
+            if cam_a[2] <= camera_a.near || cam_b[2] <= camera_b.near {
+                return Ok(f64::INFINITY);
+            }
+            let (screen_a, _) = camera_a.project(cam_a);
+            let (screen_b, _) = camera_b.project(cam_b);
+            let dx = screen_b[0] - screen_a[0];
+            let dy = screen_b[1] - screen_a[1];
+            if !dx.is_finite() || !dy.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            max_displacement = max_displacement.max((dx * dx + dy * dy).sqrt());
+        }
+    }
+    Ok(max_displacement)
+}
+
+fn quad_bounds_corners(world: Mat4, dim: [f64; 2]) -> [Vec3; 4] {
+    [
+        world.transform_point([0.0, 0.0, 0.0]),
+        world.transform_point([dim[0], 0.0, 0.0]),
+        world.transform_point([dim[0], dim[1], 0.0]),
+        world.transform_point([0.0, dim[1], 0.0]),
+    ]
+}
+
 #[derive(Clone, Copy)]
 struct QuadVert {
     cam: Vec3,
@@ -989,6 +1127,72 @@ elements:
         assert_eq!(render_center("")?, [255, 0, 0]);
         // depth_test=false on both quads: later declared far quad wins in painter order.
         assert_eq!(render_center("    depth_test: false")?, [0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn depth_test_false_projects_from_z_in_painter_order() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // With depth_test disabled, z must still drive perspective projection
+        // (near quad larger, far quad smaller) while compositing follows
+        // declaration order: the later (far, smaller) blue quad wins only inside
+        // its own projected footprint, leaving the near red quad visible around it.
+        let yaml = "\
+canvas:
+  width: 128
+  height: 128
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 50]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 200
+elements:
+  - id: near_red
+    range: [0, 1]
+    is_3d: true
+    depth_test: false
+    pos: [64, 64]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: \"#ff0000\"
+    z: 10.0
+  - id: far_blue
+    range: [0, 1]
+    is_3d: true
+    depth_test: false
+    pos: [64, 64]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: \"#0000ff\"
+    z: -5.0
+";
+        let scene = compile_scene_with_base_dir(yaml, &PathBuf::from("."))?;
+        let frames = compile_scene_to_frames(&scene)?;
+        let pixels = rastr_backend::execute_frame(&frames[0])?;
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        for pixel in pixels.chunks_exact(3) {
+            if pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 {
+                continue;
+            }
+            if pixel[2] > pixel[0] {
+                blue += 1;
+            } else {
+                red += 1;
+            }
+        }
+        let center = (64 * 128 + 64) * 3;
+        assert_eq!(&pixels[center..center + 3], &[0, 0, 255]);
+        let total = red + blue;
+        assert!(
+            red > 0 && blue > 0 && blue * 5 < total * 3,
+            "far quad must be perspective-smaller yet composited on top in painter order: red={red} blue={blue}"
+        );
         Ok(())
     }
 
