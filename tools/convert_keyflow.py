@@ -310,7 +310,10 @@ def fx_map(entry, adjustment=False):
         return out
     if spec == "gaussian_blur":
         radius = float(vals.get("radius", 1.0))
-        return {"type": "gaussian_blur", "radius": number(max(0.1, radius * 2.5))}
+        # Keyflow gaussian_blur radius is normalized [0..1]; scale to canvas
+        # pixels (capped at rastr's 128 px limit) instead of raw ~2.5 px.
+        radius_px = min(128.0, max(0.1, radius * 64.0))
+        return {"type": "gaussian_blur", "radius": number(radius_px)}
     if spec == "invert":
         return {"type": "invert", "amount": 1.0}
     if spec == "hue_saturation":
@@ -878,6 +881,15 @@ def main():
         lid = layer["id"]
         if layer["type"] in ("ADJUSTMENT", "AUDIO"):
             continue
+        # Keyflow's `copy_background` replaces a shape's fill with the backdrop
+        # behind it (frosted glass / blur rect). Without copy_background
+        # compositing, emitting the placeholder fillColor (e.g. bright cyan
+        # #64d2ff at t=26s) occludes everything behind it.
+        if lid not in matte_sources and any(
+            entry.get("enabled", True) and entry.get("specId") == "copy_background"
+            for entry in (fx_map_data.get(lid, []) or [])
+        ):
+            continue
         elem = convert_layer(layer, project, manifest, assets_dir, masks_by_target)
         if elem is None:
             continue
@@ -928,14 +940,14 @@ def main():
             "intensity": 0.035,
             "octaves": 4,
         }
-    # Subtle physical thin-lens depth of field focused on the z=0 UI plane
-    # (camera distance 1483.5). max_coc_px bounds the CPU gather cost.
+    # Stateless continuous autofocus on the center patch keeps UI/text cards
+    # sharp regardless of where the 3D NULL/GROUP rig moves along Z.
     camera_block["lens"] = {
         "focal_length_mm": 35.0,
         "sensor_width_mm": 36.0,
-        "f_stop": 2.8,
-        "focus_distance": number(CAMERA_DISTANCE),
-        "max_coc_px": 9.0,
+        "f_stop": 5.6,
+        "focus_mode": "autofocus_center",
+        "max_coc_px": 4.0,
     }
     # Tone mapping tuned empirically against the reference: `aces_filmic`
     # shifts this already-sRGB Keyflow grade (measured MAE/PSNR and clipped

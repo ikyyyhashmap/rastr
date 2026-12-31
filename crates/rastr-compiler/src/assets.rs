@@ -11,7 +11,7 @@ use crate::math::sqrt_f64;
 use crate::spec::CompileError;
 use rastr_ir::Rgb;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +28,13 @@ pub struct DecodedImage {
     pub rgba: Vec<[u8; 4]>,
 }
 
+/// Maximum decoded video frames retained in memory per [`CompileAssets`].
+///
+/// Eviction is strictly deterministic LRU over `(resolved_path, frame_index)`
+/// and does not affect rendered pixels because evicted frames remain backed by
+/// the deterministic on-disk PPM cache.
+pub(crate) const MAX_CACHED_VIDEO_FRAMES: usize = 32;
+
 /// Per-compilation immutable asset cache and base directory.
 #[derive(Debug, Clone)]
 pub struct CompileAssets {
@@ -35,6 +42,7 @@ pub struct CompileAssets {
     pub base_dir: PathBuf,
     images: HashMap<PathBuf, Arc<DecodedImage>>,
     video_frames: HashMap<(PathBuf, u64), Arc<DecodedImage>>,
+    video_frame_order: VecDeque<(PathBuf, u64)>,
     video_frame_counts: HashMap<PathBuf, u64>,
     obj_models: HashMap<PathBuf, Arc<crate::scene3d::ObjMesh>>,
 }
@@ -47,9 +55,34 @@ impl CompileAssets {
             base_dir,
             images: HashMap::new(),
             video_frames: HashMap::new(),
+            video_frame_order: VecDeque::new(),
             video_frame_counts: HashMap::new(),
             obj_models: HashMap::new(),
         }
+    }
+
+    fn cache_video_frame(&mut self, key: (PathBuf, u64), image: Arc<DecodedImage>) {
+        if self.video_frames.contains_key(&key) {
+            self.touch_video_frame(&key);
+            self.video_frames.insert(key, image);
+            return;
+        }
+        while self.video_frames.len() >= MAX_CACHED_VIDEO_FRAMES {
+            if let Some(oldest) = self.video_frame_order.pop_front() {
+                self.video_frames.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.video_frame_order.push_back(key.clone());
+        self.video_frames.insert(key, image);
+    }
+
+    fn touch_video_frame(&mut self, key: &(PathBuf, u64)) {
+        if let Some(pos) = self.video_frame_order.iter().position(|entry| entry == key) {
+            self.video_frame_order.remove(pos);
+        }
+        self.video_frame_order.push_back(key.clone());
     }
 
     /// Resolves a relative asset path against the scene directory.
@@ -708,8 +741,9 @@ pub fn load_video_frame(
         });
     }
     let key_pair = (resolved.clone(), frame_index);
-    if let Some(image) = assets.video_frames.get(&key_pair) {
-        return Ok(Arc::clone(image));
+    if let Some(image) = assets.video_frames.get(&key_pair).cloned() {
+        assets.touch_video_frame(&key_pair);
+        return Ok(image);
     }
     let modified = metadata
         .modified()
@@ -777,7 +811,7 @@ pub fn load_video_frame(
     };
     let decoded = parse_ppm_rgb(id, &ppm_bytes, &resolved, frame_index)?;
     let image = Arc::new(decoded);
-    assets.video_frames.insert(key_pair, Arc::clone(&image));
+    assets.cache_video_frame(key_pair, Arc::clone(&image));
     Ok(image)
 }
 

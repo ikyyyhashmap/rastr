@@ -1580,18 +1580,22 @@ fn render_3d_physical(
         }
     }
     if let Some(lens) = &camera.lens {
-        let focus = match &lens.focus_distance {
-            Some(f) => crate::scene3d::sample_scalar(f, time, [0, scene.frames]),
-            None => {
-                // autofocus modes handle focus internally; default to manual focus_distance
-                crate::scene3d::sample_scalar(
-                    &crate::spec::AnimScalar::Static(1500.0),
-                    time,
-                    [0, scene.frames],
-                )
+        let focus = match lens.focus_mode {
+            crate::camera_optics::FocusMode::AutofocusCenter => {
+                crate::camera_optics::autofocus_center_depth(width, height, &accum.depth)
             }
+            crate::camera_optics::FocusMode::Manual
+            | crate::camera_optics::FocusMode::AutofocusTarget => lens
+                .focus_distance
+                .as_ref()
+                .map(|f| crate::scene3d::sample_scalar(f, time, [0, scene.frames])),
         };
-        apply_dof_hdr(&mut accum, lens, focus)?;
+        if let Some(focus) = focus
+            && focus.is_finite()
+            && focus > lens.focal_length_mm
+        {
+            apply_dof_hdr(&mut accum, lens, focus)?;
+        }
     }
     let pixels = finalize_hdr_to_srgb(
         &accum,
