@@ -1035,7 +1035,9 @@ def main():
     # `is3D` NULL parent in forward project.json order rather than reversed 2D
     # layer-panel order (verified frame-by-frame at 13-15s: bubbles "growing
     # at", "the end", "of town" sit strictly above their photo/video cards).
-    visual_types = {"IMAGE", "VIDEO", "TEXT", "SHAPE", "SOLID"}
+    # Exclude SOLID backgrounds so dark backdrops (e.g. Solid Color 7 at
+    # t=39-42s) are never reversed in front of their sibling text layers.
+    visual_types = {"IMAGE", "VIDEO", "TEXT", "SHAPE"}
     i = 0
     while i < len(layers):
         parent_id = layers[i].get("parentId")
