@@ -537,6 +537,8 @@ fn render_base(
             let simulated = evaluate_scene_simulated(expanded, time, baked)?;
             render_base_3d(scene, expanded, &simulated, time, assets, width, height)?
         };
+        let mut rendered = rendered;
+        composite_fast_particles(scene, expanded, baked, time, &mut rendered)?;
         let mut ops = Vec::new();
         if collect_ops {
             ops.push(Op::Clear {
@@ -1358,6 +1360,65 @@ fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
     Ok(())
 }
 
+fn composite_fast_particles(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    baked: &BakedSimulation,
+    time: f64,
+    canvas: &mut Canvas,
+) -> Result<(), CompileError> {
+    let frame = time.floor().max(0.0) as usize;
+    for element in expanded {
+        if !matches!(
+            element.simulation,
+            Some(NormalizedSimulation::ParticleEmitter(_))
+        ) || !crate::eval::is_active(element.range, time)
+        {
+            continue;
+        }
+        let fast_emitter = element.shape.is_fast_rect()
+            && element.mask.is_none()
+            && effects_are_noop(&element.effects)
+            && element.blend == BlendMode::Normal
+            && anim_scalar_is_constant(&element.opacity, 1.0)
+            && anim_scalar_is_constant(&element.rotation, 0.0)
+            && anim_scalar_is_constant(&element.skew, 0.0)
+            && anim_vec2_is_constant(&element.scale, [1.0, 1.0])
+            && anim_vec2_is_constant(&element.anchor, [0.0, 0.0])
+            && element.parent.is_none();
+        if !fast_emitter {
+            continue;
+        }
+        let Some(particles) = baked
+            .state(frame, &element.id)
+            .and_then(|state| state.particles.as_ref())
+        else {
+            continue;
+        };
+        for (particle_index, particle) in particles.iter().enumerate() {
+            let id = format!("{}[{particle_index}]", element.id);
+            if let Some((x, y, w, h)) = clip_fast_rect(
+                &id,
+                particle.pos[0],
+                particle.pos[1],
+                particle.dim[0],
+                particle.dim[1],
+                scene.width,
+                scene.height,
+            )? {
+                canvas.fill_rect(
+                    i64::from(x),
+                    i64::from(y),
+                    i64::from(w),
+                    i64::from(h),
+                    particle.rgb,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn render_base_3d(
     scene: &NormalizedScene,
     expanded: &[ExpandedElement],
@@ -1415,11 +1476,24 @@ fn build_3d_objects(
             meta.simulation,
             Some(NormalizedSimulation::ParticleEmitter(_))
         ) {
-            return Err(CompileError::UnsupportedFeature {
-                id: resolved.id.clone(),
-                frame: time.floor().max(0.0) as u64,
-                feature: "particle emitter in unified 3D scene",
-            });
+            let fast_emitter = meta.shape.is_fast_rect()
+                && meta.mask.is_none()
+                && effects_are_noop(&meta.effects)
+                && meta.blend == BlendMode::Normal
+                && (resolved.local.opacity - 1.0).abs() < 1e-12
+                && anim_scalar_is_constant(&meta.rotation, 0.0)
+                && anim_scalar_is_constant(&meta.skew, 0.0)
+                && anim_vec2_is_constant(&meta.scale, [1.0, 1.0])
+                && anim_vec2_is_constant(&meta.anchor, [0.0, 0.0])
+                && meta.parent.is_none();
+            if !fast_emitter {
+                return Err(CompileError::UnsupportedFeature {
+                    id: resolved.id.clone(),
+                    frame: time.floor().max(0.0) as u64,
+                    feature: "non-fast particle emitter in unified 3D scene",
+                });
+            }
+            continue;
         }
         let world =
             *worlds
@@ -1494,7 +1568,8 @@ fn build_3d_objects(
             time,
             id: &resolved.id,
         })?;
-        let opaque = pad == 0
+        let opaque = meta.depth_test
+            && pad == 0
             && resolved.local.opacity >= 0.999
             && meta.blend == BlendMode::Normal
             && source.pixels.iter().all(|pixel| pixel[3] >= 0.999);
@@ -1509,6 +1584,7 @@ fn build_3d_objects(
             opacity: resolved.local.opacity,
             blend: meta.blend,
             opaque,
+            depth_test: meta.depth_test,
         });
     }
     Ok((quads, meshes))

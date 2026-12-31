@@ -21,7 +21,7 @@ FPS = 90
 CANVAS = 1080
 CURRENT_FPS = FPS
 TEXT_PX_PER_UNIT = 2.75
-CAMERA_DISTANCE = 1483.5
+CAMERA_DISTANCE = 540.0 / math.tan(math.radians(20.0))
 
 BLEND_MAP = {
     "Normal": "normal",
@@ -68,6 +68,15 @@ def number(v):
     return round(float(v), 4)
 
 
+def oscillate_ease(kf, u):
+    """Keyflow pZuL4W OSCILLATE easing for normalized progress u in [0, 1]."""
+    pa_raw = kf.get("pa", 1.0)
+    pb_raw = kf.get("pb", 1.0)
+    pa = 0.0 if pa_raw is None else min(1.0, max(0.0, float(pa_raw)))
+    pb = 1.0 if pb_raw is None else min(20.0, max(0.5, float(pb_raw)))
+    return (1.0 - math.cos(math.pi * pb * u)) * pa * 0.5
+
+
 def keyframe_ease(prev, nxt):
     if prev is None:
         return "linear"
@@ -92,27 +101,22 @@ def convert_track(kfs):
         interp = str(kf.get("i", "LINEAR")).upper()
         if interp == "OSCILLATE" and nxt is not None:
             # Sample Keyflow OSCILLATE segments into deterministic linear keys
-            # instead of freezing at the first keyframe via `hold`.
+            # per frame using the pZuL4W oscillator formula.
             v0 = float(kf["v"])
             v1 = float(nxt["v"])
-            t0 = float(kf["t"])
-            t1 = float(nxt["t"])
-            freq = max(0.05, float(kf.get("pa", 1.0) or 1.0))
-            phase = float(kf.get("pc", 0.0) or 0.0)
-            span_s = max(0.0, (t1 - t0) / 1000.0)
-            steps = max(4, min(64, int(round(span_s * freq * 8.0))))
-            amp = (v1 - v0) * 0.5
-            mid = (v0 + v1) * 0.5
-            for s in range(steps):
-                ts = t0 + (t1 - t0) * (s / steps)
-                val = mid + amp * math.cos(2.0 * math.pi * freq * (ts - t0) / 1000.0 + phase)
-                out.append(
-                    {
-                        "frame": frame_of(ts),
-                        "value": number(val),
-                        "ease_out": "linear",
-                    }
-                )
+            f0 = frame_of(kf["t"])
+            f1 = frame_of(nxt["t"])
+            if f1 > f0:
+                for frame in range(f0, f1):
+                    u = (frame - f0) / float(f1 - f0)
+                    val = v0 + (v1 - v0) * oscillate_ease(kf, u)
+                    out.append(
+                        {
+                            "frame": frame,
+                            "value": number(val),
+                            "ease_out": "linear",
+                        }
+                    )
             continue
         out.append(
             {
@@ -154,8 +158,11 @@ def evaluate_keys(kfs, frame, fps=None):
         f1, v1, k1 = keys[i + 1]
         if f0 <= frame < f1:
             u = (frame - f0) / max(1.0e-9, f1 - f0)
-            ease = keyframe_ease(k0, k1)
-            e = apply_ease(ease, u)
+            if str(k0.get("i", "LINEAR")).upper() == "OSCILLATE":
+                e = oscillate_ease(k0, u)
+            else:
+                ease = keyframe_ease(k0, k1)
+                e = apply_ease(ease, u)
             return v0 + (v1 - v0) * e
     return keys[-1][1]
 
@@ -207,6 +214,88 @@ def apply_ease(ease, u):
         x1, y1, x2, y2 = ease["cubic_bezier"]
         return cubic_bezier_ease(u, x1, y1, x2, y2)
     return u
+
+
+def layer_static_opacity(project, lid):
+    raw = project.get("opacity", {}).get(lid)
+    opacity = 1.0 if raw is None else float(raw)
+    blend_opacity = project.get("blendOpacity", {}).get(lid)
+    if blend_opacity is not None:
+        opacity *= max(0.0, min(1.0, float(blend_opacity)))
+    return max(0.0, min(1.0, opacity))
+
+
+def blend_opacity_keys(project, lid):
+    channels = project.get("kfChannels") or {}
+    return (channels.get("blend:opacity") or {}).get(lid)
+
+
+def ancestor_group_ids(layer, by_id):
+    """Returns containing GROUP ancestors (group membership chain)."""
+    groups = []
+    seen = set()
+    pending = []
+    if layer.get("groupId"):
+        pending.append(layer["groupId"])
+    if layer.get("parentId"):
+        pending.append(layer["parentId"])
+    while pending:
+        gid = pending.pop(0)
+        if not gid or gid in seen:
+            continue
+        seen.add(gid)
+        candidate = by_id.get(gid)
+        if not candidate or candidate.get("type") != "GROUP":
+            continue
+        groups.append(gid)
+        if candidate.get("groupId"):
+            pending.append(candidate["groupId"])
+        if candidate.get("parentId"):
+            pending.append(candidate["parentId"])
+    return groups
+
+
+def apply_element_opacity(elem, layer, lid, project, by_id, opacity_base, start, end):
+    own_keys = blend_opacity_keys(project, lid)
+    ancestor_static = 1.0
+    ancestor_tracks = []
+    for gid in ancestor_group_ids(layer, by_id):
+        ancestor_static *= layer_static_opacity(project, gid)
+        keys = blend_opacity_keys(project, gid)
+        if keys:
+            ancestor_tracks.append(keys)
+
+    if ancestor_tracks:
+        # Combining tracks with different key times/easing exactly requires
+        # evaluating the product at each integer frame of the active range.
+        keys = []
+        for frame in range(start, end):
+            value = opacity_base * ancestor_static
+            if own_keys:
+                value *= evaluate_keys(own_keys, frame)
+            for group_keys in ancestor_tracks:
+                value *= evaluate_keys(group_keys, frame)
+            keys.append(
+                {
+                    "frame": frame,
+                    "value": number(max(0.0, min(1.0, value))),
+                    "ease_out": "linear",
+                }
+            )
+        elem.setdefault("track", {})["opacity"] = {"keyframes": keys}
+        return
+
+    if own_keys:
+        factor = opacity_base * ancestor_static
+        keys = []
+        for key in convert_track(own_keys):
+            item = dict(key)
+            item["value"] = number(max(0.0, min(1.0, float(key["value"]) * factor)))
+            keys.append(item)
+        elem.setdefault("track", {})["opacity"] = {"keyframes": keys}
+        return
+
+    elem["opacity"] = number(max(0.0, min(1.0, opacity_base * ancestor_static)))
 
 
 def convert_pos_track(project, lid, offset):
@@ -313,7 +402,7 @@ def fx_map(entry, adjustment=False):
         falloff_c = max(0.0, min(1.0, falloff))
         spread_gain = 1.0 + 1.5 * spread_c
         falloff_gain = 1.0 - 0.35 * falloff_c
-        eff_intensity = max(0.0, min(4.0, exposure * spread_gain * falloff_gain * 0.55))
+        eff_intensity = max(0.0, min(4.0, exposure * spread_gain * falloff_gain))
         color_mode = int(float(vals.get("colorMode", 0.0) or 0.0))
         out = {
             "type": "glow",
@@ -556,13 +645,13 @@ def video_timing(content, assets_dir, asset):
 HEART_PATH = "M 50 88 C 18 64 6 44 16 28 C 26 12 44 14 50 28 C 56 14 74 12 84 28 C 94 44 82 64 50 88 Z"
 
 
-def convert_layer(layer, project, manifest, assets_dir, mask_info):
+def convert_layer(layer, project, manifest, assets_dir, mask_info, by_id):
     lid = layer["id"]
     ltype = layer["type"]
     content = layer.get("content", {}) or {}
     if ltype in ("ADJUSTMENT", "AUDIO"):
         return None
-    elem = {"id": lid}
+    elem = {"id": lid, "depth_test": False}
     in_ms = float(layer.get("inPointMs", 0.0))
     out_ms = float(layer.get("outPointMs", 45067.0))
     start = max(0, frame_of(in_ms))
@@ -650,22 +739,26 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
     elif project.get("transformZ", {}).get(lid) not in (None, 0, "0", 0.0):
         elem["z"] = number(-float(project["transformZ"][lid]))
 
-    opacity = float(project.get("opacity", {}).get(lid, 1.0) or 1.0)
-    blend_opacity = project.get("blendOpacity", {}).get(lid)
-    if blend_opacity is not None:
-        opacity *= max(0.0, min(1.0, float(blend_opacity)))
+    opacity_base = layer_static_opacity(project, lid)
     blend_name = project.get("blendMode", {}).get(lid, "Normal")
     blend = BLEND_MAP.get(blend_name, "normal")
     if blend != "normal":
         blend_strength = project.get("blendStrength", {}).get(lid)
         if blend_strength is not None:
-            opacity *= max(0.0, min(1.0, float(blend_strength)))
+            opacity_base *= max(0.0, min(1.0, float(blend_strength)))
         elem["blend"] = blend
-    elem["opacity"] = number(max(0.0, min(1.0, opacity)))
+    if ltype in ("GROUP", "NULL"):
+        elem["opacity"] = 0.0
+    else:
+        apply_element_opacity(elem, layer, lid, project, by_id, opacity_base, start, end)
 
     is3d = bool(layer.get("is3D")) or bool(rx_track) or bool(ry_track) or bool(z_track) or elem.get("z", 0) != 0
     if is3d:
         elem["is_3d"] = True
+    # Keyflow renders 3D layers with a shared depth buffer, while 2D layers
+    # composite in painter order. Non-3D layers must not write/reject against
+    # the 3D z-buffer (e.g. the white flash solid and cut solids).
+    elem["depth_test"] = bool(is3d)
 
     if ltype in ("GROUP", "NULL"):
         if anchor_px != [0.0, 0.0]:
@@ -799,6 +892,53 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
     return elem
 
 
+def convert_particular_particles(layer, base_elem, entry):
+    """Builds the particle_emitter sibling for a Keyflow Particular effect."""
+    vals = entry.get("values", {}) or {}
+
+    def value(name, default):
+        raw = vals.get(name, default)
+        return default if raw is None else float(raw)
+
+    # Keyflow's `feather` softens a 15px sparkle; the deterministic 2D fast
+    # path renders hard squares, so approximate the soft core with a ~40%
+    # footprint and mid-gray fill to avoid over-brightening.
+    size = number(max(1.0, value("size", 15.0) * 0.4))
+    particle = {
+        "id": layer["id"] + "_particles",
+        "depth_test": False,
+        "range": list(base_elem["range"]),
+    }
+    # Keep the particle cloud on the deterministic 2D fast path: no parent,
+    # no anchor, no effects, normal blend, and unit opacity/transform.
+    particle["pos"] = [0.0, 0.0]
+    particle["dim"] = [size, size]
+    particle["shape"] = "rect"
+    particle["fill"] = "#a0a0a0"
+    particle["blend"] = "normal"
+    particle["opacity"] = 1.0
+    particle["simulation"] = {
+        "type": "particle_emitter",
+        "seed": max(0, int(round(value("seed", 0.0)))),
+        "spawn_rate": number(max(0.0, value("rate", 0.0) / CURRENT_FPS)),
+        "lifetime": max(1, int(round(value("life", 1000.0) * CURRENT_FPS / 1000.0))),
+        "pre_roll": max(
+            0, int(round(value("preRoll", 0.0) * CURRENT_FPS / 1000.0))
+        ),
+        "pos": [540.0, 540.0],
+        "spread": number(max(0.0, value("spread", 0.0))),
+        "speed": number(max(0.0, value("velocity", 0.0))),
+        "gravity": [
+            number(value("windX", 0.0)),
+            number(value("gravity", 0.0)),
+        ],
+        "dim": [size, size],
+        "fill_over_life": ["#a0a0a0"],
+        "restitution": 0.0,
+    }
+    return particle
+
+
 def preview_source_times(start_sec, end_sec, preview_fps, source_fps=FPS):
     """Maps preview output frames to exact continuous source frame times.
 
@@ -916,39 +1056,76 @@ def main():
         lid = layer["id"]
         if layer["type"] in ("ADJUSTMENT", "AUDIO"):
             continue
+        layer_fx = fx_map_data.get(lid, []) or []
+        enabled_specs = {
+            entry.get("specId")
+            for entry in layer_fx
+            if entry.get("enabled", True)
+        }
+        has_copy_background = "copy_background" in enabled_specs
         # Keyflow's `copy_background` replaces a shape's fill with the backdrop
         # behind it (frosted glass / blur rect). Without copy_background
         # compositing, emitting the placeholder fillColor (e.g. bright cyan
-        # #64d2ff at t=26s) occludes everything behind it.
-        if lid not in matte_sources and any(
-            entry.get("enabled", True) and entry.get("specId") == "copy_background"
-            for entry in (fx_map_data.get(lid, []) or [])
-        ):
+        # #64d2ff at t=26s) occludes everything behind it. The one faithful
+        # mapping is copy_background + invert: a white rect in `difference`
+        # blend mode inverts the current painter-order backdrop.
+        copy_background_invert = (
+            has_copy_background
+            and "invert" in enabled_specs
+            and enabled_specs <= {"copy_background", "invert"}
+        )
+        if lid not in matte_sources and has_copy_background and not copy_background_invert:
             continue
-        elem = convert_layer(layer, project, manifest, assets_dir, masks_by_target)
+        elem = convert_layer(layer, project, manifest, assets_dir, masks_by_target, by_id)
         if elem is None:
             continue
+        if copy_background_invert:
+            elem["shape"] = "rect"
+            elem["fill"] = "#ffffff"
+            elem["blend"] = "difference"
+            if "track" in elem:
+                elem["track"].pop("opacity", None)
+                if not elem["track"]:
+                    del elem["track"]
+            elem["opacity"] = 1.0
         if lid in matte_sources:
             elem["matte_only"] = True
         if lid in masks_by_target:
             elem["mask"] = masks_by_target[lid][0]
         effects = []
-        for entry in fx_map_data.get(lid, []) or []:
+        for entry in layer_fx:
+            if copy_background_invert and entry.get("specId") == "invert":
+                continue
             fx = fx_map(entry)
             if fx:
                 effects.append(fx)
         if effects:
             elem["effects"] = effects
         elements.append(elem)
+        particular_entry = next(
+            (
+                entry
+                for entry in layer_fx
+                if entry.get("enabled", True) and entry.get("specId") == "particular"
+            ),
+            None,
+        )
+        if (
+            particular_entry is not None
+            and layer["type"] in ("SOLID", "SHAPE")
+            and "simulation" not in elem
+        ):
+            elements.append(
+                convert_particular_particles(layer, elem, particular_entry)
+            )
 
-    # True pinhole vertical FOV: 2 * atan2(H/2, distance) == 40.0034 deg so z=0
-    # maps 1:1 to canvas pixels under focal = cot(fov/2).
-    camera_fov = math.degrees(2.0 * math.atan2(CANVAS * 0.5, CAMERA_DISTANCE))
+    # Keyflow's exact focal mapping: distance = 540 / tan(20 deg) with a 40 deg
+    # vertical FOV so z=0 maps 1:1 to canvas pixels.
     camera_block = {
         "pos": [0.0, 0.0, number(CAMERA_DISTANCE)],
         "target": [0.0, 0.0, 0.0],
         "up": [0.0, 1.0, 0.0],
-        "fov_deg": number(camera_fov),
+        "fov_deg": 40.0,
         "near": 1.0,
         "far": 100000.0,
     }

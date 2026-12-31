@@ -42,6 +42,8 @@ pub struct Quad3d {
     pub blend: BlendMode,
     /// True when the texture/opacity/blend are fully opaque.
     pub opaque: bool,
+    /// Whether this quad depth-tests against the shared Z-buffer.
+    pub depth_test: bool,
 }
 
 /// A shaded `.obj` mesh in the shared 3D world.
@@ -478,6 +480,7 @@ fn rasterize_quad(
     camera: &CameraFrame,
     opaque_pass: bool,
 ) -> Result<(), CompileError> {
+    let opaque_pass = opaque_pass && quad.depth_test;
     let world_corners = quad_corners(quad);
     let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut polygon: Vec<QuadVert> = Vec::with_capacity(4);
@@ -536,7 +539,7 @@ fn rasterize_quad(
                 }
                 let depth = 1.0 / inv_z;
                 let index = py as usize * frame.width + px as usize;
-                if opaque_pass && depth > frame.z_buffer[index] + 1e-9 {
+                if quad.depth_test && depth > frame.z_buffer[index] + 1e-9 {
                     continue;
                 }
                 let p0 = (w0 / z0) / inv_z;
@@ -931,6 +934,61 @@ elements:
         let pixels = rastr_backend::execute_frame(&frames_a[0])?;
         let center = (32 * 64 + 32) * 3;
         assert_eq!(&pixels[center..center + 3], &[255, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn depth_test_false_composites_in_painter_order() -> Result<(), Box<dyn std::error::Error>> {
+        let render_center = |depth_test_attr: &str| -> Result<[u8; 3], Box<dyn std::error::Error>> {
+            let yaml = format!(
+                "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 5]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 50
+  near: 0.1
+  far: 50
+elements:
+  - id: near
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [16, 16]
+    dim: [32, 32]
+    fill: \"#ff0000\"
+    z: 0.2
+{depth_test_attr}
+  - id: far
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [16, 16]
+    dim: [32, 32]
+    fill: \"#0000ff\"
+    z: -0.2
+{depth_test_attr}
+"
+            );
+            let scene = compile_scene_with_base_dir(&yaml, &PathBuf::from("."))?;
+            let frames = compile_scene_to_frames(&scene)?;
+            let pixels = rastr_backend::execute_frame(&frames[0])?;
+            let center = (32 * 64 + 32) * 3;
+            let mut rgb = [0u8; 3];
+            rgb.copy_from_slice(&pixels[center..center + 3]);
+            Ok(rgb)
+        };
+
+        // Default depth_test=true: the nearer quad wins despite being declared first.
+        assert_eq!(render_center("")?, [255, 0, 0]);
+        // depth_test=false on both quads: later declared far quad wins in painter order.
+        assert_eq!(render_center("    depth_test: false")?, [0, 0, 255]);
         Ok(())
     }
 

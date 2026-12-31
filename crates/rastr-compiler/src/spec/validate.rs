@@ -282,6 +282,7 @@ fn normalize_element_list(
                 rotate_x: AnimScalar::Static(0.0),
                 rotate_y: AnimScalar::Static(0.0),
                 rotate_z: AnimScalar::Static(0.0),
+                depth_test: element.depth_test,
                 time_remap: remap,
                 local_range: range,
             });
@@ -608,6 +609,7 @@ fn normalize_element_list(
             rotate_x,
             rotate_y,
             rotate_z,
+            depth_test: element.depth_test,
             time_remap: TimeRemap::identity(),
             local_range: range,
         });

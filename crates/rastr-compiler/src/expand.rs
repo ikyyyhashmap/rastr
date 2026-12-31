@@ -61,6 +61,8 @@ pub struct ExpandedElement {
     pub rotate_y: AnimScalar,
     /// 3D Z rotation channel.
     pub rotate_z: AnimScalar,
+    /// Whether this quad depth-tests against the shared 3D Z-buffer.
+    pub depth_test: bool,
     /// Vector shape primitive.
     pub shape: ShapeSpec,
     /// Blend mode.
@@ -178,6 +180,7 @@ fn make_expanded(
         rotate_x: element.rotate_x.clone(),
         rotate_y: element.rotate_y.clone(),
         rotate_z: element.rotate_z.clone(),
+        depth_test: element.depth_test,
         shape: element.shape.clone(),
         blend: element.blend,
         mask: element.mask.clone(),

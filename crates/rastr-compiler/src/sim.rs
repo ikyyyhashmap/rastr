@@ -68,6 +68,8 @@ pub struct ParticleEmitterSpec {
     pub fill_over_life: Option<Vec<String>>,
     /// Optional restitution for bouncing off canvas bounds in `[0, 1]`.
     pub restitution: Option<f64>,
+    /// Optional number of frames to simulate before the element's active range.
+    pub pre_roll: u64,
 }
 
 /// Validated simulation with colors parsed.
@@ -115,6 +117,8 @@ pub struct NormalizedParticleEmitter {
     pub fill_over_life: Vec<Rgb>,
     /// Restitution in `[0, 1]`.
     pub restitution: f64,
+    /// Frames simulated before the element's active range.
+    pub pre_roll: u64,
 }
 
 /// Deterministic SplitMix64 PRNG (no OS entropy, no external crates).
@@ -315,6 +319,7 @@ pub fn normalize_simulation(
                     dim,
                     fill_over_life,
                     restitution,
+                    pre_roll: emitter.pre_roll,
                 },
             ))
         }
@@ -380,6 +385,7 @@ fn parse_simulation_value(value: &serde_yaml_ng::Value) -> Result<SimulationSpec
                     "dim",
                     "fill_over_life",
                     "restitution",
+                    "pre_roll",
                 ],
             )?;
             let seed = required_u64(map, "seed")?;
@@ -392,6 +398,7 @@ fn parse_simulation_value(value: &serde_yaml_ng::Value) -> Result<SimulationSpec
             let dim = optional_vec2(map, "dim")?;
             let fill_over_life = optional_color_list(map, "fill_over_life")?;
             let restitution = optional_f64(map, "restitution")?;
+            let pre_roll = optional_u64(map, "pre_roll")?.unwrap_or(0);
             Ok(SimulationSpec::ParticleEmitter(ParticleEmitterSpec {
                 seed,
                 spawn_rate,
@@ -403,6 +410,7 @@ fn parse_simulation_value(value: &serde_yaml_ng::Value) -> Result<SimulationSpec
                 dim,
                 fill_over_life,
                 restitution,
+                pre_roll,
             }))
         }
         other => Err(format!(
@@ -478,6 +486,17 @@ fn required_u64(map: &serde_yaml_ng::Mapping, key: &str) -> Result<u64, String> 
         .ok_or_else(|| format!("missing required field `{key}`"))?
         .as_u64()
         .ok_or_else(|| format!("field `{key}` must be a non-negative integer"))
+}
+
+fn optional_u64(map: &serde_yaml_ng::Mapping, key: &str) -> Result<Option<u64>, String> {
+    match get_value(map, key) {
+        None => Ok(None),
+        Some(value) => {
+            Ok(Some(value.as_u64().ok_or_else(|| {
+                format!("field `{key}` must be a non-negative integer")
+            })?))
+        }
+    }
 }
 
 fn optional_color_list(
@@ -1004,6 +1023,57 @@ fn bake_gravity(
     Ok(())
 }
 
+fn advance_particles(
+    particles: &mut Vec<ParticleState>,
+    emitter: &NormalizedParticleEmitter,
+    substeps: usize,
+    dt: f64,
+    bounds: [f64; 2],
+) {
+    for particle in particles.iter_mut() {
+        for _ in 0..substeps {
+            particle.vel[0] += emitter.gravity[0] * dt;
+            particle.vel[1] += emitter.gravity[1] * dt;
+            let next = [
+                particle.pos[0] + particle.vel[0] * dt,
+                particle.pos[1] + particle.vel[1] * dt,
+            ];
+            integrate_with_bounce(
+                &mut particle.pos,
+                &mut particle.vel,
+                next,
+                bounds,
+                emitter.restitution,
+            );
+        }
+        particle.age += 1;
+    }
+    particles.retain(|particle| particle.age < emitter.lifetime);
+}
+
+fn spawn_particles(
+    particles: &mut Vec<ParticleState>,
+    emitter: &NormalizedParticleEmitter,
+    rng: &mut SplitMix64,
+    spawn_accumulator: &mut f64,
+) {
+    *spawn_accumulator += emitter.spawn_rate;
+    while *spawn_accumulator >= 1.0 {
+        *spawn_accumulator -= 1.0;
+        let r_angle = rng.next_f64();
+        let r_speed = rng.next_f64();
+        let angle = -90.0 + (r_angle * 2.0 - 1.0) * (emitter.spread * 0.5);
+        let speed = emitter.speed * (0.5 + 0.5 * r_speed);
+        let (sin, cos) = sin_cos_deg(angle);
+        let vel = [cos * speed, sin * speed];
+        particles.push(ParticleState {
+            pos: emitter.pos,
+            vel,
+            age: 0,
+        });
+    }
+}
+
 fn bake_emitter(
     scene: &NormalizedScene,
     element: &ExpandedElement,
@@ -1023,47 +1093,25 @@ fn bake_emitter(
     let mut spawn_accumulator = 0.0_f64;
     let mut particles: Vec<ParticleState> = Vec::new();
 
+    // Warm up exactly as if the element's active range started `pre_roll`
+    // frames earlier: the first simulated frame only spawns, later frames
+    // integrate and age existing particles before spawning. Warm-up states are
+    // never recorded into the returned per-frame maps.
+    for pre_frame in 0..emitter.pre_roll {
+        if pre_frame > 0 {
+            advance_particles(&mut particles, emitter, substeps, dt, bounds);
+        }
+        spawn_particles(&mut particles, emitter, &mut rng, &mut spawn_accumulator);
+    }
+
     for frame in start_frame..end_frame {
         let frame_index =
             usize::try_from(frame).map_err(|_| CompileError::FrameIndexOverflow { frame })?;
 
-        if frame > start_frame {
-            for particle in &mut particles {
-                for _ in 0..substeps {
-                    particle.vel[0] += emitter.gravity[0] * dt;
-                    particle.vel[1] += emitter.gravity[1] * dt;
-                    let next = [
-                        particle.pos[0] + particle.vel[0] * dt,
-                        particle.pos[1] + particle.vel[1] * dt,
-                    ];
-                    integrate_with_bounce(
-                        &mut particle.pos,
-                        &mut particle.vel,
-                        next,
-                        bounds,
-                        emitter.restitution,
-                    );
-                }
-                particle.age += 1;
-            }
-            particles.retain(|particle| particle.age < emitter.lifetime);
+        if frame > start_frame || emitter.pre_roll > 0 {
+            advance_particles(&mut particles, emitter, substeps, dt, bounds);
         }
-
-        spawn_accumulator += emitter.spawn_rate;
-        while spawn_accumulator >= 1.0 {
-            spawn_accumulator -= 1.0;
-            let r_angle = rng.next_f64();
-            let r_speed = rng.next_f64();
-            let angle = -90.0 + (r_angle * 2.0 - 1.0) * (emitter.spread * 0.5);
-            let speed = emitter.speed * (0.5 + 0.5 * r_speed);
-            let (sin, cos) = sin_cos_deg(angle);
-            let vel = [cos * speed, sin * speed];
-            particles.push(ParticleState {
-                pos: emitter.pos,
-                vel,
-                age: 0,
-            });
-        }
+        spawn_particles(&mut particles, emitter, &mut rng, &mut spawn_accumulator);
 
         let baked: Vec<BakedParticle> = particles
             .iter()
@@ -1140,6 +1188,13 @@ elements:
     }
 
     fn emitter_yaml(seed: u64) -> String {
+        emitter_yaml_with_pre_roll(seed, None)
+    }
+
+    fn emitter_yaml_with_pre_roll(seed: u64, pre_roll: Option<u64>) -> String {
+        let pre_roll = pre_roll
+            .map(|frames| format!("      pre_roll: {frames}\n"))
+            .unwrap_or_default();
         format!(
             "\
 canvas:
@@ -1157,7 +1212,7 @@ elements:
     simulation:
       type: particle_emitter
       seed: {seed}
-      spawn_rate: 2
+{pre_roll}      spawn_rate: 2
       lifetime: 5
       pos: [32, 40]
       spread: 70
@@ -1316,6 +1371,81 @@ elements:
     fn emitter_rejects_zero_lifetime() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = emitter_yaml(1).replace("lifetime: 5", "lifetime: 0");
         assert!(parse_scene(&yaml).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn emitter_rejects_invalid_pre_roll() -> Result<(), Box<dyn std::error::Error>> {
+        let negative = emitter_yaml_with_pre_roll(1, None)
+            .replace("spawn_rate: 2", "pre_roll: -1\n      spawn_rate: 2");
+        let negative_err = parse_scene(&negative).err().ok_or("negative pre_roll")?;
+        assert!(
+            negative_err.to_string().contains("pre_roll"),
+            "unexpected error: {negative_err}"
+        );
+
+        let float = emitter_yaml_with_pre_roll(1, None)
+            .replace("spawn_rate: 2", "pre_roll: 1.5\n      spawn_rate: 2");
+        let float_err = parse_scene(&float).err().ok_or("fractional pre_roll")?;
+        assert!(
+            float_err.to_string().contains("pre_roll"),
+            "unexpected error: {float_err}"
+        );
+
+        let string = emitter_yaml_with_pre_roll(1, None)
+            .replace("spawn_rate: 2", "pre_roll: \"3\"\n      spawn_rate: 2");
+        let string_err = parse_scene(&string).err().ok_or("string pre_roll")?;
+        assert!(
+            string_err.to_string().contains("pre_roll"),
+            "unexpected error: {string_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn emitter_pre_roll_warms_up_frame_zero_and_matches_shifted_simulation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PRE_ROLL: u64 = 3;
+        let warmed = bake(&emitter_yaml_with_pre_roll(42, Some(PRE_ROLL)))?;
+        let plain = bake(&emitter_yaml(42))?;
+
+        let frame_zero = warmed
+            .state(0, "sparks")
+            .and_then(|state| state.particles.as_ref())
+            .ok_or("pre_roll frame 0 should have particles")?;
+        assert!(!frame_zero.is_empty(), "pre_roll must warm up frame 0");
+        assert!(
+            frame_zero
+                .iter()
+                .any(|particle| particle.pos != [32.0, 40.0]),
+            "pre_roll particles should have moved and aged by frame 0"
+        );
+        let plain_zero = plain
+            .state(0, "sparks")
+            .and_then(|state| state.particles.as_ref())
+            .ok_or("plain frame 0 should have particles")?;
+        assert_ne!(
+            frame_zero, plain_zero,
+            "pre_roll frame 0 must differ from an un-warmed frame 0"
+        );
+
+        let warm_frames = usize::try_from(12 - PRE_ROLL)?;
+        for frame in 0..warm_frames {
+            let warmed_state = warmed
+                .state(frame, "sparks")
+                .and_then(|state| state.particles.as_ref())
+                .ok_or("missing warmed state")?;
+            let shifted_state = plain
+                .state(frame + usize::try_from(PRE_ROLL)?, "sparks")
+                .and_then(|state| state.particles.as_ref())
+                .ok_or("missing shifted state")?;
+            assert_eq!(
+                warmed_state,
+                shifted_state,
+                "pre_roll frame {frame} must match plain frame {}",
+                frame + usize::try_from(PRE_ROLL)?
+            );
+        }
         Ok(())
     }
 }

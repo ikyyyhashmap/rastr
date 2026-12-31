@@ -74,6 +74,10 @@ pub struct CanvasSpec {
     pub background: String,
 }
 
+fn default_depth_test() -> bool {
+    true
+}
+
 /// A declarative element in the scene.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +133,11 @@ pub struct ElementSpec {
     /// 3D Z-axis rotation in degrees (added to 2D rotation).
     #[serde(default, alias = "rotateZ")]
     pub rotate_z: Option<AnimScalar>,
+    /// Whether this quad depth-tests against the shared 3D Z-buffer
+    /// (defaults to `true`). When `false`, the quad composites in painter's
+    /// order without Z-buffer rejection or writes.
+    #[serde(default = "default_depth_test")]
+    pub depth_test: bool,
     /// Anchor point shorthand (equivalent to `transform.anchor`).
     #[serde(default)]
     pub anchor: Option<AnimVec2>,
@@ -852,6 +861,8 @@ pub struct NormalizedElement {
     pub rotate_y: AnimScalar,
     /// 3D Z rotation animation channel.
     pub rotate_z: AnimScalar,
+    /// Whether this quad depth-tests against the shared 3D Z-buffer.
+    pub depth_test: bool,
     /// Time remap from global outer frames to this element's local timeline.
     pub time_remap: TimeRemap,
     /// Local active range in the element's native timeline (used for tween

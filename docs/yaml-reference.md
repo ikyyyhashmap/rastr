@@ -70,6 +70,7 @@ declaration order. Fields:
 | `mask` | mapping `{target, mode}` | optional | `target` element id, `mode`: `alpha`, `alpha_inverted`/`inverted_alpha`, `luma`, `luma_inverted`. |
 | `matte_only` | bool (alias `is_matte`) | default `false` | Render this layer only as a mask source; it is hidden from direct output. |
 | `is_3d` | bool (alias `is3D`) | default `false` | Participate in the unified 3D world (camera, 3D parents, Z-buffer). |
+| `depth_test` | bool | default `true` | Test this 3D quad against the shared Z-buffer. When `false`, the quad composites in painter's order (no Z-buffer rejection or z write) while still contributing to autofocus depth. |
 | `z` | `AnimScalar` | default `0` | 3D depth in pixels (positive = farther from camera, negative = closer). |
 | `rotate_x` / `rotate_y` / `rotate_z` | `AnimScalar` | default `0` | 3D X/Y/Z rotation in degrees (aliases `rotateX`, `rotateY`, `rotateZ`). |
 | `effects` | list of effects | default `[]` | Per-element effect stack. `post_effects` is accepted as an alias for this key on an element. |
@@ -386,6 +387,7 @@ simulation:
   dim: [3, 3]                    # optional, defaults to element dim at range start; non-negative
   fill_over_life: ["#ffd166", "#ff3b6b"]  # optional color string or non-empty list; defaults to [fill]
   restitution: 0.62              # optional, [0, 1], default 0.6
+  pre_roll: 0                    # optional non-negative integer frames simulated before the active range, default 0
 ```
 
 - Randomness comes strictly from `SplitMix64::new(seed)` (no OS entropy).
@@ -394,6 +396,12 @@ simulation:
   `age / (lifetime - 1)` and is quantized to RGB bytes.
 - Particles age one frame per frame, are retained while `age < lifetime`, and
   bounce off canvas bounds with `restitution`.
+- `pre_roll` advances the deterministic simulation for that many frames before
+  the element's active range begins (including SplitMix64 progression, aging,
+  spawning, gravity, and bounds bounces), so particles already exist at the
+  first visible frame. Pre-roll frames are not emitted into per-frame output;
+  the result matches the same simulation shifted earlier by `pre_roll` frames.
+  Non-integer or negative values are rejected.
 - If the element omits `fill`, the first `fill_over_life` stop is used as the
   element fill.
 - **Rendering constraint:** particle clouds currently require the fast path:
