@@ -26,7 +26,7 @@ use rastr_backend::execute_rbc;
 use rastr_compiler::eval::evaluate_frame_time;
 use rastr_compiler::spec::TimeRemap;
 use rastr_compiler::{
-    Curve, NormalizedLens, NormalizedScene, NormalizedShutter, ToneMap, compile_scene,
+    Curve, FocusMode, NormalizedLens, NormalizedScene, NormalizedShutter, ToneMap, compile_scene,
     compile_scene_at_times, compile_scene_to_frames, compile_scene_to_rbc_with_jobs, compile_yaml,
     compile_yaml_with_base_dir, evaluate_scene_hierarchy, expand, exposure_multiplier,
     linear_to_srgb, plan_summary, shutter_sample_times, srgb_to_linear, thin_lens_coc_mm,
@@ -1638,8 +1638,11 @@ fn optics_math_and_render_behavior_are_deterministic() -> Result<(), Box<dyn Err
         focal_length_mm: 35.0,
         sensor_width_mm: 36.0,
         f_stop: 2.8,
-        focus_distance: rastr_compiler::AnimScalar::Static(1500.0),
+        focus_distance: Some(rastr_compiler::AnimScalar::Static(1500.0)),
         max_coc_px: 24.0,
+        focus_mode: FocusMode::Manual,
+        focus_target_id: None,
+        af_smoothing: 0.0,
     };
     if thin_lens_coc_mm(35.0, 2.8, 1500.0, 1500.0) != 0.0
         || thin_lens_coc_px(&lens, 1500.0, 1080, 1500.0) != 0.0

@@ -678,16 +678,20 @@ pub(crate) fn validate_camera(
         });
     }
     if let Some(lens) = &camera.lens {
-        let focus = sample_scalar(&lens.focus_distance, time, range);
-        if !focus.is_finite() || focus <= lens.focal_length_mm {
-            return Err(CompileError::InvalidGeometry {
-                id: "<camera3d.lens>".to_string(),
-                message: format!(
-                    "lens.focus_distance at time {time} must be finite and > focal_length_mm ({}), found {focus}",
-                    lens.focal_length_mm
-                ),
-            });
+        if let Some(channel) = &lens.focus_distance {
+            let focus = sample_scalar(channel, time, range);
+            if !focus.is_finite() || focus <= lens.focal_length_mm {
+                return Err(CompileError::InvalidGeometry {
+                    id: "<camera3d.lens>".to_string(),
+                    message: format!(
+                        "lens.focus_distance at time {time} must be finite and > focal_length_mm ({}), found {focus}",
+                        lens.focal_length_mm
+                    ),
+                });
+            }
         }
+        // If focus_distance is None the lens uses autofocus (center or target);
+        // that field is validated elsewhere (compile_3d_physical or spec validate).
     }
     Ok(())
 }

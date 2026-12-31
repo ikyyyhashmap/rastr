@@ -8,7 +8,7 @@
 use rastr_backend::execute_frame;
 use rastr_compiler::layers3d::resolve_world_matrices;
 use rastr_compiler::{
-    AnimScalar, CompileAssets, Curve, HdrBuffer, Mat4, NormalizedBloom, NormalizedLens,
+    AnimScalar, CompileAssets, Curve, FocusMode, HdrBuffer, Mat4, NormalizedBloom, NormalizedLens,
     NormalizedShutter, Transform2D, apply_bloom_hdr, apply_dof_hdr, bake_simulations,
     compile_scene, compile_scene_at_times, compile_scene_to_frames, evaluate_scene_hierarchy,
     evaluate_scene_simulated, expand, shutter_sample_times, thin_lens_coc_mm, thin_lens_coc_px,
@@ -1173,8 +1173,11 @@ fn normalized_lens(f_stop: f64) -> NormalizedLens {
         focal_length_mm: 35.0,
         sensor_width_mm: 36.0,
         f_stop,
-        focus_distance: AnimScalar::Static(1000.0),
+        focus_distance: Some(AnimScalar::Static(1000.0)),
         max_coc_px: 128.0,
+        focus_mode: FocusMode::Manual,
+        focus_target_id: None,
+        af_smoothing: 0.0,
     }
 }
 

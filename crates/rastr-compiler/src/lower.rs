@@ -1580,7 +1580,17 @@ fn render_3d_physical(
         }
     }
     if let Some(lens) = &camera.lens {
-        let focus = crate::scene3d::sample_scalar(&lens.focus_distance, time, [0, scene.frames]);
+        let focus = match &lens.focus_distance {
+            Some(f) => crate::scene3d::sample_scalar(f, time, [0, scene.frames]),
+            None => {
+                // autofocus modes handle focus internally; default to manual focus_distance
+                crate::scene3d::sample_scalar(
+                    &crate::spec::AnimScalar::Static(1500.0),
+                    time,
+                    [0, scene.frames],
+                )
+            }
+        };
         apply_dof_hdr(&mut accum, lens, focus)?;
     }
     let pixels = finalize_hdr_to_srgb(

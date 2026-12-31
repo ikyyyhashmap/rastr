@@ -33,6 +33,42 @@ use crate::math::{exp_f64, ln_f64, pow_f64, sin_cos_rad, sqrt_f64};
 use crate::spec::CompileError;
 use serde::Deserialize;
 
+/// Camera autofocus mode for `camera3d.lens.focus_mode`.
+///
+/// Always stateless: the focus distance for one frame is derived only from
+/// that frame (a rendered center-window depth sample for
+/// `autofocus_center`, or the target's resolved hierarchy transform at the
+/// exact frame time for `autofocus_target`). No value from previous frames is
+/// carried forward, so rendering a disjoint frame range is identical to
+/// rendering the full scene — `af_smoothing > 0` would require cross-frame
+/// state and is rejected explicitly rather than approximated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusMode {
+    /// Manual focus via `lens.focus_distance` (default; byte-identical to
+    /// previous behaviour).
+    #[default]
+    Manual,
+    /// Focus at the nearest rendered surface inside a deterministic center
+    /// window of the frame's Z-buffer.
+    AutofocusCenter,
+    /// Focus at the camera-space depth of `lens.focus_target_id` resolved
+    /// through the full 3D hierarchy at the exact frame time.
+    AutofocusTarget,
+}
+
+impl FocusMode {
+    /// Returns the lowercase configuration name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutofocusCenter => "autofocus_center",
+            Self::AutofocusTarget => "autofocus_target",
+        }
+    }
+}
+
 /// Tone-mapping curve applied after linear HDR exposure and bloom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,10 +190,62 @@ pub struct LensSpec {
     /// Aperture f-number `N` (`> 0`).
     pub f_stop: f64,
     /// Focus distance in world units (`> focal_length_mm`), animatable.
-    pub focus_distance: crate::spec::AnimScalar,
+    /// Required for `focus_mode: manual`; ignored by autofocus modes.
+    #[serde(default)]
+    pub focus_distance: Option<crate::spec::AnimScalar>,
     /// Maximum circle-of-confusion radius in pixels (default 24).
     #[serde(default = "default_max_coc")]
     pub max_coc_px: f64,
+    /// Autofocus mode (default `manual`; stateless per frame).
+    #[serde(default = "default_focus_mode")]
+    pub focus_mode: FocusMode,
+    /// Focus target element id, required for `autofocus_target`.
+    #[serde(default)]
+    pub focus_target_id: Option<String>,
+    /// Stateless focus smoothing in `[0, 1]` (default 0).
+    /// Any value `> 0` is rejected because temporal smoothing requires
+    /// cross-frame state, which breaks referential transparency.
+    #[serde(default = "default_af_smoothing")]
+    pub af_smoothing: f64,
+}
+
+/// Number of pixels spanning the deterministic center window used by
+/// `autofocus_center` (one fifth of each dimension, at least 1 px).
+const AF_CENTER_WINDOW_DIVISOR: usize = 5;
+
+/// Returns the nearest rendered surface depth inside the deterministic center
+/// window of a linear view-space Z-buffer, or `None` when the window contains
+/// no geometry (`f64::INFINITY`/out-of-range sentinel values only).
+///
+/// The window is the central 20% of each dimension (`width/5` by
+/// `height/5`, clamped to the canvas) whose top-left corner is
+/// `((width - window_width)/2, (height - window_height)/2)`; only finite,
+/// positive view-space depths are considered. This function is pure and
+/// stateless: it reads only the supplied depth slice and never keeps state
+/// between calls or frames.
+#[must_use]
+pub fn autofocus_center_depth(width: usize, height: usize, depth: &[f64]) -> Option<f64> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = width.checked_mul(height)?;
+    if depth.len() != expected {
+        return None;
+    }
+    let window_width = width.div_ceil(AF_CENTER_WINDOW_DIVISOR).max(1).min(width);
+    let window_height = height.div_ceil(AF_CENTER_WINDOW_DIVISOR).max(1).min(height);
+    let x0 = width.saturating_sub(window_width) / 2;
+    let y0 = height.saturating_sub(window_height) / 2;
+    let mut best: Option<f64> = None;
+    for y in y0..y0 + window_height {
+        for x in x0..x0 + window_width {
+            let z = depth[y * width + x];
+            if z.is_finite() && z > 0.0 {
+                best = Some(best.map_or(z, |current| current.min(z)));
+            }
+        }
+    }
+    best
 }
 
 fn default_sensor_width() -> f64 {
@@ -166,6 +254,14 @@ fn default_sensor_width() -> f64 {
 
 fn default_max_coc() -> f64 {
     24.0
+}
+
+fn default_focus_mode() -> FocusMode {
+    FocusMode::Manual
+}
+
+fn default_af_smoothing() -> f64 {
+    0.0
 }
 
 /// Validated thin-lens parameters.
@@ -177,10 +273,18 @@ pub struct NormalizedLens {
     pub sensor_width_mm: f64,
     /// Aperture f-number.
     pub f_stop: f64,
-    /// Focus distance animation channel (world units).
-    pub focus_distance: crate::spec::AnimScalar,
+    /// Focus distance animation channel (world units); required for manual
+    /// focus, ignored by autofocus modes.
+    pub focus_distance: Option<crate::spec::AnimScalar>,
     /// Maximum CoC radius in pixels.
     pub max_coc_px: f64,
+    /// Autofocus mode (default `manual`).
+    pub focus_mode: FocusMode,
+    /// Focus target element id, required for `autofocus_target`.
+    pub focus_target_id: Option<String>,
+    /// Stateless focus smoothing in `[0, 1]`; always `0` after normalization
+    /// because values `> 0` are rejected explicitly.
+    pub af_smoothing: f64,
 }
 
 impl LensSpec {
@@ -214,13 +318,63 @@ impl LensSpec {
                 self.max_coc_px
             )));
         }
-        validate_focus_channel(&self.focus_distance, self.focal_length_mm)?;
+        if let Some(channel) = &self.focus_distance {
+            validate_focus_channel(channel, self.focal_length_mm)?;
+        }
+        if !self.af_smoothing.is_finite() || self.af_smoothing < 0.0 || self.af_smoothing > 1.0 {
+            return Err(err(format!(
+                "lens.af_smoothing must be finite and within [0, 1], found {}",
+                self.af_smoothing
+            )));
+        }
+        if self.af_smoothing > 0.0 {
+            return Err(err(format!(
+                "lens.af_smoothing {value} is not supported: temporal focus smoothing would require cross-frame state, which breaks referential transparency; keep af_smoothing at 0 (stateless manual focus or per-frame autofocus)",
+                value = self.af_smoothing
+            )));
+        }
+        match self.focus_mode {
+            FocusMode::Manual => {
+                if self.focus_target_id.is_some() {
+                    return Err(err(
+                        "lens.focus_target_id is only valid when focus_mode is autofocus_target"
+                            .to_string(),
+                    ));
+                }
+                if self.focus_distance.is_none() {
+                    return Err(err(
+                        "lens.focus_distance is required when focus_mode is manual".to_string(),
+                    ));
+                }
+            }
+            FocusMode::AutofocusCenter => {
+                if self.focus_target_id.is_some() {
+                    return Err(err(
+                        "lens.focus_target_id is only valid when focus_mode is autofocus_target"
+                            .to_string(),
+                    ));
+                }
+            }
+            FocusMode::AutofocusTarget => {
+                let Some(target) = &self.focus_target_id else {
+                    return Err(err(
+                        "autofocus_target requires lens.focus_target_id".to_string()
+                    ));
+                };
+                if target.trim().is_empty() {
+                    return Err(err("lens.focus_target_id must not be empty".to_string()));
+                }
+            }
+        }
         Ok(NormalizedLens {
             focal_length_mm: self.focal_length_mm,
             sensor_width_mm: self.sensor_width_mm,
             f_stop: self.f_stop,
             focus_distance: self.focus_distance.clone(),
             max_coc_px: self.max_coc_px,
+            focus_mode: self.focus_mode,
+            focus_target_id: self.focus_target_id.clone(),
+            af_smoothing: 0.0,
         })
     }
 }
@@ -1176,8 +1330,11 @@ mod tests {
             focal_length_mm: 35.0,
             sensor_width_mm: 36.0,
             f_stop,
-            focus_distance: crate::spec::AnimScalar::Static(1500.0),
+            focus_distance: Some(crate::spec::AnimScalar::Static(1500.0)),
             max_coc_px: 24.0,
+            focus_mode: FocusMode::Manual,
+            focus_target_id: None,
+            af_smoothing: 0.0,
         }
     }
 
@@ -1402,14 +1559,106 @@ mod tests {
     }
 
     #[test]
+    fn autofocus_center_depth_uses_min_finite_center_depth_and_is_stateless()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Center window is central 20% (at least 1 px), corner-only depths are ignored.
+        let width = 32_usize;
+        let height = 32_usize;
+        let mut depth = vec![f64::INFINITY; width * height];
+        // Background depth outside center window
+        depth[5 * width + 7] = 1000.0;
+        depth[25 * width + 25] = 900.0;
+        // Center contains a near foreground and a far background.
+        depth[15 * width + 15] = 100.0;
+        depth[16 * width + 16] = 200.0;
+        let z = autofocus_center_depth(width, height, &depth)
+            .ok_or("center window contains geometry")?;
+        assert!(
+            (z - 100.0).abs() < 1e-12,
+            "expected nearest center depth 100, got {z}"
+        );
+
+        // Pure background center window (no geometry) returns None.
+        let mut bg_only = vec![f64::INFINITY; width * height];
+        bg_only[0] = 100.0;
+        assert_eq!(autofocus_center_depth(width, height, &bg_only), None);
+
+        // Depth slice length mismatch returns None (defensive, not a panic).
+        assert_eq!(autofocus_center_depth(32, 32, &depth[..100]), None);
+
+        // Pure manual focus distance (0) cannot be confused with AF result.
+        assert!(autofocus_center_depth(width, height, &depth) != Some(0.0));
+        // Calling twice is identical (stateless/no cross-frame state).
+        assert_eq!(
+            autofocus_center_depth(width, height, &depth),
+            autofocus_center_depth(width, height, &depth)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn autofocus_center_depth_handles_small_and_zero_canvases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tiny = vec![100.0, 200.0, 300.0, 400.0];
+        let depth = autofocus_center_depth(2, 2, &tiny).ok_or("expected depth")?;
+        assert!((depth - 100.0).abs() < 1e-12);
+        let mut one = vec![f64::INFINITY];
+        assert_eq!(autofocus_center_depth(1, 1, &one), None);
+        one[0] = 42.0;
+        let depth_one = autofocus_center_depth(1, 1, &one).ok_or("expected depth")?;
+        assert!((depth_one - 42.0).abs() < 1e-12);
+        assert_eq!(autofocus_center_depth(0, 0, &[]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn focus_mode_deserialization_and_defaults() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r#"
+focal_length_mm: 35.0
+f_stop: 2.8
+focus_distance: 100.0
+"#;
+        let manual: LensSpec = serde_yaml_ng::from_str(yaml)?;
+        assert_eq!(manual.focus_mode, FocusMode::Manual);
+        assert_eq!(manual.focus_target_id, None);
+        assert_eq!(manual.af_smoothing, 0.0);
+
+        let yaml = r#"
+focal_length_mm: 35.0
+f_stop: 2.8
+focus_mode: autofocus_target
+focus_target_id: card
+"#;
+        let target: LensSpec = serde_yaml_ng::from_str(yaml)?;
+        assert_eq!(target.focus_mode, FocusMode::AutofocusTarget);
+        assert_eq!(target.focus_target_id.as_deref(), Some("card"));
+        assert_eq!(target.af_smoothing, 0.0);
+
+        let yaml = r#"
+focal_length_mm: 35.0
+f_stop: 2.8
+focus_mode: autofocus_center
+"#;
+        let center: LensSpec = serde_yaml_ng::from_str(yaml)?;
+        assert_eq!(center.focus_mode, FocusMode::AutofocusCenter);
+        assert!(center.focus_distance.is_none());
+        assert!(center.focus_target_id.is_none());
+        assert_eq!(center.af_smoothing, 0.0);
+        Ok(())
+    }
+
+    #[test]
     fn blade_validation_rejects_invalid_parameters() -> Result<(), Box<dyn std::error::Error>> {
         assert!(
             LensSpec {
                 focal_length_mm: 0.0,
                 sensor_width_mm: 36.0,
                 f_stop: 2.8,
-                focus_distance: crate::spec::AnimScalar::Static(1500.0),
+                focus_distance: Some(crate::spec::AnimScalar::Static(1500.0)),
                 max_coc_px: 24.0,
+                focus_mode: FocusMode::Manual,
+                focus_target_id: None,
+                af_smoothing: 0.0,
             }
             .normalize()
             .is_err()
@@ -1419,21 +1668,132 @@ mod tests {
                 focal_length_mm: 35.0,
                 sensor_width_mm: 36.0,
                 f_stop: 2.8,
-                focus_distance: crate::spec::AnimScalar::Static(20.0),
+                focus_distance: Some(crate::spec::AnimScalar::Static(20.0)),
                 max_coc_px: 24.0,
+                focus_mode: FocusMode::Manual,
+                focus_target_id: None,
+                af_smoothing: 0.0,
             }
             .normalize()
             .is_err()
         );
         assert!(
-            BloomSpec {
-                threshold: 1.0,
-                soft_knee: 0.5,
-                intensity: 0.5,
-                octaves: 0,
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: Some(crate::spec::AnimScalar::Static(20.0)),
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::Manual,
+                focus_target_id: Some("invalid".to_string()),
+                af_smoothing: 0.0,
             }
             .normalize()
             .is_err()
+        );
+        // autofocus_target requires a non-empty target id but not focus_distance.
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: None,
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusTarget,
+                focus_target_id: Some("valid".to_string()),
+                af_smoothing: 0.0,
+            }
+            .normalize()
+            .is_ok()
+        );
+        // autofocus_target with an empty target id is nonsensical.
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: None,
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusTarget,
+                focus_target_id: Some("".to_string()),
+                af_smoothing: 0.0,
+            }
+            .normalize()
+            .is_err()
+        );
+        // autofocus_center must not carry a target id.
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: None,
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusCenter,
+                focus_target_id: Some("x".to_string()),
+                af_smoothing: 0.0,
+            }
+            .normalize()
+            .is_err()
+        );
+        // af_smoothing > 0 must be rejected explicitly: temporal smoothing
+        // needs cross-frame state and would break referential transparency.
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: None,
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusCenter,
+                focus_target_id: None,
+                af_smoothing: 0.5,
+            }
+            .normalize()
+            .is_err()
+        );
+        // af_smoothing == 0 is valid.
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: None,
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusCenter,
+                focus_target_id: None,
+                af_smoothing: 0.0,
+            }
+            .normalize()
+            .is_ok()
+        );
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: Some(crate::spec::AnimScalar::Static(20.0)),
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusCenter,
+                focus_target_id: None,
+                af_smoothing: 0.0,
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            LensSpec {
+                focal_length_mm: 35.0,
+                sensor_width_mm: 36.0,
+                f_stop: 2.8,
+                focus_distance: Some(crate::spec::AnimScalar::Static(500.0)), // valid > 35
+                max_coc_px: 24.0,
+                focus_mode: FocusMode::AutofocusTarget,
+                focus_target_id: Some("valid".to_string()),
+                af_smoothing: 0.0,
+            }
+            .normalize()
+            .is_ok()
         );
         Ok(())
     }

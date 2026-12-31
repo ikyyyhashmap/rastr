@@ -290,6 +290,12 @@ pub enum CompileError {
         /// Missing target id.
         target: String,
     },
+    /// `camera3d.lens.focus_target_id` references an element that does not exist.
+    #[error("camera3d.lens focus_target_id `{target}` does not exist")]
+    UnknownFocusTarget {
+        /// Missing focus target id.
+        target: String,
+    },
     /// Invalid mask configuration.
     #[error("element `{id}`: invalid mask: {message}")]
     InvalidMask {
