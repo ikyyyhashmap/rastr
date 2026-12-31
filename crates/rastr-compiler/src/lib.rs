@@ -22,6 +22,7 @@ pub mod assets;
 pub mod camera_optics;
 pub mod composite;
 pub mod effects;
+pub mod emit_v2;
 pub mod eval;
 pub mod expand;
 pub mod keyframes;
