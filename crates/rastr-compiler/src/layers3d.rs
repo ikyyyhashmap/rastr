@@ -246,7 +246,7 @@ fn resolve_camera(
                 // to pixels for a scene with 3D layers but no explicit camera.
                 let fov = 45.0_f64;
                 let (sin_half, cos_half) = sin_cos_deg(fov * 0.5);
-                let focal = sin_half / cos_half;
+                let focal = cos_half / sin_half;
                 let distance = focal * height as f64 * 0.5;
                 NormalizedCamera3d {
                     pos: crate::scene3d::AnimVec3::Static([0.0, 0.0, distance]),
@@ -283,13 +283,13 @@ fn resolve_camera(
     }
     let true_up = v_normalize(v_cross(right, forward));
     let (sin_half, cos_half) = sin_cos_deg(fov * 0.5);
-    if cos_half.abs() <= 1e-12 {
+    if sin_half.abs() <= 1e-12 {
         return Err(CompileError::InvalidGeometry {
             id: "<camera3d>".to_string(),
             message: "camera3d fov is degenerate".to_string(),
         });
     }
-    let focal = sin_half / cos_half;
+    let focal = cos_half / sin_half;
     Ok(CameraFrame {
         pos,
         right,
@@ -1034,6 +1034,58 @@ elements:
         assert!(
             rgb[2] > rgb[0],
             "later painter-order blue quad must win tie, got {rgb:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pinhole_fov_zooms_in_when_smaller_and_maps_z0_one_to_one() -> Result<(), CompileError> {
+        let render_at_fov = |fov_deg: f64, d: f64| -> Result<Vec<u8>, CompileError> {
+            let yaml = format!(
+                "\
+canvas: {{width: 64, height: 64, fps: 30/1, frames: 1, background: \"#000000\"}}
+camera3d:
+  pos: [0, 0, {d}]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: {fov_deg}
+  near: 1
+  far: 1000
+elements:
+  - id: card
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [16, 16]
+    dim: [32, 32]
+    fill: \"#ff0000\"
+    z: 0
+"
+            );
+            let scene = compile_scene_with_base_dir(&yaml, &PathBuf::from("."))?;
+            let frames = compile_scene_to_frames(&scene)?;
+            rastr_backend::execute_frame(&frames[0]).map_err(|e| CompileError::InvalidGeometry {
+                id: "test".to_string(),
+                message: e.to_string(),
+            })
+        };
+        let count_red = |rgb: &[u8]| rgb.chunks_exact(3).filter(|p| p[0] > 200).count();
+
+        // Smaller vertical FOV (30 deg) must zoom IN relative to larger FOV (60 deg).
+        let wide = count_red(&render_at_fov(60.0, 64.0)?);
+        let narrow = count_red(&render_at_fov(30.0, 64.0)?);
+        assert!(
+            narrow > wide,
+            "narrower FOV (30 deg, {narrow} px) must zoom in past wider FOV (60 deg, {wide} px)"
+        );
+
+        // True pinhole 1:1 mapping at z = 0: fov = 2 * atan2(H/2, d).
+        let d = 100.0_f64;
+        let exact_fov = 2.0 * (32.0_f64 / d).atan().to_degrees();
+        let exact = count_red(&render_at_fov(exact_fov, d)?);
+        assert!(
+            (exact as isize - 32 * 32).abs() <= 64,
+            "exact pinhole FOV ({exact_fov:.4} deg) must map 32x32 quad ~1:1 (got {exact} px)"
         );
         Ok(())
     }

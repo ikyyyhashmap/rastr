@@ -431,7 +431,7 @@ elements:
     check_digest(
         "euler_tilted_frame",
         sha256_hex(&rgb),
-        "c94dd34ec0bfdb94ee8103f15fe00f2c2cf0d28db43b7b8f2ab01ecc6f48286d",
+        "cb1613ee540b875a7c13de21ee729214e5971f3ea360fa92e756d1948c3094f0",
     );
     Ok(())
 }
@@ -661,7 +661,7 @@ elements:
     check_digest(
         "intersecting_tilted_quads",
         sha256_hex(&intersecting),
-        "a898fddae7f1498357c5d90540525f1a8497d522abf1d11d3f53cbdce3041691",
+        "eb207edc3a5a3d26905e38f4265f6a0b23b52b00f080c1846182432ef04857a9",
     );
     Ok(())
 }
@@ -956,12 +956,12 @@ canvas:
   frames: 1
   background: \"#000000\"
 camera3d:
-  pos: [0, 0, 5]
+  pos: [0, 0, 45]
   target: [0, 0, 0]
   up: [0, 1, 0]
   fov_deg: 50
-  near: 1.0
-  far: 50
+  near: 25.0
+  far: 200
 elements:
   - id: crossing
     range: [0, 1]
@@ -1003,7 +1003,7 @@ elements:
     check_digest(
         "near_plane_crossing",
         sha256_hex(&crossing),
-        "3fdb48f25aa8d52cafc2a368839af59f73694c55e2fab0e6912bb9317cda0098",
+        "2832fb191de02af7b9b415247532f8edc6cb4b4d7a6a836c7476421f7f7fe7e4",
     );
     Ok(())
 }

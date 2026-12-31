@@ -89,6 +89,31 @@ def convert_track(kfs):
     out = []
     for idx, kf in enumerate(kfs):
         nxt = kfs[idx + 1] if idx + 1 < len(kfs) else None
+        interp = str(kf.get("i", "LINEAR")).upper()
+        if interp == "OSCILLATE" and nxt is not None:
+            # Sample Keyflow OSCILLATE segments into deterministic linear keys
+            # instead of freezing at the first keyframe via `hold`.
+            v0 = float(kf["v"])
+            v1 = float(nxt["v"])
+            t0 = float(kf["t"])
+            t1 = float(nxt["t"])
+            freq = max(0.05, float(kf.get("pa", 1.0) or 1.0))
+            phase = float(kf.get("pc", 0.0) or 0.0)
+            span_s = max(0.0, (t1 - t0) / 1000.0)
+            steps = max(4, min(64, int(round(span_s * freq * 8.0))))
+            amp = (v1 - v0) * 0.5
+            mid = (v0 + v1) * 0.5
+            for s in range(steps):
+                ts = t0 + (t1 - t0) * (s / steps)
+                val = mid + amp * math.cos(2.0 * math.pi * freq * (ts - t0) / 1000.0 + phase)
+                out.append(
+                    {
+                        "frame": frame_of(ts),
+                        "value": number(val),
+                        "ease_out": "linear",
+                    }
+                )
+            continue
         out.append(
             {
                 "frame": frame_of(kf["t"]),
@@ -282,16 +307,20 @@ def fx_map(entry, adjustment=False):
         radius_px = radius_norm * 0.10 * CANVAS
         if radius_px <= 0.0:
             radius_px = 0.5
-        # Keyflow's glow denominator is max(1 - 0.95*spread, 0.05); its halo
-        # color defaults to the Tint RGB (white) rather than source colour.
-        spread_gain = 1.0 / max(1.0 - 0.95 * max(0.0, min(1.0, spread)), 0.05)
+        # Soft energy-conserving glow mapping: avoid 20x clipping from raw
+        # 1/(1-0.95*spread) and fold falloff into effective intensity.
+        spread_c = max(0.0, min(1.0, spread))
+        falloff_c = max(0.0, min(1.0, falloff))
+        spread_gain = 1.0 + 1.5 * spread_c
+        falloff_gain = 1.0 - 0.35 * falloff_c
+        eff_intensity = max(0.0, min(4.0, exposure * spread_gain * falloff_gain * 0.55))
         color_mode = int(float(vals.get("colorMode", 0.0) or 0.0))
         out = {
             "type": "glow",
             "threshold": number(thr),
             "softness": number(max(0.0, min(1.0, softness))),
             "radius": number(max(0.5, min(512.0, radius_px))),
-            "intensity": number(max(0.0, min(10.0, exposure * spread_gain))),
+            "intensity": number(eff_intensity),
         }
         if adjustment:
             # The global adjustment-layer glow operates on the full frame; its
@@ -622,11 +651,17 @@ def convert_layer(layer, project, manifest, assets_dir, mask_info):
         elem["z"] = number(-float(project["transformZ"][lid]))
 
     opacity = float(project.get("opacity", {}).get(lid, 1.0) or 1.0)
-    elem["opacity"] = number(opacity)
+    blend_opacity = project.get("blendOpacity", {}).get(lid)
+    if blend_opacity is not None:
+        opacity *= max(0.0, min(1.0, float(blend_opacity)))
     blend_name = project.get("blendMode", {}).get(lid, "Normal")
     blend = BLEND_MAP.get(blend_name, "normal")
     if blend != "normal":
+        blend_strength = project.get("blendStrength", {}).get(lid)
+        if blend_strength is not None:
+            opacity *= max(0.0, min(1.0, float(blend_strength)))
         elem["blend"] = blend
+    elem["opacity"] = number(max(0.0, min(1.0, opacity)))
 
     is3d = bool(layer.get("is3D")) or bool(rx_track) or bool(ry_track) or bool(z_track) or elem.get("z", 0) != 0
     if is3d:
@@ -906,8 +941,9 @@ def main():
             elem["effects"] = effects
         elements.append(elem)
 
-    # Camera: Keyflow fixed frustum; world maps 1:1 at z=0 and -Z moves closer.
-    camera_fov = math.degrees(2.0 * math.atan2(CAMERA_DISTANCE, CANVAS * 0.5))
+    # True pinhole vertical FOV: 2 * atan2(H/2, distance) == 40.0034 deg so z=0
+    # maps 1:1 to canvas pixels under focal = cot(fov/2).
+    camera_fov = math.degrees(2.0 * math.atan2(CANVAS * 0.5, CAMERA_DISTANCE))
     camera_block = {
         "pos": [0.0, 0.0, number(CAMERA_DISTANCE)],
         "target": [0.0, 0.0, 0.0],

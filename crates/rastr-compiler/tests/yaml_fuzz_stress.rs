@@ -1681,7 +1681,7 @@ fn optics_math_and_render_behavior_are_deterministic() -> Result<(), Box<dyn Err
             "    pos: [8, 8]\n"
         };
         let yaml = format!(
-            "canvas:\n  width: 16\n  height: 16\n  fps: 30/1\n  frames: 2\n  background: \"#000000\"\ncamera3d:\n  pos: [0, 0, 5]\n  target: [0, 0, 0]\n  up: [0, 1, 0]\n  fov_deg: 50\n  near: 0.1\n  far: 50\n{optics}elements:\n  - id: card\n    range: [0, 2]\n    is_3d: true\n{motion_block}    anchor: [4, 4]\n    dim: [8, 8]\n    fill: \"#808080\"\n"
+            "canvas:\n  width: 16\n  height: 16\n  fps: 30/1\n  frames: 2\n  background: \"#000000\"\ncamera3d:\n  pos: [0, 0, 17]\n  target: [0, 0, 0]\n  up: [0, 1, 0]\n  fov_deg: 50\n  near: 0.1\n  far: 100\n{optics}elements:\n  - id: card\n    range: [0, 2]\n    is_3d: true\n{motion_block}    anchor: [4, 4]\n    dim: [8, 8]\n    fill: \"#808080\"\n"
         );
         let parsed = compile_scene(&yaml)?;
         let programs = compile_scene_to_frames(&parsed)?;
@@ -1714,7 +1714,7 @@ fn optics_math_and_render_behavior_are_deterministic() -> Result<(), Box<dyn Err
         return Err("bloom must change the render".into());
     }
     let focused = render_scene(
-        "  exposure_ev: 0.0\n  tone_map: none\n  lens: {focal_length_mm: 0.1, sensor_width_mm: 0.01, f_stop: 0.95, focus_distance: 5, max_coc_px: 24}\n",
+        "  exposure_ev: 0.0\n  tone_map: none\n  lens: {focal_length_mm: 0.1, sensor_width_mm: 0.01, f_stop: 0.95, focus_distance: 17, max_coc_px: 24}\n",
         false,
     )?;
     let defocused = render_scene(

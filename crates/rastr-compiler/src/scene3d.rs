@@ -1497,13 +1497,13 @@ pub fn render_model3d(
     let true_up = v_normalize(v_cross(right, forward));
     let aspect = width as f64 / height as f64;
     let (sin_half, cos_half) = sin_cos_deg(fov * 0.5);
-    if cos_half.abs() <= 1e-12 {
+    if sin_half.abs() <= 1e-12 {
         return Err(CompileError::InvalidGeometry {
             id: "<camera3d>".to_string(),
             message: "camera3d fov is degenerate".to_string(),
         });
     }
-    let focal = sin_half / cos_half;
+    let focal = cos_half / sin_half;
 
     let pos = sample_vec3(&transform.pos, local_time, local_range);
     let rot_x = sample_scalar(&transform.rot_x, local_time, local_range);
