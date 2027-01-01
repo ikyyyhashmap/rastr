@@ -27,7 +27,7 @@ use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
     CompileError, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
 };
-use rastr_ir::v2::{ResourcePoolV2, decode_rbc_v2, encode_rbc_v2};
+use rastr_ir::v2::{OpV2, ResourcePoolV2, decode_rbc_v2, encode_rbc_v2};
 use rastr_ir::{RseqWriter, asm, decode_rbc, decode_rseq, disasm, encode_rbc, read_rseq_file};
 use rastr_ir::{decode_rseq_v2, encode_rseq_v2};
 use std::fs::{self, File};
@@ -822,7 +822,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             .compile_frame(0)
             .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
         let mut summary = format!(
-            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_luts {}\nframe0_curves {}\npost_effects {}\n",
+            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_meshes {}\nframe0_luts {}\nframe0_curves {}\npost_effects {}\n",
             scene.width,
             scene.height,
             scene.fps.num,
@@ -836,11 +836,42 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                 .len(),
             program.ops.len(),
             compiler.pool().textures.len(),
+            compiler.pool().meshes.len(),
             compiler.pool().luts.len(),
             compiler.pool().curves.len(),
             scene.post_effects.len()
         );
         summary.push_str(&rastr_compiler::post_effect_plan_lines(&scene.post_effects));
+        for op in &program.ops {
+            match op {
+                OpV2::SetLighting(lighting) => {
+                    let dir = match &lighting.directional {
+                        Some(dir) => format!(
+                            "dir={:?} color={:?} intensity={:?} cast_shadow={}",
+                            dir.dir, dir.color, dir.intensity, dir.cast_shadow
+                        ),
+                        None => "none".to_string(),
+                    };
+                    summary.push_str(&format!(
+                        "lighting directional=({dir}) ambient_color={:?} ambient_intensity={:?} shadow_map_size={}\n",
+                        lighting.ambient.color, lighting.ambient.intensity, lighting.shadow_map_size
+                    ));
+                }
+                OpV2::DrawMesh3D(mesh) => {
+                    summary.push_str(&format!(
+                        "pbr_mesh slot={} base_color={:?} metallic={:?} roughness={:?} emissive={:?} opacity={} depth_test={}\n",
+                        mesh.mesh,
+                        mesh.material.base_color,
+                        mesh.material.metallic,
+                        mesh.material.roughness,
+                        mesh.material.emissive,
+                        mesh.opacity,
+                        mesh.depth_test
+                    ));
+                }
+                _ => {}
+            }
+        }
         return write_stdout(&summary);
     }
 

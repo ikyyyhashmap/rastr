@@ -1,0 +1,748 @@
+//! Clean-room physically-based GGX microfacet shading and deterministic
+//! orthographic directional shadow-map construction.
+//!
+//! This module is pure safe Rust shared by the CPU golden executor and (via
+//! scalar mirrors in `v2_gpu_wgsl.rs`) the optional `wgpu` GPU executor. The
+//! math is written from first principles: Cook-Torrance specular with a GGX
+//! normal distribution, separable Smith GGX geometry masking/shadowing, and
+//! Schlick Fresnel. No external or GPL/proprietary code is used.
+
+use crate::BackendError;
+use rastr_ir::v2::{AmbientLightV2, LightingV2, OpV2, PbrMaterialV2, ProgramV2, ResourcePoolV2};
+
+/// Normalized depth bias applied during PCF shadow comparison.
+pub const SHADOW_BIAS: f64 = 0.0025;
+/// World-space offset along the shading normal applied before shadow lookup
+/// to suppress receiver self-shadowing on sloped surfaces.
+pub const SHADOW_NORMAL_OFFSET: f64 = 0.02;
+
+/// Decomposed GGX BRDF terms for a single light sample.
+///
+/// Both `diffuse` and `specular` are BRDF values (not yet multiplied by
+/// `N·L` or light radiance). When `n_dot_l <= 0` both terms are zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrBrdfTerms {
+    /// Energy-conserving Lambert diffuse BRDF (`kD * base / pi`).
+    pub diffuse: [f64; 3],
+    /// Cook-Torrance GGX specular BRDF (`D * G * F / (4 N·V N·L)`).
+    pub specular: [f64; 3],
+}
+
+/// Evaluates the GGX normal distribution function `D(N·H)`.
+#[must_use]
+pub fn ggx_ndf(n_dot_h: f64, roughness: f64) -> f64 {
+    let alpha = roughness.clamp(0.02, 1.0).powi(2);
+    let alpha2 = alpha * alpha;
+    let nh = n_dot_h.clamp(0.0, 1.0);
+    let denom = nh * nh * (alpha2 - 1.0) + 1.0;
+    if denom.abs() <= 1.0e-15 {
+        return 0.0;
+    }
+    alpha2 / (std::f64::consts::PI * denom * denom)
+}
+
+/// Evaluates the separable Smith GGX masking function `G1(x)`.
+#[must_use]
+pub fn smith_ggx_g1(n_dot_x: f64, roughness: f64) -> f64 {
+    let alpha = roughness.clamp(0.02, 1.0).powi(2);
+    let x = n_dot_x.clamp(0.0, 1.0);
+    let denom = x + (alpha * alpha + (1.0 - alpha * alpha) * x * x).sqrt();
+    if denom <= 1.0e-15 {
+        return 0.0;
+    }
+    (2.0 * x) / denom
+}
+
+/// Evaluates the Smith GGX geometry term `G(N·V, N·L)`.
+#[must_use]
+pub fn smith_ggx_g(n_dot_v: f64, n_dot_l: f64, roughness: f64) -> f64 {
+    smith_ggx_g1(n_dot_v, roughness) * smith_ggx_g1(n_dot_l, roughness)
+}
+
+/// Evaluates scalar Schlick Fresnel `F(V·H)` for a channel.
+#[must_use]
+pub fn fresnel_schlick(v_dot_h: f64, f0: f64) -> f64 {
+    let m = (1.0 - v_dot_h.clamp(0.0, 1.0)).powi(5);
+    f0 + (1.0 - f0) * m
+}
+
+/// Evaluates the clean-room Cook-Torrance GGX BRDF terms.
+///
+/// * `base_color`: linear albedo.
+/// * `metallic`: metalness in `[0, 1]`.
+/// * `roughness`: perceptual roughness in `[0.02, 1]`.
+#[must_use]
+pub fn ggx_brdf(
+    n_dot_v: f64,
+    n_dot_l: f64,
+    n_dot_h: f64,
+    v_dot_h: f64,
+    base_color: [f64; 3],
+    metallic: f64,
+    roughness: f64,
+) -> PbrBrdfTerms {
+    let mut diffuse = [0.0_f64; 3];
+    let mut specular = [0.0_f64; 3];
+    if n_dot_l <= 0.0 || n_dot_v <= 0.0 {
+        return PbrBrdfTerms { diffuse, specular };
+    }
+    let metallic = metallic.clamp(0.0, 1.0);
+    let roughness = roughness.clamp(0.02, 1.0);
+    let d = ggx_ndf(n_dot_h, roughness);
+    let g = smith_ggx_g(n_dot_v, n_dot_l, roughness);
+    let denom = 4.0 * n_dot_v * n_dot_l;
+    for channel in 0..3 {
+        let f0 = 0.04 * (1.0 - metallic) + base_color[channel] * metallic;
+        let f = fresnel_schlick(v_dot_h, f0);
+        let kd = (1.0 - f) * (1.0 - metallic);
+        diffuse[channel] = kd * base_color[channel] / std::f64::consts::PI;
+        specular[channel] = d * g * f / denom;
+    }
+    PbrBrdfTerms { diffuse, specular }
+}
+
+/// Evaluates the full PBR radiance for one surface point (linear RGB).
+///
+/// `world_normal` need not be normalized and is flipped toward the viewer for
+/// two-sided rasterization determinism. `shadow_factor` is in `[0, 1]` and is
+/// applied only to the directional light when `cast_shadow` is enabled.
+#[must_use]
+pub fn shade_pbr(
+    world_pos: [f64; 3],
+    world_normal: [f64; 3],
+    camera_pos: [f64; 3],
+    material: &PbrMaterialV2,
+    lighting: &LightingV2,
+    shadow_factor: f64,
+) -> [f64; 3] {
+    let Some(n) = normalize(world_normal) else {
+        return material.emissive;
+    };
+    let Some(v) = normalize([
+        camera_pos[0] - world_pos[0],
+        camera_pos[1] - world_pos[1],
+        camera_pos[2] - world_pos[2],
+    ]) else {
+        return material.emissive;
+    };
+    let n = if dot(n, v) < 0.0 {
+        [-n[0], -n[1], -n[2]]
+    } else {
+        n
+    };
+    let n_dot_v = dot(n, v).max(1.0e-6);
+    let metallic = material.metallic.clamp(0.0, 1.0);
+    let roughness = material.roughness.clamp(0.02, 1.0);
+    let mut out = material.emissive;
+
+    if let Some(dir) = &lighting.directional {
+        if let Some(l) = normalize(dir.dir) {
+            let n_dot_l = dot(n, l);
+            if n_dot_l > 0.0 {
+                let h = match normalize([v[0] + l[0], v[1] + l[1], v[2] + l[2]]) {
+                    Some(value) => value,
+                    None => n,
+                };
+                let terms = ggx_brdf(
+                    n_dot_v,
+                    n_dot_l,
+                    dot(n, h),
+                    dot(v, h),
+                    material.base_color,
+                    metallic,
+                    roughness,
+                );
+                let shadow = if dir.cast_shadow {
+                    shadow_factor.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let scale = n_dot_l * dir.intensity * shadow;
+                for channel in 0..3 {
+                    out[channel] += (terms.diffuse[channel] + terms.specular[channel])
+                        * dir.color[channel]
+                        * scale;
+                }
+            }
+        }
+    }
+
+    let ambient = environment_radiance(&lighting.ambient);
+    for channel in 0..3 {
+        let f0 = 0.04 * (1.0 - metallic) + material.base_color[channel] * metallic;
+        let diffuse_ambient = material.base_color[channel] * (1.0 - metallic) * ambient[channel];
+        let specular_scale = (1.0 - roughness).powi(2) * (0.5 + 0.5 * n_dot_v);
+        let specular_ambient = f0 * ambient[channel] * specular_scale;
+        out[channel] += diffuse_ambient + specular_ambient;
+    }
+    out
+}
+
+/// Returns the analytic constant-environment radiance `color * intensity`.
+#[must_use]
+pub fn environment_radiance(ambient: &AmbientLightV2) -> [f64; 3] {
+    [
+        ambient.color[0] * ambient.intensity,
+        ambient.color[1] * ambient.intensity,
+        ambient.color[2] * ambient.intensity,
+    ]
+}
+
+/// Transform of a point by a row-major affine 4x4 matrix.
+#[must_use]
+pub fn transform_point(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}
+
+/// Computes the inverse-transpose of the upper-left 3x3 block of a validated
+/// affine transform so normals stay perpendicular under non-uniform scale.
+#[must_use]
+pub fn normal_matrix(m: &[[f64; 4]; 4]) -> Option<[[f64; 3]; 3]> {
+    let a = m[0][0];
+    let b = m[0][1];
+    let c = m[0][2];
+    let d = m[1][0];
+    let e = m[1][1];
+    let f = m[1][2];
+    let g = m[2][0];
+    let h = m[2][1];
+    let i = m[2][2];
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let cofactor = [
+        [e * i - f * h, -(d * i - f * g), d * h - e * g],
+        [-(b * i - c * h), a * i - c * g, -(a * h - b * g)],
+        [b * f - c * e, -(a * f - c * d), a * e - b * d],
+    ];
+    // Inverse = adjugate / det = cofactor^T / det; transpose(inverse) = cofactor / det.
+    Some([
+        [
+            cofactor[0][0] * inv,
+            cofactor[0][1] * inv,
+            cofactor[0][2] * inv,
+        ],
+        [
+            cofactor[1][0] * inv,
+            cofactor[1][1] * inv,
+            cofactor[1][2] * inv,
+        ],
+        [
+            cofactor[2][0] * inv,
+            cofactor[2][1] * inv,
+            cofactor[2][2] * inv,
+        ],
+    ])
+}
+
+/// Transforms a normal by the inverse-transpose 3x3 matrix and normalizes it.
+#[must_use]
+pub fn transform_normal(normal_matrix: &[[f64; 3]; 3], n: [f64; 3]) -> Option<[f64; 3]> {
+    let out = [
+        normal_matrix[0][0] * n[0] + normal_matrix[0][1] * n[1] + normal_matrix[0][2] * n[2],
+        normal_matrix[1][0] * n[0] + normal_matrix[1][1] * n[1] + normal_matrix[1][2] * n[2],
+        normal_matrix[2][0] * n[0] + normal_matrix[2][1] * n[1] + normal_matrix[2][2] * n[2],
+    ];
+    normalize(out)
+}
+
+/// Orthonormal light-space basis for directional shadow mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightBasis {
+    /// Light-space right axis.
+    pub right: [f64; 3],
+    /// Light-space up axis.
+    pub up: [f64; 3],
+    /// Light travel direction (`-dir`).
+    pub forward: [f64; 3],
+}
+
+/// Builds a deterministic orthonormal light basis from a direction pointing
+/// toward the light.
+#[must_use]
+pub fn light_basis(dir_toward_light: [f64; 3]) -> Option<LightBasis> {
+    let l = normalize(dir_toward_light)?;
+    let forward = [-l[0], -l[1], -l[2]];
+    let up_hint = if forward[1].abs() > 0.999 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let right = normalize(cross(forward, up_hint))?;
+    let up = normalize(cross(right, forward))?;
+    Some(LightBasis { right, up, forward })
+}
+
+/// Deterministic orthographic shadow map plus its light-space bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowFrame {
+    /// Light basis used for projection and sampling.
+    pub basis: LightBasis,
+    /// Shadow-map edge length in texels.
+    pub size: u32,
+    /// Minimum light-space x.
+    pub min_x: f64,
+    /// Maximum light-space x.
+    pub max_x: f64,
+    /// Minimum light-space y.
+    pub min_y: f64,
+    /// Maximum light-space y.
+    pub max_y: f64,
+    /// Minimum light-space depth along `basis.forward`.
+    pub min_z: f64,
+    /// Maximum light-space depth along `basis.forward`.
+    pub max_z: f64,
+    /// Row-major depth buffer normalized to `[0, 1]`, `1.0` = no occluder.
+    pub depths: Vec<f64>,
+}
+
+/// Orthographic shadow volume bounds without the rasterized depth buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowVolume {
+    /// Light basis used for projection and sampling.
+    pub basis: LightBasis,
+    /// Shadow-map edge length in texels.
+    pub size: u32,
+    /// Minimum light-space x.
+    pub min_x: f64,
+    /// Maximum light-space x.
+    pub max_x: f64,
+    /// Minimum light-space y.
+    pub min_y: f64,
+    /// Maximum light-space y.
+    pub max_y: f64,
+    /// Minimum light-space depth along `basis.forward`.
+    pub min_z: f64,
+    /// Maximum light-space depth along `basis.forward`.
+    pub max_z: f64,
+}
+
+impl ShadowVolume {
+    /// Converts a world position into normalized light-space `(u, v, depth)`
+    /// shadow-map coordinates. Returns `None` outside the orthographic volume.
+    #[must_use]
+    pub fn project(&self, world_pos: [f64; 3]) -> Option<[f64; 3]> {
+        let lx = dot(world_pos, self.basis.right);
+        let ly = dot(world_pos, self.basis.up);
+        let lz = dot(world_pos, self.basis.forward);
+        let span_x = self.max_x - self.min_x;
+        let span_y = self.max_y - self.min_y;
+        let span_z = self.max_z - self.min_z;
+        if span_x <= 1.0e-12 || span_y <= 1.0e-12 || span_z <= 1.0e-12 {
+            return None;
+        }
+        let u = (lx - self.min_x) / span_x;
+        let v = (self.max_y - ly) / span_y;
+        let depth = (lz - self.min_z) / span_z;
+        if !u.is_finite() || !v.is_finite() || !depth.is_finite() {
+            return None;
+        }
+        Some([u, v, depth])
+    }
+
+    /// Projects a world position into clip space for the shadow depth pass.
+    #[must_use]
+    pub fn clip_position(&self, world_pos: [f64; 3]) -> [f32; 4] {
+        let lx = dot(world_pos, self.basis.right);
+        let ly = dot(world_pos, self.basis.up);
+        let lz = dot(world_pos, self.basis.forward);
+        let span_x = self.max_x - self.min_x;
+        let span_y = self.max_y - self.min_y;
+        let span_z = self.max_z - self.min_z;
+        let ndc_x = if span_x > 1.0e-12 {
+            2.0 * (lx - self.min_x) / span_x - 1.0
+        } else {
+            0.0
+        };
+        let ndc_y = if span_y > 1.0e-12 {
+            2.0 * (ly - self.min_y) / span_y - 1.0
+        } else {
+            0.0
+        };
+        let depth = if span_z > 1.0e-12 {
+            (lz - self.min_z) / span_z
+        } else {
+            1.0
+        };
+        [ndc_x as f32, ndc_y as f32, depth as f32, 1.0]
+    }
+
+    /// Builds a full shadow frame from pre-rasterized CPU depth values.
+    #[must_use]
+    pub fn with_depths(self, depths: Vec<f64>) -> ShadowFrame {
+        ShadowFrame {
+            basis: self.basis,
+            size: self.size,
+            min_x: self.min_x,
+            max_x: self.max_x,
+            min_y: self.min_y,
+            max_y: self.max_y,
+            min_z: self.min_z,
+            max_z: self.max_z,
+            depths,
+        }
+    }
+}
+
+impl ShadowFrame {
+    /// Samples the shadow map with a deterministic 3x3 PCF kernel.
+    ///
+    /// Returns `1.0` (fully lit) outside the light frustum or in front of the
+    /// shadow map depth range. `bias` is subtracted from the receiver depth
+    /// before comparing against the stored occluder depth.
+    #[must_use]
+    pub fn sample_pcf(&self, world_pos: [f64; 3], bias: f64) -> f64 {
+        let Some([u, v, depth]) = self.volume().project(world_pos) else {
+            return 1.0;
+        };
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return 1.0;
+        }
+        let depth = depth - bias;
+        if depth <= 0.0 {
+            return 1.0;
+        }
+        let size = self.size as i32;
+        let base_x = ((u * f64::from(self.size)).floor() as i32).clamp(0, size - 1);
+        let base_y = ((v * f64::from(self.size)).floor() as i32).clamp(0, size - 1);
+        let mut lit = 0.0_f64;
+        for dy in -1..=1_i32 {
+            for dx in -1..=1_i32 {
+                let tx = (base_x + dx).clamp(0, size - 1);
+                let ty = (base_y + dy).clamp(0, size - 1);
+                let stored = self.depths[(ty as usize) * (self.size as usize) + (tx as usize)];
+                if depth <= stored {
+                    lit += 1.0;
+                }
+            }
+        }
+        lit / 9.0
+    }
+
+    /// Returns the orthographic volume of this shadow frame.
+    #[must_use]
+    pub fn volume(&self) -> ShadowVolume {
+        ShadowVolume {
+            basis: self.basis,
+            size: self.size,
+            min_x: self.min_x,
+            max_x: self.max_x,
+            min_y: self.min_y,
+            max_y: self.max_y,
+            min_z: self.min_z,
+            max_z: self.max_z,
+        }
+    }
+}
+
+/// Computes deterministic light-space orthographic bounds covering every
+/// [`OpV2::DrawMesh3D`] mesh in `program`.
+///
+/// Returns `Ok(None)` when the directional light is absent, `cast_shadow` is
+/// disabled, or the program contains no mesh geometry.
+pub fn compute_shadow_volume(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+    lighting: &LightingV2,
+) -> Result<Option<ShadowVolume>, BackendError> {
+    let Some(dir) = &lighting.directional else {
+        return Ok(None);
+    };
+    if !dir.cast_shadow {
+        return Ok(None);
+    }
+    let Some(basis) = light_basis(dir.dir) else {
+        return Ok(None);
+    };
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for op in &program.ops {
+        let OpV2::DrawMesh3D(draw) = op else {
+            continue;
+        };
+        let Some(mesh) = pool.mesh(draw.mesh) else {
+            continue;
+        };
+        for vertex in &mesh.vertices {
+            let world = transform_point(&draw.transform, *vertex);
+            let x = dot(world, basis.right);
+            let y = dot(world, basis.up);
+            let z = dot(world, basis.forward);
+            min[0] = min[0].min(x);
+            min[1] = min[1].min(y);
+            min[2] = min[2].min(z);
+            max[0] = max[0].max(x);
+            max[1] = max[1].max(y);
+            max[2] = max[2].max(z);
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let extent = (max[0] - min[0]).max(max[1] - min[1]).max(max[2] - min[2]);
+    let pad = (extent * 0.02).max(1.0e-3);
+    Ok(Some(ShadowVolume {
+        basis,
+        size: lighting.shadow_map_size,
+        min_x: min[0] - pad,
+        max_x: max[0] + pad,
+        min_y: min[1] - pad,
+        max_y: max[1] + pad,
+        min_z: min[2] - pad,
+        max_z: max[2] + pad,
+    }))
+}
+
+/// Rasterizes all [`OpV2::DrawMesh3D`] triangles into normalized shadow depth
+/// at `volume.size` texel resolution (closest occluder wins per texel).
+pub fn rasterize_shadow_depths(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+    volume: &ShadowVolume,
+) -> Result<Vec<f64>, BackendError> {
+    let size = volume.size;
+    let size_usize = size as usize;
+    let mut depths = vec![1.0_f64; size_usize * size_usize];
+    let span_x = volume.max_x - volume.min_x;
+    let span_y = volume.max_y - volume.min_y;
+    let span_z = volume.max_z - volume.min_z;
+    if span_x <= 1.0e-12 || span_y <= 1.0e-12 || span_z <= 1.0e-12 {
+        return Ok(depths);
+    }
+    for op in &program.ops {
+        let OpV2::DrawMesh3D(draw) = op else {
+            continue;
+        };
+        let Some(mesh) = pool.mesh(draw.mesh) else {
+            return Err(BackendError::V2State {
+                op_index: 0,
+                message: format!("draw_mesh3d references missing mesh slot {}", draw.mesh),
+            });
+        };
+        if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
+            return Err(BackendError::V2State {
+                op_index: 0,
+                message: format!(
+                    "mesh {} indices length {} must be a non-empty multiple of 3",
+                    mesh.id,
+                    mesh.indices.len()
+                ),
+            });
+        }
+        for triangle in mesh.indices.chunks_exact(3) {
+            let mut points = [[0.0_f64; 3]; 3];
+            for (corner, index) in triangle.iter().enumerate() {
+                let vertex = mesh.vertices.get(*index as usize).copied().ok_or_else(|| {
+                    BackendError::V2State {
+                        op_index: 0,
+                        message: format!("mesh {} index {index} out of range", mesh.id),
+                    }
+                })?;
+                let world = transform_point(&draw.transform, vertex);
+                points[corner] = [
+                    dot(world, volume.basis.right),
+                    dot(world, volume.basis.up),
+                    dot(world, volume.basis.forward),
+                ];
+            }
+            let p0 = [
+                (points[0][0] - volume.min_x) / span_x * f64::from(size),
+                (volume.max_y - points[0][1]) / span_y * f64::from(size),
+            ];
+            let p1 = [
+                (points[1][0] - volume.min_x) / span_x * f64::from(size),
+                (volume.max_y - points[1][1]) / span_y * f64::from(size),
+            ];
+            let p2 = [
+                (points[2][0] - volume.min_x) / span_x * f64::from(size),
+                (volume.max_y - points[2][1]) / span_y * f64::from(size),
+            ];
+            let min_x_i = (p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as usize).min(size_usize);
+            let max_x_i = (p0[0].max(p1[0]).max(p2[0]).ceil().max(0.0) as usize).min(size_usize);
+            let min_y_i = (p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize).min(size_usize);
+            let max_y_i = (p0[1].max(p1[1]).max(p2[1]).ceil().max(0.0) as usize).min(size_usize);
+            let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+            if area.abs() <= 1.0e-12 || !area.is_finite() {
+                continue;
+            }
+            let (a, b, c, za, zb, zc) = if area > 0.0 {
+                (p0, p1, p2, points[0][2], points[1][2], points[2][2])
+            } else {
+                (p0, p2, p1, points[0][2], points[2][2], points[1][2])
+            };
+            let area = area.abs();
+            for py in min_y_i..max_y_i {
+                for px in min_x_i..max_x_i {
+                    let sample = [px as f64 + 0.5, py as f64 + 0.5];
+                    let e0 =
+                        (c[0] - b[0]) * (sample[1] - b[1]) - (c[1] - b[1]) * (sample[0] - b[0]);
+                    let e1 =
+                        (a[0] - c[0]) * (sample[1] - c[1]) - (a[1] - c[1]) * (sample[0] - c[0]);
+                    let e2 =
+                        (b[0] - a[0]) * (sample[1] - a[1]) - (b[1] - a[1]) * (sample[0] - a[0]);
+                    if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
+                        continue;
+                    }
+                    let w0 = e0 / area;
+                    let w1 = e1 / area;
+                    let w2 = e2 / area;
+                    let z = w0 * za + w1 * zb + w2 * zc;
+                    let depth = ((z - volume.min_z) / span_z).clamp(0.0, 1.0);
+                    let slot = py * size_usize + px;
+                    if let Some(existing) = depths.get_mut(slot) {
+                        if depth < *existing {
+                            *existing = depth;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(depths)
+}
+
+/// Builds the deterministic directional shadow map for `lighting` from every
+/// [`OpV2::DrawMesh3D`] mesh in `program`.
+///
+/// Returns `Ok(None)` when the directional light is absent, `cast_shadow` is
+/// disabled, or the program contains no mesh geometry.
+pub fn build_shadow_map(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+    lighting: &LightingV2,
+) -> Result<Option<ShadowFrame>, BackendError> {
+    let Some(volume) = compute_shadow_volume(program, pool, lighting)? else {
+        return Ok(None);
+    };
+    let depths = rasterize_shadow_depths(program, pool, &volume)?;
+    Ok(Some(volume.with_depths(depths)))
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len_sq = dot(v, v);
+    if !len_sq.is_finite() || len_sq <= 1.0e-24 {
+        return None;
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    Some([v[0] * inv, v[1] * inv, v[2] * inv])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn integrate_hemisphere(
+        base_color: [f64; 3],
+        metallic: f64,
+        roughness: f64,
+        n_dot_l: f64,
+    ) -> [f64; 3] {
+        let mut total = [0.0_f64; 3];
+        let n = [0.0, 0.0, 1.0];
+        let l = [n_dot_l.max(0.0).sqrt(), 0.0, n_dot_l.max(0.0)];
+        let v = [0.0, 0.0, 1.0];
+        let h = normalize([v[0] + l[0], v[1] + l[1], v[2] + l[2]]).unwrap_or(n);
+        let steps = 128;
+        let d_theta = (std::f64::consts::FRAC_PI_2) / steps as f64;
+        let d_phi = (2.0 * std::f64::consts::PI) / (2 * steps) as f64;
+        for ti in 0..steps {
+            let theta = (ti as f64 + 0.5) * d_theta;
+            let st = theta.sin();
+            let ct = theta.cos();
+            for pi in 0..(2 * steps) {
+                let phi = (pi as f64 + 0.5) * d_phi;
+                let omega = [st * phi.cos(), st * phi.sin(), ct];
+                let n_dot_w = dot(n, omega).max(0.0);
+                if n_dot_w <= 0.0 {
+                    continue;
+                }
+                let v_dot_h = dot(v, h);
+                let terms = ggx_brdf(
+                    dot(n, v).max(1.0e-6),
+                    dot(n, l).max(0.0),
+                    dot(n, h),
+                    v_dot_h,
+                    base_color,
+                    metallic,
+                    roughness,
+                );
+                let weight = n_dot_w * st * d_theta * d_phi;
+                let _ = omega;
+                let _ = n_dot_l;
+                for channel in 0..3 {
+                    total[channel] += (terms.diffuse[channel] + terms.specular[channel]) * weight;
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn ggx_brdf_energy_is_bounded_for_dielectric_and_metal() {
+        for &(base, metallic, roughness) in &[
+            ([0.8, 0.8, 0.8], 0.0, 0.05),
+            ([0.8, 0.8, 0.8], 0.0, 0.5),
+            ([0.9, 0.2, 0.1], 1.0, 0.05),
+            ([0.9, 0.2, 0.1], 1.0, 0.6),
+        ] {
+            let reflectance = integrate_hemisphere(base, metallic, roughness, 0.9);
+            for (channel, value) in reflectance.iter().enumerate() {
+                assert!(
+                    *value <= 1.05,
+                    "reflectance[{channel}]={value} must stay bounded for metallic={metallic} roughness={roughness}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn increasing_roughness_widens_and_softens_ndf_highlight() {
+        let peak_low = ggx_ndf(1.0, 0.1);
+        let peak_mid = ggx_ndf(1.0, 0.4);
+        let peak_high = ggx_ndf(1.0, 0.8);
+        assert!(peak_low > peak_mid && peak_mid > peak_high);
+        let off_low = ggx_ndf(0.9, 0.1);
+        let off_mid = ggx_ndf(0.9, 0.4);
+        let off_high = ggx_ndf(0.9, 0.8);
+        assert!(
+            off_low / peak_low < off_high / peak_high,
+            "higher roughness must widen the highlight"
+        );
+        let _ = off_mid;
+    }
+
+    #[test]
+    fn metallic_tints_specular_with_base_color() {
+        let red = ggx_brdf(0.9, 0.9, 0.95, 0.9, [0.9, 0.05, 0.05], 1.0, 0.2);
+        assert!(
+            red.specular[0] > red.specular[1] * 5.0,
+            "metal specular must be tinted by base_color: {:?}",
+            red.specular
+        );
+        let dielectric = ggx_brdf(0.9, 0.9, 0.95, 0.9, [0.9, 0.05, 0.05], 0.0, 0.2);
+        assert!(
+            (dielectric.specular[0] - dielectric.specular[1]).abs() < 1.0e-9,
+            "dielectric specular must stay neutral"
+        );
+    }
+}

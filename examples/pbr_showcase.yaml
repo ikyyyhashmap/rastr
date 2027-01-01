@@ -1,0 +1,92 @@
+# Phase 3 PBR showcase: GGX metallic/roughness spheres + cube on a ground
+# plane with deterministic 3x3 PCF directional soft shadows, rendered through
+# linear-HDR ACES Filmic tone mapping and primary Lift/Gamma/Gain grading.
+canvas:
+  width: 512
+  height: 512
+  fps: 30/1
+  frames: 1
+  background: "#0a0d14"
+camera3d:
+  pos: [0.0, 1.55, 5.2]
+  target: [0.0, 0.15, 0.0]
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 40.0
+  near: 0.1
+  far: 100.0
+  tone_map: aces_filmic
+lights:
+  - type: directional
+    dir: [0.45, 1.0, 0.35]
+    color: "#fff4e0"
+    intensity: 2.6
+    cast_shadow: true
+    shadow_map_size: 512
+  - type: ambient
+    color: "#8fa8d8"
+    intensity: 0.28
+post_effects:
+  - type: primary_grade
+    lift: [0.005, 0.008, 0.014]
+    gamma: [1.04, 1.0, 0.98]
+    gain: [1.06, 1.02, 0.96]
+    offset: [0.0, 0.0, 0.0]
+elements:
+  - id: ground
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [512, 512]
+    shape:
+      type: model3d
+      path: assets/plane.obj
+      material:
+        base_color: "#7a7d86"
+        metallic: 0.0
+        roughness: 0.82
+    transform3d:
+      pos: [0.0, -1.05, 0.0]
+      scale: [1.0, 1.0, 1.0]
+  - id: gold_sphere
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [512, 512]
+    shape:
+      type: model3d
+      path: assets/sphere.obj
+      material:
+        base_color: "#ffc76b"
+        metallic: 1.0
+        roughness: 0.16
+    transform3d:
+      pos: [-1.75, -0.25, 0.2]
+      scale: [0.8, 0.8, 0.8]
+  - id: matte_sphere
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [512, 512]
+    shape:
+      type: model3d
+      path: assets/sphere.obj
+      material:
+        base_color: "#c94a3a"
+        metallic: 0.0
+        roughness: 0.78
+    transform3d:
+      pos: [0.0, -0.35, -0.4]
+      scale: [0.7, 0.7, 0.7]
+  - id: rough_cube
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [512, 512]
+    shape:
+      type: model3d
+      path: assets/cube.obj
+      material:
+        base_color: "#3f8fd6"
+        metallic: 0.15
+        roughness: 0.55
+    transform3d:
+      pos: [1.7, -0.35, 0.15]
+      rot_y: 28.0
+      rot_x: 6.0
+      scale: [0.68, 0.68, 0.68]

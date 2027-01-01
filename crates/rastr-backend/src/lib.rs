@@ -14,6 +14,7 @@
 use rastr_ir::{FrameHeader, FrameProgram, IrError, Op, decode_rbc};
 use thiserror::Error;
 
+pub mod pbr;
 pub mod scopes;
 mod v2;
 #[cfg(feature = "gpu")]

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! 0      4   magic = b"RSV2"
-//! 4      2   version = 2
+//! 4      2   version = 4
 //! 6      4   width
 //! 10     4   height
 //! 14     4   fps numerator
@@ -25,7 +25,7 @@
 //! ```
 
 use crate::v2::{
-    ColorSpace, CurveLutV2, Lut3DV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2,
+    ColorSpace, CurveLutV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2,
     decode_rbc_v2, encode_rbc_v2,
 };
 use crate::{FrameHeader, IrError, Rational};
@@ -34,7 +34,7 @@ use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 /// Magic prefix of every `.rseq` v2 container.
 pub const RSEQ_V2_MAGIC: [u8; 4] = *b"RSV2";
 /// Current `.rseq` v2 format version.
-pub const RSEQ_V2_VERSION: u16 = 3;
+pub const RSEQ_V2_VERSION: u16 = 4;
 
 /// Decoded `.rseq` v2 container.
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +207,70 @@ pub fn encode_rseq_v2(
         let stored_len =
             u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
                 context: "curve stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
+    }
+    let mesh_count =
+        u32::try_from(pool.meshes.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "mesh_count",
+        })?;
+    out.extend_from_slice(&mesh_count.to_le_bytes());
+    for mesh in &pool.meshes {
+        mesh.validate()?;
+        out.extend_from_slice(&mesh.id.to_le_bytes());
+        let mut raw = Vec::new();
+        let vertex_count =
+            u32::try_from(mesh.vertices.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "mesh vertex_count",
+            })?;
+        raw.extend_from_slice(&vertex_count.to_le_bytes());
+        for vertex in &mesh.vertices {
+            for value in vertex {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let index_count =
+            u32::try_from(mesh.indices.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "mesh index_count",
+            })?;
+        raw.extend_from_slice(&index_count.to_le_bytes());
+        for index in &mesh.indices {
+            raw.extend_from_slice(&index.to_le_bytes());
+        }
+        let normal_count =
+            u32::try_from(mesh.normals.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "mesh normal_count",
+            })?;
+        raw.extend_from_slice(&normal_count.to_le_bytes());
+        for normal in &mesh.normals {
+            for value in normal {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let texcoord_count =
+            u32::try_from(mesh.texcoords.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "mesh texcoord_count",
+            })?;
+        raw.extend_from_slice(&texcoord_count.to_le_bytes());
+        for texcoord in &mesh.texcoords {
+            for value in texcoord {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let compressed = compress_bytes(&raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "mesh raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "mesh stored_len",
             })?;
         out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&stored_len.to_le_bytes());
@@ -407,8 +471,29 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
         }
         curves.push(CurveLutV2::new(id, size, values)?);
     }
+    let mesh_count = cursor.read_u32("mesh_count")?;
+    let mut meshes = Vec::with_capacity(mesh_count as usize);
+    for slot in 0..mesh_count {
+        let id = cursor.read_u32("mesh id")?;
+        let raw_len = cursor.read_u64("mesh raw_len")? as usize;
+        let stored_len = cursor.read_u64("mesh stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!("mesh slot {slot}: stored_len {stored_len} outside 1..={raw_len}"),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "mesh payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        let mesh = decode_mesh_bytes(id, &raw)?;
+        meshes.push(mesh);
+    }
     let pool = ResourcePoolV2 {
         textures,
+        meshes,
         luts,
         curves,
         ..ResourcePoolV2::default()
@@ -543,6 +628,74 @@ fn decompress_bytes(stored: &[u8], expected: usize, index: u32) -> Result<Vec<u8
         });
     }
     Ok(out)
+}
+
+fn decode_mesh_bytes(id: u32, raw: &[u8]) -> Result<MeshV2, IrError> {
+    let mut pos = 0_usize;
+    let read_u32 = |pos: &mut usize, context: &'static str| -> Result<u32, IrError> {
+        let end = pos.checked_add(4).ok_or(IrError::SequenceFormat {
+            message: format!("{context}: length overflow"),
+        })?;
+        if end > raw.len() {
+            return Err(IrError::SequenceFormat {
+                message: format!("{context}: unexpected end of mesh payload"),
+            });
+        }
+        let value = u32::from_le_bytes([raw[*pos], raw[*pos + 1], raw[*pos + 2], raw[*pos + 3]]);
+        *pos = end;
+        Ok(value)
+    };
+    let read_f64 = |pos: &mut usize, context: &'static str| -> Result<f64, IrError> {
+        let end = pos.checked_add(8).ok_or(IrError::SequenceFormat {
+            message: format!("{context}: length overflow"),
+        })?;
+        if end > raw.len() {
+            return Err(IrError::SequenceFormat {
+                message: format!("{context}: unexpected end of mesh payload"),
+            });
+        }
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(&raw[*pos..end]);
+        *pos = end;
+        Ok(f64::from_le_bytes(bytes))
+    };
+    let vertex_count = read_u32(&mut pos, "mesh vertex_count")? as usize;
+    let mut vertices = Vec::with_capacity(vertex_count);
+    for _ in 0..vertex_count {
+        let x = read_f64(&mut pos, "mesh vertex")?;
+        let y = read_f64(&mut pos, "mesh vertex")?;
+        let z = read_f64(&mut pos, "mesh vertex")?;
+        vertices.push([x, y, z]);
+    }
+    let index_count = read_u32(&mut pos, "mesh index_count")? as usize;
+    let mut indices = Vec::with_capacity(index_count);
+    for _ in 0..index_count {
+        indices.push(read_u32(&mut pos, "mesh index")?);
+    }
+    let normal_count = read_u32(&mut pos, "mesh normal_count")? as usize;
+    let mut normals = Vec::with_capacity(normal_count);
+    for _ in 0..normal_count {
+        let x = read_f64(&mut pos, "mesh normal")?;
+        let y = read_f64(&mut pos, "mesh normal")?;
+        let z = read_f64(&mut pos, "mesh normal")?;
+        normals.push([x, y, z]);
+    }
+    let texcoord_count = read_u32(&mut pos, "mesh texcoord_count")? as usize;
+    let mut texcoords = Vec::with_capacity(texcoord_count);
+    for _ in 0..texcoord_count {
+        let u = read_f64(&mut pos, "mesh texcoord")?;
+        let v = read_f64(&mut pos, "mesh texcoord")?;
+        texcoords.push([u, v]);
+    }
+    if pos != raw.len() {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "mesh {id}: {} trailing byte(s) after mesh streams",
+                raw.len() - pos
+            ),
+        });
+    }
+    MeshV2::new(id, vertices, indices, normals, texcoords)
 }
 
 struct SeqCursor<'a> {
@@ -692,6 +845,60 @@ mod tests {
                 }),
                 OpV2::PostOp(crate::v2::PostOpV2::ToneMap {
                     mode: ToneMapMode::None,
+                }),
+            ],
+        };
+        let bytes = encode_rseq_v2(std::slice::from_ref(&program), &pool, None)?;
+        let decoded = decode_rseq_v2(&bytes)?;
+        assert_eq!(decoded.pool, pool);
+        assert_eq!(decoded.frames, vec![program]);
+        Ok(())
+    }
+    #[test]
+    fn rseq_v2_round_trips_mesh_resources() -> Result<(), IrError> {
+        let mesh = crate::v2::MeshV2::new(
+            0,
+            vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+            vec![[0.0, 0.0, 1.0]; 3],
+            Vec::new(),
+        )?;
+        let pool = ResourcePoolV2 {
+            meshes: vec![mesh],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 4,
+                height: 4,
+                frame_index: 0,
+                rate: Rational { num: 24, den: 1 },
+            },
+            ops: vec![
+                OpV2::SetLighting(crate::v2::LightingV2 {
+                    directional: None,
+                    ambient: crate::v2::AmbientLightV2 {
+                        color: [0.5, 0.5, 0.5],
+                        intensity: 1.0,
+                    },
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawMesh3D(crate::v2::DrawMesh3DV2 {
+                    mesh: 0,
+                    transform: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    material: crate::v2::PbrMaterialV2 {
+                        base_color: [0.5, 0.5, 0.5],
+                        metallic: 0.0,
+                        roughness: 0.5,
+                        emissive: [0.0, 0.0, 0.0],
+                    },
+                    opacity: 255,
+                    depth_test: true,
                 }),
             ],
         };

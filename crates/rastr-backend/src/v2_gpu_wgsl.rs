@@ -1367,3 +1367,208 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(hdr.rgb + bloom.rgb * p.x, hdr.a);
 }
 "#;
+
+pub(crate) const SHADOW_SHADER: &str = r#"
+struct ShadowOut {
+    @builtin(position) position: vec4<f32>,
+};
+
+@vertex
+fn vs_shadow(@location(0) clip: vec4<f32>) -> ShadowOut {
+    var out: ShadowOut;
+    out.position = clip;
+    return out;
+}
+"#;
+
+pub(crate) const MESH_SHADER: &str = r#"
+const PBR_PI: f32 = 3.141592653589793;
+const PBR_SHADOW_BIAS: f32 = 0.0025;
+const PBR_SHADOW_NORMAL_OFFSET: f32 = 0.02;
+
+struct MeshUniforms {
+    base_color: vec4<f32>,
+    emissive: vec4<f32>,
+    camera_pos: vec4<f32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    bounds: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) view_z: f32,
+};
+
+@vertex
+fn vs_mesh(
+    @location(0) clip: vec4<f32>,
+    @location(1) world: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+) -> VsOut {
+    var out: VsOut;
+    out.position = clip;
+    out.world = world;
+    out.normal = normal;
+    out.view_z = clip.w;
+    return out;
+}
+
+@group(0) @binding(0) var<uniform> u: MeshUniforms;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) depth_z: vec4<f32>,
+    @location(2) velocity: vec4<f32>,
+};
+
+fn pbr_ggx_ndf(n_dot_h: f32, roughness: f32) -> f32 {
+    let r = clamp(roughness, 0.02, 1.0);
+    let alpha = r * r;
+    let alpha2 = alpha * alpha;
+    let nh = clamp(n_dot_h, 0.0, 1.0);
+    let denom = nh * nh * (alpha2 - 1.0) + 1.0;
+    if (abs(denom) <= 1.0e-7) {
+        return 0.0;
+    }
+    return alpha2 / (PBR_PI * denom * denom);
+}
+
+fn pbr_smith_g1(n_dot_x: f32, roughness: f32) -> f32 {
+    let r = clamp(roughness, 0.02, 1.0);
+    let alpha = r * r;
+    let x = clamp(n_dot_x, 0.0, 1.0);
+    let denom = x + sqrt(alpha * alpha + (1.0 - alpha * alpha) * x * x);
+    if (denom <= 1.0e-7) {
+        return 0.0;
+    }
+    return 2.0 * x / denom;
+}
+
+fn pbr_fresnel(v_dot_h: f32, f0: f32) -> f32 {
+    let m = pow(1.0 - clamp(v_dot_h, 0.0, 1.0), 5.0);
+    return f0 + (1.0 - f0) * m;
+}
+
+fn pbr_linear_to_srgb(c: f32) -> f32 {
+    let v = clamp(c, 0.0, 1.0);
+    if (v <= 0.0031308) {
+        return v * 12.92;
+    }
+    return clamp(1.055 * pow(v, 1.0 / 2.4) - 0.055, 0.0, 1.0);
+}
+
+fn pbr_shadow_factor(world: vec3<f32>) -> f32 {
+    let lx = dot(world, u.basis_right.xyz);
+    let ly = dot(world, u.basis_up.xyz);
+    let lz = dot(world, u.basis_fwd.xyz);
+    let min_x = u.basis_right.w;
+    let max_x = u.basis_up.w;
+    let min_y = u.basis_fwd.w;
+    let max_y = u.bounds.x;
+    let min_z = u.bounds.y;
+    let max_z = u.bounds.z;
+    let size_f = u.bounds.w;
+    let size = i32(size_f + 0.5);
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let span_z = max_z - min_z;
+    let valid_span = span_x > 1.0e-6 && span_y > 1.0e-6 && span_z > 1.0e-6 && u.ambient.w > 0.5;
+    let safe_span_x = select(1.0, span_x, span_x > 1.0e-6);
+    let safe_span_y = select(1.0, span_y, span_y > 1.0e-6);
+    let safe_span_z = select(1.0, span_z, span_z > 1.0e-6);
+    let uu = (lx - min_x) / safe_span_x;
+    let vv = (max_y - ly) / safe_span_y;
+    let raw_depth = (lz - min_z) / safe_span_z - PBR_SHADOW_BIAS;
+    let in_bounds = valid_span && uu >= 0.0 && uu <= 1.0 && vv >= 0.0 && vv <= 1.0 && raw_depth > 0.0;
+    let clamped_u = clamp(uu, 0.0, 1.0);
+    let clamped_v = clamp(vv, 0.0, 1.0);
+    let depth_ref = clamp(raw_depth, 0.0, 1.0);
+    let base_x = clamp(i32(floor(clamped_u * size_f)), 0, size - 1);
+    let base_y = clamp(i32(floor(clamped_v * size_f)), 0, size - 1);
+    var lit = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let tx = clamp(base_x + dx, 0, size - 1);
+            let ty = clamp(base_y + dy, 0, size - 1);
+            let uv = (vec2<f32>(f32(tx), f32(ty)) + vec2<f32>(0.5, 0.5)) / size_f;
+            let tap = textureSampleCompare(t_shadow, shadow_sampler, uv, depth_ref);
+            lit = lit + tap;
+        }
+    }
+    return select(1.0, lit / 9.0, in_bounds);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    var n = normalize(in.normal);
+    let v = normalize(u.camera_pos.xyz - in.world);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    let n_dot_v = max(dot(n, v), 1.0e-6);
+    let metallic = clamp(u.base_color.w, 0.0, 1.0);
+    let roughness = clamp(u.emissive.w, 0.02, 1.0);
+    let base = u.base_color.rgb;
+    var out_rgb = u.emissive.rgb;
+
+    let dir_len_sq = dot(u.dir_dir.xyz, u.dir_dir.xyz);
+    if (dir_len_sq > 1.0e-12 && u.dir_dir.w > 0.0) {
+        let l = normalize(u.dir_dir.xyz);
+        let n_dot_l = dot(n, l);
+        if (n_dot_l > 0.0) {
+            var h_vec = v + l;
+            if (dot(h_vec, h_vec) <= 1.0e-12) {
+                h_vec = n;
+            }
+            let h = normalize(h_vec);
+            let n_dot_h = dot(n, h);
+            let v_dot_h = dot(v, h);
+            let d = pbr_ggx_ndf(n_dot_h, roughness);
+            let g = pbr_smith_g1(n_dot_v, roughness) * pbr_smith_g1(n_dot_l, roughness);
+            let denom = 4.0 * n_dot_v * n_dot_l;
+            let shadow_pos = in.world + n * PBR_SHADOW_NORMAL_OFFSET;
+            let shadow = select(1.0, pbr_shadow_factor(shadow_pos), u.dir_color.w > 0.5);
+            for (var ch = 0; ch < 3; ch = ch + 1) {
+                let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
+                let f = pbr_fresnel(v_dot_h, f0);
+                let kd = (1.0 - f) * (1.0 - metallic);
+                let diffuse = kd * base[ch] / PBR_PI;
+                let specular = d * g * f / denom;
+                out_rgb[ch] = out_rgb[ch]
+                    + (diffuse + specular) * u.dir_color[ch] * u.dir_dir.w * n_dot_l * shadow;
+            }
+        }
+    }
+
+    let ambient = u.ambient.rgb;
+    let specular_scale = (1.0 - roughness) * (1.0 - roughness) * (0.5 + 0.5 * n_dot_v);
+    for (var ch = 0; ch < 3; ch = ch + 1) {
+        let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
+        let diffuse_ambient = base[ch] * (1.0 - metallic) * ambient[ch];
+        let specular_ambient = f0 * ambient[ch] * specular_scale;
+        out_rgb[ch] = out_rgb[ch] + diffuse_ambient + specular_ambient;
+    }
+
+    let alpha = clamp(u.camera_pos.w, 0.0, 1.0);
+    let srgb = vec3<f32>(
+        pbr_linear_to_srgb(out_rgb[0]),
+        pbr_linear_to_srgb(out_rgb[1]),
+        pbr_linear_to_srgb(out_rgb[2]),
+    );
+    var out: FsOut;
+    out.color = vec4<f32>(srgb * alpha, alpha);
+    let z = clamp(in.view_z, 0.0, 65504.0);
+    out.depth_z = vec4<f32>(z, z, z, 1.0);
+    out.velocity = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    return out;
+}
+"#;

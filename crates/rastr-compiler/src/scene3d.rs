@@ -708,6 +708,12 @@ pub struct DirectionalLightSpec {
     /// Light intensity multiplier.
     #[serde(default = "default_intensity")]
     pub intensity: f64,
+    /// Whether IR v0.2 PBR shading casts a deterministic soft shadow map.
+    #[serde(default)]
+    pub cast_shadow: Option<bool>,
+    /// Directional shadow-map edge length in texels (`32..=2048`).
+    #[serde(default)]
+    pub shadow_map_size: Option<u32>,
 }
 
 /// Point light declaration.
@@ -797,6 +803,10 @@ pub enum NormalizedLight {
         color: [f64; 3],
         /// Intensity multiplier.
         intensity: f64,
+        /// Whether IR v0.2 PBR shading casts a deterministic soft shadow map.
+        cast_shadow: bool,
+        /// Directional shadow-map edge length in texels.
+        shadow_map_size: u32,
     },
     /// Point light: world position, color, intensity.
     Point {
@@ -853,10 +863,18 @@ impl LightSpec {
                 if v_dot(dir, dir) <= 1e-12 {
                     return Err(err("directional light dir must be non-zero".to_string()));
                 }
+                let shadow_map_size = spec.shadow_map_size.unwrap_or(512);
+                if !(32..=2048).contains(&shadow_map_size) {
+                    return Err(err(format!(
+                        "directional light shadow_map_size {shadow_map_size} must be within 32..=2048"
+                    )));
+                }
                 Ok(NormalizedLight::Directional {
                     dir,
                     color: check_color(&spec.color)?,
                     intensity: check_intensity(spec.intensity)?,
+                    cast_shadow: spec.cast_shadow.unwrap_or(false),
+                    shadow_map_size,
                 })
             }
             Self::Point(spec) => {
@@ -1156,15 +1174,21 @@ pub enum Shading {
     BlinnPhong,
 }
 
-/// 3D material declaration.
+/// 3D material declaration (legacy Blinn-Phong and IR v0.2 PBR fields).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Material3d {
     /// Base color.
     pub base_color: Rgb,
-    /// Shading model.
+    /// Shading model (legacy v0.1 software renderer).
     pub shading: Shading,
-    /// Specular exponent (`> 0`) used by BlinnPhong.
+    /// Specular exponent (`> 0`) used by BlinnPhong (legacy v0.1 path).
     pub shininess: f64,
+    /// Metallic factor in `[0, 1]` for IR v0.2 GGX PBR shading.
+    pub metallic: f64,
+    /// Perceptual roughness in `[0.02, 1]` for IR v0.2 GGX PBR shading.
+    pub roughness: f64,
+    /// Linear emissive color emitted by IR v0.2 PBR shading.
+    pub emissive: Rgb,
 }
 
 /// Parses a 3D material mapping strictly.
@@ -1176,9 +1200,12 @@ pub fn parse_material3d(value: &serde_yaml_ng::Value) -> Result<Material3d, Stri
         let Some(name) = key.as_str() else {
             return Err("model3d material keys must be strings".to_string());
         };
-        if !matches!(name, "base_color" | "shading" | "shininess") {
+        if !matches!(
+            name,
+            "base_color" | "shading" | "shininess" | "metallic" | "roughness" | "emissive"
+        ) {
             return Err(format!(
-                "unknown model3d material field `{name}`; expected base_color, shading, shininess"
+                "unknown model3d material field `{name}`; expected base_color, shading, shininess, metallic, roughness, emissive"
             ));
         }
     }
@@ -1189,26 +1216,64 @@ pub fn parse_material3d(value: &serde_yaml_ng::Value) -> Result<Material3d, Stri
         .ok_or_else(|| "model3d material `base_color` must be a `#rrggbb` string".to_string())?;
     let base_color = parse_color("shape.model3d.material.base_color", base_text)
         .map_err(|error| error.to_string())?;
-    let shading_text = map
-        .get(serde_yaml_ng::Value::String("shading".to_string()))
-        .ok_or_else(|| "model3d material requires `shading`".to_string())?
-        .as_str()
-        .ok_or_else(|| "model3d material `shading` must be a string".to_string())?;
-    let shading = parse_shading(shading_text)?;
-    let shininess = map
-        .get(serde_yaml_ng::Value::String("shininess".to_string()))
-        .ok_or_else(|| "model3d material requires `shininess`".to_string())?
-        .as_f64()
-        .ok_or_else(|| "model3d material `shininess` must be a number".to_string())?;
+    let shading = match map.get(serde_yaml_ng::Value::String("shading".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => Shading::BlinnPhong,
+        Some(value) => parse_shading(
+            value
+                .as_str()
+                .ok_or_else(|| "model3d material `shading` must be a string".to_string())?,
+        )?,
+    };
+    let shininess = match map.get(serde_yaml_ng::Value::String("shininess".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 32.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "model3d material `shininess` must be a number".to_string())?,
+    };
     if !shininess.is_finite() || shininess <= 0.0 {
         return Err(format!(
             "model3d material `shininess` must be finite and > 0, found {shininess}"
         ));
     }
+    let metallic = match map.get(serde_yaml_ng::Value::String("metallic".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 0.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "model3d material `metallic` must be a number".to_string())?,
+    };
+    if !metallic.is_finite() || !(0.0..=1.0).contains(&metallic) {
+        return Err(format!(
+            "model3d material `metallic` must be finite and within [0, 1], found {metallic}"
+        ));
+    }
+    let roughness = match map.get(serde_yaml_ng::Value::String("roughness".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 0.5,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "model3d material `roughness` must be a number".to_string())?,
+    };
+    if !roughness.is_finite() || !(0.02..=1.0).contains(&roughness) {
+        return Err(format!(
+            "model3d material `roughness` must be finite and within [0.02, 1], found {roughness}"
+        ));
+    }
+    let emissive = match map.get(serde_yaml_ng::Value::String("emissive".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => Rgb([0, 0, 0]),
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| {
+                "model3d material `emissive` must be a `#rrggbb` string".to_string()
+            })?;
+            parse_color("shape.model3d.material.emissive", text)
+                .map_err(|error| error.to_string())?
+        }
+    };
     Ok(Material3d {
         base_color,
         shading,
         shininess,
+        metallic,
+        roughness,
+        emissive,
     })
 }
 
@@ -1691,6 +1756,7 @@ pub(crate) fn shade_pixel(
                 dir,
                 color,
                 intensity,
+                ..
             } => {
                 let ndl = v_dot(normal, *dir).max(0.0);
                 for c in 0..3 {

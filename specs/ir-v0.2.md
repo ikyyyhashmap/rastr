@@ -32,6 +32,8 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | 0x08 | `push_target` | (no additional fields)                                                                                                                                                              |
 | 0x09 | `pop_target`  | (no additional fields)                                                                                                                                                              |
 | 0x0D | `set_velocity` | `corners: [[f64; 2] LE; 4]` (per-corner screen-space velocity in pixels per frame for `TL, TR, BR, BL`; applies to the immediately following `draw_quad3d`)                       |
+| 0x0E | `set_lighting` | `has_directional: u8`, optional `dir: [f64;3] LE, color: [f64;3] LE, intensity: f64 LE, cast_shadow: u8`, `ambient_color: [f64;3] LE, ambient_intensity: f64 LE, shadow_map_size: u32 LE` |
+| 0x0F | `draw_mesh3d` | `mesh: u32 LE, transform: [f64;16] LE (row-major affine 4x4), base_color: [f64;3] LE, metallic: f64 LE, roughness: f64 LE, emissive: [f64;3] LE, opacity: u8, depth_test: u8` |
 
 ### Validation at decode time
 
@@ -42,6 +44,8 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 - All f64 values must be finite (reject NaN/inf); non-finite triggers `IrError::InvalidCameraV2` for camera fields or `IrError::InvalidOpV2` for quad corners.
 - For `set_camera`: `near > 0`, `far > near`. If violated, `IrError::UnknownOpcode` with context "set_camera near/far invariants".
 - For `draw_quad3d`: all four corners must be finite f64; texture_id if present must fit in u32.
+- For `set_lighting`: all directional/ambient colors and intensities must be finite and `>= 0`; a present directional `dir` must be finite with `|dir|^2 > 1e-12`; `shadow_map_size` must be within `32..=2048` (`IrError::InvalidOpV2`).
+- For `draw_mesh3d`: a preceding `set_lighting` is required; all 16 transform entries must be finite, the bottom row must be exactly `[0, 0, 0, 1]`, the upper-left 3x3 block must have `|det| > 1e-12`; `base_color` channels and `metallic` must be within `[0, 1]`; `roughness` must be within `[0.02, 1]`; `emissive` channels must be finite and `>= 0`. The referenced mesh slot must exist in `ResourcePoolV2.meshes`.
 - Validate that no single operation writes beyond the framebuffer bounds implied by `width`/`height` (for clear/fill_span/blit_rect/blit_pixels). For `draw_quad3d`, corner projection must produce screen coordinates within `[0, width]` × `[0, height]`; overflow triggers `IrError::UnknownOpcode` with context "draw_quad3d projects out of bounds".
 - Encode `encode_rbc_v2` validates the program first; invalid programs are **never** encoded.
 
@@ -87,6 +91,11 @@ Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. 
 | `texcoords`      | `Vec<[f64;2]>`  | Per-vertex texture coordinates (optional).                                    |
 | `id`             | `u32`           | Pool slot index.                                                              |
 
+`.rseq` v2 containers serialize `ResourcePoolV2.meshes` (format version 4) as
+Zstd-compressed little-endian `u32`/`f64` streams (`vertex_count`, vertices,
+`index_count`, indices, `normal_count`, normals, `texcoord_count`, texcoords)
+alongside textures, 3D LUTs, and curve LUTs.
+
 ### Audio tracks (existing WAV / sample contract)
 
 Unchanged from v0.1: a RIFF/WAVE payload with known chunk structure. SHA-256 of the WAV bytes serves as the content address; the pool stores the full `Vec<u8>` payload.
@@ -129,7 +138,7 @@ The following opcodes form the complete v0.2 instruction set. They are **undrawn
 
 ### Implementation status (Phase 2 vertical slice)
 
-The codec (`rastr-ir::v2`) implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`, `PostOp`, `BeginShutter`, and `EndShutterSample`. Reserved future opcodes (mesh, glyph-run) remain unimplemented and are rejected loudly rather than silently ignored.
+The codec (`rastr-ir::v2`) implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `SetLighting`, `DrawMesh3D`, `PushTarget`, `PopTarget`, `CompositeTarget`, `PostOp`, `BeginShutter`, and `EndShutterSample`. Reserved future opcodes (glyph-run) remain unimplemented and are rejected loudly rather than silently ignored.
 
 The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `SetVelocity`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), the `PushTarget` / `PopTarget` / `CompositeTarget` offscreen target stack, display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `VelocityMotionBlur` / `Dof` / `Bloom` / `Exposure` / `ColorGrade` / `Lut3D` / `Curves` / `ToneMap`). The optional `wgpu` GPU backend implements the same instruction set (including hardware 3D textures for `.cube` LUTs and 2D LUT textures for curves) and matches the CPU golden executor with deterministic MAE parity tests.
 
@@ -157,6 +166,40 @@ The v0.2 camera shutter supports two explicit modes: `mode: velocity` (default) 
   - Porter-Duff `source-over` blend for non-premultiplied RGBA8: `out_rgb = src_rgb*src_a + dst_rgb*(1-src_a)`, `out_a = src_a + dst_a*(1-src_a)`.
 
 - **`DrawRect`** — axis-aligned 2D rectangle in screen space (convenience; equivalent to `DrawQuad3D` with corners at projected screen positions). Included for compatibility with existing pipelines; backend may reject it if only `DrawQuad3D` is supported.
+
+### Physically-based mesh shading (`SetLighting`, `DrawMesh3D`)
+
+- **`SetLighting(LightingV2)`** — establishes the deterministic lighting state for all subsequent `DrawMesh3D` instructions in the program:
+  - `directional: Option<DirectionalLightV2>` — `dir` points **toward** the light, `color` is linear RGB, `intensity >= 0`, `cast_shadow` enables the deterministic directional shadow map.
+  - `ambient: AmbientLightV2` — constant linear environment radiance `color * intensity`.
+  - `shadow_map_size: u32` — square shadow-map edge length in texels (`32..=2048`).
+- **`DrawMesh3D(DrawMesh3DV2)`** — rasterizes a content-addressed triangle mesh (`ResourcePoolV2.meshes`, `indices` must be a non-empty multiple of 3) with a metallic/roughness PBR material:
+  - `mesh: u32` — mesh pool slot.
+  - `transform: [[f64; 4]; 4]` — row-major affine world matrix. Normals use the inverse-transpose of the upper-left 3x3 block.
+  - `material: PbrMaterialV2` — `base_color: [f64; 3]` (linear albedo `[0, 1]`), `metallic: [0, 1]`, `roughness: [0.02, 1]`, `emissive: [f64; 3]` (`>= 0`).
+  - `opacity: u8` (`0..=255`), `depth_test: bool`.
+
+The CPU golden executor and the WGSL GPU executor implement the same clean-room Cook-Torrance GGX BRDF:
+
+- GGX/Trowbridge-Reitz normal distribution `D(N·H)` with `alpha = roughness^2`.
+- Separable Smith GGX geometry masking/shadowing `G(N·V, N·L) = G1(N·V) * G1(N·L)`.
+- Schlick Fresnel `F(V·H) = F0 + (1 - F0) (1 - V·H)^5`, with `F0 = mix(0.04, base_color, metallic)`.
+- Energy-conserving diffuse `kD * base_color / pi` with `kD = (1 - F) * (1 - metallic)`.
+- Analytic ambient/environment term: `base_color * (1 - metallic) * env + F0 * env * (1 - roughness)^2 * (0.5 + 0.5 N·V)`.
+- Two-sided shading: the interpolated world normal is flipped toward the camera so back faces are lit consistently.
+
+Shading is computed in linear light, converted to sRGB via the canonical transfer function, and written to the active RGBA8 canvas with the shared Z-buffer (same depth semantics and painter's-order tie-break as `DrawQuad3D`).
+
+**Deterministic soft shadows (3x3 PCF):** when `directional.cast_shadow` is true, the executor builds an orthographic light-space volume covering all `DrawMesh3D` meshes in the program (light basis from `dir`, padded bounds, normalized depth). The CPU golden executor rasterizes the shadow map deterministically; the GPU executor renders the identical volume with an orthographic depth pass. Shading samples the map with a 3x3 PCF kernel after offsetting the receiver position along the shading normal (`SHADOW_NORMAL_OFFSET = 0.02`) and applying normalized depth bias (`SHADOW_BIAS = 0.0025`). Out-of-frustum and in-front-of-map samples return `1.0` (fully lit).
+
+`.rir` v0.2 canonical text:
+
+```text
+set_lighting <0|1> <dir x> <dir y> <dir z> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size>
+draw_mesh3d <mesh_id> <16 transform f64> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off>
+```
+
+With directional presence `0`, all directional fields must be zero; with `1`, `dir`/`color`/`intensity`/`cast` are encoded explicitly. `draw_mesh3d` round-trips byte-for-byte through `disasm_v2` / `asm_v2`.
 
 ### Typography
 

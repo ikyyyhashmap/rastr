@@ -10,10 +10,12 @@
 //! golden executor or the optional `wgpu` backend.
 
 use rastr_ir::FrameHeader;
+use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::v2::{
-    BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2, DrawQuad3DV2, Lut3DV2,
-    MaskMode as MaskModeV2, MatteMode, OpV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2,
-    TextureV2, ToneMapMode,
+    AmbientLightV2, BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2,
+    DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, Lut3DV2,
+    MaskMode as MaskModeV2, MatteMode, MeshV2, OpV2, PbrMaterialV2, PixelFormat, PostOpV2,
+    ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -35,7 +37,7 @@ use crate::lower::{
     render_linear_gradient_rgba, resolve_autofocus_target_focus, shutter_adaptive_sample_count,
 };
 use crate::math::sin_cos_deg;
-use crate::scene3d::{sample_scalar, sample_vec3};
+use crate::scene3d::{Mat4, NormalizedLight, sample_scalar, sample_vec3};
 use crate::sim::{BakedSimulation, NormalizedSimulation, bake_simulations};
 use crate::spec::{CompileError, NormalizedScene};
 use crate::text::{TextRasterParams, rasterize_text};
@@ -59,6 +61,7 @@ pub struct V2SceneCompiler {
     tex_by_hash: BTreeMap<[u8; 32], u32>,
     lut3d_by_hash: BTreeMap<[u8; 32], u32>,
     curve_by_hash: BTreeMap<[u8; 32], u32>,
+    mesh_by_hash: BTreeMap<[u8; 32], u32>,
     source_cache: BTreeMap<[u8; 32], CachedQuad>,
 }
 
@@ -78,6 +81,7 @@ impl V2SceneCompiler {
             tex_by_hash: BTreeMap::new(),
             lut3d_by_hash: BTreeMap::new(),
             curve_by_hash: BTreeMap::new(),
+            mesh_by_hash: BTreeMap::new(),
             source_cache: BTreeMap::new(),
         })
     }
@@ -178,6 +182,9 @@ impl V2SceneCompiler {
             if !resolved.active || meta.matte_only || resolved.local.opacity <= 0.0 {
                 continue;
             }
+            if matches!(meta.shape, ShapeSpec::Model3d { .. }) {
+                continue;
+            }
             if matches!(
                 meta.simulation,
                 Some(NormalizedSimulation::ParticleEmitter(_))
@@ -256,7 +263,24 @@ impl V2SceneCompiler {
             linear_grade_ops.push(OpV2::PostOp(self.map_global_post_effect(effect)?));
         }
 
+        // Intern PBR meshes for Model3d elements (content-addressed in the
+        // shared resource pool) before emitting any pass.
+        let mut mesh_ids: Vec<Option<u32>> = vec![None; self.expanded.len()];
+        let model_assets: Vec<(usize, String, String)> = self
+            .expanded
+            .iter()
+            .enumerate()
+            .filter_map(|(index, meta)| match &meta.shape {
+                ShapeSpec::Model3d { path, .. } => Some((index, meta.id.clone(), path.clone())),
+                _ => None,
+            })
+            .collect();
+        for (index, id, path) in model_assets {
+            mesh_ids[index] = Some(self.intern_mesh3d(&id, &path)?);
+        }
+
         let mut ops = Vec::new();
+        emit_lighting(&self.scene, &self.expanded, &mut ops)?;
 
         if use_physical {
             let camera_optics = camera.ok_or_else(|| CompileError::InvalidGeometry {
@@ -338,20 +362,33 @@ impl V2SceneCompiler {
                     resolve_world_matrices(&self.scene, &self.expanded, &simulated, sample_time)?;
                 let sample_camera = resolve_camera_v2(&self.scene, sample_time)?;
                 ops.push(OpV2::SetCamera(sample_camera));
-                for ((meta, item), cached_quad) in self
+                for (element_index, ((meta, item), cached_quad)) in self
                     .expanded
                     .iter()
                     .zip(simulated.iter())
                     .zip(cached.iter())
+                    .enumerate()
                 {
-                    let Some(quad) = cached_quad else {
-                        continue;
-                    };
                     let resolved = &item.element;
                     if !resolved.active || meta.matte_only || resolved.local.opacity <= 0.0 {
                         continue;
                     }
                     let Some(world_s) = worlds.get(resolved.id.as_str()).copied() else {
+                        continue;
+                    };
+                    if let ShapeSpec::Model3d { material, .. } = &meta.shape {
+                        if let Some(mesh_id) = mesh_ids.get(element_index).copied().flatten() {
+                            ops.push(OpV2::DrawMesh3D(build_mesh_draw(
+                                mesh_id,
+                                world_s,
+                                material,
+                                resolved.local.opacity,
+                                meta.depth_test,
+                            )?));
+                        }
+                        continue;
+                    }
+                    let Some(quad) = cached_quad else {
                         continue;
                     };
                     let velocity = if emit_velocity {
@@ -498,17 +535,32 @@ impl V2SceneCompiler {
             });
             let frame_camera = resolve_camera_v2(&self.scene, frame_time)?;
             ops.push(OpV2::SetCamera(frame_camera));
-            for ((meta, item), cached_quad) in self
+            for (element_index, ((meta, item), cached_quad)) in self
                 .expanded
                 .iter()
                 .zip(simulated_center.iter())
                 .zip(cached.iter())
+                .enumerate()
             {
-                let Some(quad) = cached_quad else {
-                    continue;
-                };
                 let resolved = &item.element;
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
+                    continue;
+                };
+                if let ShapeSpec::Model3d { material, .. } = &meta.shape {
+                    if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
+                        if let Some(mesh_id) = mesh_ids.get(element_index).copied().flatten() {
+                            ops.push(OpV2::DrawMesh3D(build_mesh_draw(
+                                mesh_id,
+                                world,
+                                material,
+                                resolved.local.opacity,
+                                meta.depth_test,
+                            )?));
+                        }
+                    }
+                    continue;
+                }
+                let Some(quad) = cached_quad else {
                     continue;
                 };
                 emit_draw_quad(
@@ -534,17 +586,32 @@ impl V2SceneCompiler {
             });
             let frame_camera = resolve_camera_v2(&self.scene, frame_time)?;
             ops.push(OpV2::SetCamera(frame_camera));
-            for ((meta, item), cached_quad) in self
+            for (element_index, ((meta, item), cached_quad)) in self
                 .expanded
                 .iter()
                 .zip(simulated_center.iter())
                 .zip(cached.iter())
+                .enumerate()
             {
-                let Some(quad) = cached_quad else {
-                    continue;
-                };
                 let resolved = &item.element;
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
+                    continue;
+                };
+                if let ShapeSpec::Model3d { material, .. } = &meta.shape {
+                    if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
+                        if let Some(mesh_id) = mesh_ids.get(element_index).copied().flatten() {
+                            ops.push(OpV2::DrawMesh3D(build_mesh_draw(
+                                mesh_id,
+                                world,
+                                material,
+                                resolved.local.opacity,
+                                meta.depth_test,
+                            )?));
+                        }
+                    }
+                    continue;
+                }
+                let Some(quad) = cached_quad else {
                     continue;
                 };
                 emit_draw_quad(
@@ -577,6 +644,55 @@ impl V2SceneCompiler {
         let program = ProgramV2 { header, ops };
         program.validate_references(&self.pool)?;
         Ok(program)
+    }
+
+    fn intern_mesh3d(&mut self, id: &str, path: &str) -> Result<u32, CompileError> {
+        let object = crate::scene3d::load_mesh(&mut self.assets, id, path)?;
+        let mut vertices = Vec::with_capacity(object.triangles.len() * 3);
+        let mut normals = Vec::with_capacity(object.triangles.len() * 3);
+        let mut indices = Vec::with_capacity(object.triangles.len() * 3);
+        for (triangle_index, triangle) in object.triangles.iter().enumerate() {
+            for corner in 0..3 {
+                vertices.push(triangle.positions[corner]);
+                normals.push(triangle.normals[corner]);
+                indices.push(u32::try_from(triangle_index * 3 + corner).map_err(|_| {
+                    CompileError::InvalidShape {
+                        id: id.to_string(),
+                        message: "mesh vertex count exceeds u32 capacity".to_string(),
+                    }
+                })?);
+            }
+        }
+        let candidate = MeshV2::new(
+            0,
+            vertices.clone(),
+            indices.clone(),
+            normals.clone(),
+            Vec::new(),
+        )
+        .map_err(|error| CompileError::InvalidShape {
+            id: id.to_string(),
+            message: format!("failed to build IR v0.2 mesh `{path}`: {error}"),
+        })?;
+        if let Some(existing) = self.mesh_by_hash.get(&candidate.sha256) {
+            return Ok(*existing);
+        }
+        let pool_id =
+            u32::try_from(self.pool.meshes.len()).map_err(|_| CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "IR v0.2 mesh pool exceeds u32 capacity".to_string(),
+            })?;
+        let mesh =
+            MeshV2::new(pool_id, vertices, indices, normals, Vec::new()).map_err(|error| {
+                CompileError::InvalidShape {
+                    id: id.to_string(),
+                    message: format!("failed to intern IR v0.2 mesh `{path}`: {error}"),
+                }
+            })?;
+        let hash = mesh.sha256;
+        self.pool.meshes.push(mesh);
+        self.mesh_by_hash.insert(hash, pool_id);
+        Ok(pool_id)
     }
 
     fn intern_lut3d(&mut self, cube: &rastr_ir::CubeLut) -> Result<u32, CompileError> {
@@ -861,6 +977,111 @@ impl V2SceneCompiler {
         self.tex_by_hash.insert(digest, id);
         Ok(id)
     }
+}
+
+fn build_mesh_draw(
+    mesh_id: u32,
+    world: Mat4,
+    material: &crate::scene3d::Material3d,
+    opacity: f64,
+    depth_test: bool,
+) -> Result<DrawMesh3DV2, CompileError> {
+    let base_color = srgb_rgb_to_linear([
+        f64::from(material.base_color.0[0]) / 255.0,
+        f64::from(material.base_color.0[1]) / 255.0,
+        f64::from(material.base_color.0[2]) / 255.0,
+    ]);
+    let emissive = srgb_rgb_to_linear([
+        f64::from(material.emissive.0[0]) / 255.0,
+        f64::from(material.emissive.0[1]) / 255.0,
+        f64::from(material.emissive.0[2]) / 255.0,
+    ]);
+    Ok(DrawMesh3DV2 {
+        mesh: mesh_id,
+        transform: world.m,
+        material: PbrMaterialV2 {
+            base_color,
+            metallic: material.metallic,
+            roughness: material.roughness,
+            emissive,
+        },
+        opacity: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+        depth_test,
+    })
+}
+
+fn emit_lighting(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    ops: &mut Vec<OpV2>,
+) -> Result<(), CompileError> {
+    if !expanded
+        .iter()
+        .any(|element| matches!(element.shape, ShapeSpec::Model3d { .. }))
+    {
+        return Ok(());
+    }
+    let mut directional: Option<DirectionalLightV2> = None;
+    let mut ambient_color = [0.0_f64; 3];
+    let mut ambient_intensity = 0.0_f64;
+    let mut has_ambient = false;
+    let mut shadow_map_size = DEFAULT_SHADOW_MAP_SIZE;
+    for light in &scene.lights {
+        match light {
+            NormalizedLight::Directional {
+                dir,
+                color,
+                intensity,
+                cast_shadow,
+                shadow_map_size: size,
+            } => {
+                if directional.is_some() {
+                    return Err(CompileError::InvalidGeometry {
+                        id: "<lights>".to_string(),
+                        message: "IR v0.2 PBR supports exactly one directional light".to_string(),
+                    });
+                }
+                let linear = srgb_rgb_to_linear(*color);
+                shadow_map_size = *size;
+                directional = Some(DirectionalLightV2 {
+                    dir: *dir,
+                    color: linear,
+                    intensity: *intensity,
+                    cast_shadow: *cast_shadow,
+                });
+            }
+            NormalizedLight::Ambient { color, intensity } => {
+                let linear = srgb_rgb_to_linear(*color);
+                has_ambient = true;
+                for channel in 0..3 {
+                    ambient_color[channel] += linear[channel] * intensity;
+                }
+                ambient_intensity = 1.0;
+            }
+            NormalizedLight::Point { .. } => {
+                return Err(CompileError::InvalidGeometry {
+                    id: "<lights>".to_string(),
+                    message: "IR v0.2 PBR supports directional and ambient lights only; point light is unsupported".to_string(),
+                });
+            }
+        }
+    }
+    if directional.is_none() && !has_ambient {
+        return Err(CompileError::InvalidGeometry {
+            id: "<lights>".to_string(),
+            message: "IR v0.2 PBR mesh elements require at least one directional or ambient light"
+                .to_string(),
+        });
+    }
+    ops.push(OpV2::SetLighting(LightingV2 {
+        directional,
+        ambient: AmbientLightV2 {
+            color: ambient_color,
+            intensity: ambient_intensity,
+        },
+        shadow_map_size,
+    }));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2853,6 +3074,44 @@ post_effects:
             compile_scene(&mixed).is_err(),
             "mixing legacy brightness with linear wheels must fail loudly"
         );
+        Ok(())
+    }
+    #[test]
+    fn pbr_showcase_compiles_to_mesh_and_lighting_ir_round_trip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let yaml_path = examples_dir.join("pbr_showcase.yaml");
+        let yaml = std::fs::read_to_string(&yaml_path)?;
+        let scene = crate::lower::compile_scene_with_base_dir(&yaml, &examples_dir)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let program = compiler.compile_frame(0)?;
+        let pool = compiler.pool();
+        pool.validate()?;
+        program.validate_with_pool(pool)?;
+        assert_eq!(pool.meshes.len(), 3, "plane + shared sphere + cube");
+        let lighting_ops = program
+            .ops
+            .iter()
+            .filter(|op| matches!(op, OpV2::SetLighting(_)))
+            .count();
+        let mesh_ops = program
+            .ops
+            .iter()
+            .filter(|op| matches!(op, OpV2::DrawMesh3D(_)))
+            .count();
+        assert_eq!(lighting_ops, 1);
+        assert_eq!(mesh_ops, 4);
+        let bytes = rastr_ir::v2::encode_rbc_v2(&program)?;
+        let decoded = rastr_ir::v2::decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = rastr_ir::v2::disasm_v2(&program);
+        assert!(text.contains("set_lighting 1 "));
+        assert_eq!(rastr_ir::v2::asm_v2(&text)?, program);
+        // Deterministic compilation across repeated runs.
+        let mut compiler2 = V2SceneCompiler::new(&scene)?;
+        let program2 = compiler2.compile_frame(0)?;
+        assert_eq!(program2, program);
+        assert_eq!(compiler2.pool(), pool);
         Ok(())
     }
 }

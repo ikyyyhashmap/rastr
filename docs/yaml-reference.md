@@ -20,7 +20,7 @@ semantics are in [../specs/compiler.md](../specs/compiler.md) and
 | `post_effects` | list of effects | no | `[]` | Global effect stack applied to the whole frame. |
 | `compositions` | mapping `name -> {elements: [...]}` | no | `{}` | Reusable pre-compositions invoked with `use_comp`. |
 | `camera3d` | mapping | no | default camera | Declarative 3D camera (`pos`, `target`, `up`, `fov_deg`, `near`, `far`; all keyframeable). |
-| `lights` | list of light mappings | no | `[]` | `directional: {dir}`, `point: {pos}`, `ambient` each with optional `color` (`#rrggbb`) and `intensity`. |
+| `lights` | list of light mappings | no | `[]` | `directional: {dir, cast_shadow?, shadow_map_size?}`, `point: {pos}`, `ambient` each with optional `color` (`#rrggbb`) and `intensity`. IR v0.2 PBR supports directional + ambient only. |
 | `fog` | `{color, near, far}` | no | none | Optional linear depth fog applied to 3D model renders. |
 | `audio` | list of audio clips | no | `[]` | Deterministic audio clips compiled to `audio.wav` / embedded in `.rseq`. |
 | `fx` | list of audio effects | no | `[]` | Master audio effect chain (aliases `audio_fx`, `master_fx`). |
@@ -487,7 +487,7 @@ shape:
   `1/1` (default `1/1`), `loop_clip` (default false) wraps modulo the clip
   frame count (probed once with `ffprobe`). Frames are rendered with `contain`
   fit into `dim`.
-- `model3d`: `{type: model3d, path, material: {base_color, shading, shininess}}`
+- `model3d`: `{type: model3d, path, material: {base_color, shading?, shininess?, metallic?, roughness?, emissive?}}` — legacy v0.1 software shading uses `shading`/`shininess`; IR v0.2 renders the mesh as PBR `DrawMesh3D` using `base_color` (sRGB hex converted to linear albedo), `metallic` (`0..=1`, default `0`), `roughness` (`0.02..=1`, default `0.5`), and `emissive` (`#rrggbb`, default `#000000`).
   loads an `.obj` mesh (vertices `v`, optional normals `vn`, faces `f` with
   fan triangulation and automatic face normals when `vn` is missing; malformed
   indices are explicit errors) and runs the deterministic software 3D pipeline:
@@ -656,7 +656,7 @@ elements:
 
 - `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur; `shutter: {angle_deg, phase_deg, samples}` enables linear-HDR temporal shutter integration with stateless adaptive sample counts (static frames `<= 0.25 px` use one center sample bit-identical to `samples: 1`, larger motion scales in powers of two up to `samples` with target step `<= 0.5 px`); `lens`, `bloom`, `exposure_ev`, and `tone_map` enable the physical camera path. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
 - **Unified 3D layers:** Any element with `is_3d: true` (or nonzero `z`/`rotate_x`/`rotate_y`/`rotate_z`) or any scene with `camera3d` renders through the shared 3D world: 2D layers become perspective-correct textured quads rasterized into the same deterministic `f64` Z-buffer as `.obj` meshes, with full 3D parent hierarchies, opaque geometry first, then back-to-front depth-sorted alpha-blended quads. Pure 2D scenes (no 3D flags/camera) keep the fast 2D path byte-for-byte.
-- `lights`: each has `type: directional | point | ambient`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the 3D renderer uses full ambient white.
+- `lights`: each has `type: directional | point | ambient`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the v0.1 3D renderer uses full ambient white; IR v0.2 PBR mesh elements fail loudly when no directional/ambient light is declared. Directional lights accept optional `cast_shadow` (default `false`) and `shadow_map_size` (`32..=2048`, default `512`).
 - `fog`: linear depth fog on camera distance between `near` and `far` with `0 <= near < far`; blends model pixels toward `color`.
 - `transform3d`: `pos` and `scale` are `AnimVec3` (`[x,y,z]`, scalar, `{from,to,curve}` or keyframes); `rot_x`, `rot_y`, `rot_z` are `AnimScalar`; a `track:` sub-block provides keyframe tracks for any of those channels. Local matrix order is `T(pos) * Rz(rot_z) * Ry(rot_y) * Rx(rot_x) * S(scale)`.
 - The model renders into a viewport-sized premultiplied RGBA buffer equal to the element `dim`, then composites through the normal 2D pipeline.

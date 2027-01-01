@@ -14,14 +14,15 @@
 //! - `BeginShutter` / `EndShutterSample` temporal accumulation
 
 use crate::BackendError;
+use crate::pbr::{self, SHADOW_BIAS, SHADOW_NORMAL_OFFSET, ShadowFrame};
 use rastr_ir::post::{
     HdrBuffer, apply_bloom_hdr, apply_color_grade_hdr, apply_curves_hdr, apply_display_post_op,
     apply_dof_hdr, apply_exposure, apply_lut3d_hdr, apply_velocity_motion_blur_hdr,
-    display_rgba_to_hdr, tonemap_hdr_to_srgb,
+    display_rgba_to_hdr, linear_to_srgb, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
-    BlendMode, CameraV2, DrawQuad3DV2, MAX_TARGET_DEPTH, MaskMode, MatteMode, OpV2, PixelFormat,
-    PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
+    BlendMode, CameraV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, MAX_TARGET_DEPTH, MaskMode,
+    MatteMode, MeshV2, OpV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
 };
 use rastr_ir::{FrameHeader, IrError};
 use std::collections::BTreeMap;
@@ -82,6 +83,8 @@ fn execute_frame_v2_inner(
     let mut accum: Option<Accum> = None;
     let mut texture_opaque: BTreeMap<u32, bool> = BTreeMap::new();
     let mut pending_velocity: Option<[[f64; 2]; 4]> = None;
+    let mut lighting: Option<LightingV2> = None;
+    let mut shadow_frame: Option<ShadowFrame> = None;
 
     for (op_index, op) in program.ops.iter().enumerate() {
         match op {
@@ -205,6 +208,51 @@ fn execute_frame_v2_inner(
                     opaque,
                     op_index,
                     velocity,
+                    &mut canvas,
+                )?;
+            }
+            OpV2::SetLighting(next) => {
+                shadow_frame = pbr::build_shadow_map(program, pool, next)?;
+                lighting = Some(next.clone());
+            }
+            OpV2::DrawMesh3D(draw) => {
+                let Some(active_camera) = camera.as_ref() else {
+                    return Err(BackendError::MissingCamera { op_index });
+                };
+                let Some(active_lighting) = lighting.as_ref() else {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: "draw_mesh3d requires a preceding set_lighting instruction"
+                            .to_string(),
+                    });
+                };
+                let mesh = pool.mesh(draw.mesh).ok_or_else(|| BackendError::V2State {
+                    op_index,
+                    message: format!("draw_mesh3d references missing mesh slot {}", draw.mesh),
+                })?;
+                if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "mesh {} indices length {} must be a non-empty multiple of 3",
+                            mesh.id,
+                            mesh.indices.len()
+                        ),
+                    });
+                }
+                if !mesh.normals.is_empty() && mesh.normals.len() != mesh.vertices.len() {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} normal count must match vertex count", mesh.id),
+                    });
+                }
+                draw_mesh(
+                    op_index,
+                    active_camera,
+                    draw,
+                    mesh,
+                    active_lighting,
+                    shadow_frame.as_ref(),
                     &mut canvas,
                 )?;
             }
@@ -644,7 +692,7 @@ fn write_premultiplied_to_canvas(canvas: &mut Canvas, pixels: &[[f64; 4]]) {
 }
 
 pub(crate) struct CameraFrame {
-    pos: [f64; 3],
+    pub(crate) pos: [f64; 3],
     right: [f64; 3],
     true_up: [f64; 3],
     forward: [f64; 3],
@@ -779,6 +827,111 @@ impl CameraFrame {
         Ok(triangles)
     }
 
+    /// Projects a PBR mesh's clipped triangles into GPU clip-space vertices.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_mesh_triangles(
+        &self,
+        draw: &DrawMesh3DV2,
+        mesh: &MeshV2,
+        op_index: usize,
+    ) -> Result<Vec<[GpuMeshVertex; 3]>, BackendError> {
+        let normal_matrix =
+            pbr::normal_matrix(&draw.transform).ok_or_else(|| BackendError::V2State {
+                op_index,
+                message: format!(
+                    "draw_mesh3d transform upper-left 3x3 block is singular for mesh {}",
+                    mesh.id
+                ),
+            })?;
+        let mut out = Vec::new();
+        for triangle in mesh.indices.chunks_exact(3) {
+            let mut polygon: Vec<MeshVertex> = Vec::with_capacity(3);
+            for &index in triangle {
+                let vertex = mesh.vertices.get(index as usize).copied().ok_or_else(|| {
+                    BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} index {index} out of range", mesh.id),
+                    }
+                })?;
+                let world = pbr::transform_point(&draw.transform, vertex);
+                let normal = if mesh.normals.is_empty() {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    let raw = mesh.normals.get(index as usize).copied().ok_or_else(|| {
+                        BackendError::V2State {
+                            op_index,
+                            message: format!("mesh {} normal index {index} out of range", mesh.id),
+                        }
+                    })?;
+                    pbr::transform_normal(&normal_matrix, raw).unwrap_or([0.0, 0.0, 1.0])
+                };
+                polygon.push(MeshVertex {
+                    cam: self.to_camera(world),
+                    world,
+                    normal,
+                });
+            }
+            if mesh.normals.is_empty() {
+                let [a, b, c] = [polygon[0].world, polygon[1].world, polygon[2].world];
+                let face = normalize3(cross3(sub3(b, a), sub3(c, a))).unwrap_or([0.0, 0.0, 1.0]);
+                for vertex in &mut polygon {
+                    vertex.normal = face;
+                }
+            }
+            polygon = clip_mesh_polygon(&polygon, self.near, true);
+            if polygon.len() < 3 {
+                continue;
+            }
+            polygon = clip_mesh_polygon(&polygon, self.far, false);
+            if polygon.len() < 3 {
+                continue;
+            }
+            let mut vertices: Vec<GpuMeshVertex> = Vec::with_capacity(polygon.len());
+            for vertex in &polygon {
+                let z = vertex.cam[2];
+                if !z.is_finite() || z <= 0.0 {
+                    return Err(BackendError::Ir(IrError::InvalidOpV2 {
+                        op_index,
+                        message: "draw_mesh3d projected a GPU vertex with non-positive or non-finite depth".to_string(),
+                    }));
+                }
+                let w = z;
+                let ndc_x = (vertex.cam[0] * self.focal / self.aspect) / z;
+                let ndc_y = (vertex.cam[1] * self.focal) / z;
+                let clip_z = self.far * (z - self.near) / (self.far - self.near);
+                if !ndc_x.is_finite() || !ndc_y.is_finite() || !clip_z.is_finite() {
+                    return Err(BackendError::Ir(IrError::InvalidOpV2 {
+                        op_index,
+                        message: "draw_mesh3d projected a non-finite GPU clip coordinate"
+                            .to_string(),
+                    }));
+                }
+                vertices.push(GpuMeshVertex {
+                    clip: [
+                        (ndc_x * w) as f32,
+                        (ndc_y * w) as f32,
+                        clip_z as f32,
+                        w as f32,
+                    ],
+                    world: [
+                        vertex.world[0] as f32,
+                        vertex.world[1] as f32,
+                        vertex.world[2] as f32,
+                    ],
+                    normal: [
+                        vertex.normal[0] as f32,
+                        vertex.normal[1] as f32,
+                        vertex.normal[2] as f32,
+                    ],
+                });
+            }
+            for index in 1..vertices.len() - 1 {
+                out.push([vertices[0], vertices[index], vertices[index + 1]]);
+            }
+        }
+        Ok(out)
+    }
+
     fn to_camera(&self, world: [f64; 3]) -> [f64; 3] {
         let relative = sub3(world, self.pos);
         [
@@ -813,6 +966,17 @@ pub(crate) struct GpuVertex {
     pub uv: [f32; 2],
     #[allow(missing_docs)]
     pub velocity: [f32; 2],
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+pub(crate) struct GpuMeshVertex {
+    #[allow(missing_docs)]
+    pub clip: [f32; 4],
+    #[allow(missing_docs)]
+    pub world: [f32; 3],
+    #[allow(missing_docs)]
+    pub normal: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -1116,6 +1280,337 @@ fn rasterize_triangle(
                 }
                 if let Some(slot) = canvas.order_out.get_mut(index) {
                     *slot = order;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeshVertex {
+    cam: [f64; 3],
+    world: [f64; 3],
+    normal: [f64; 3],
+}
+
+#[derive(Clone, Copy)]
+struct MeshScreenVertex {
+    pos: [f64; 2],
+    inv_z: f64,
+    world: [f64; 3],
+    normal: [f64; 3],
+}
+
+fn clip_mesh_polygon(poly: &[MeshVertex], plane_z: f64, keep_greater: bool) -> Vec<MeshVertex> {
+    let mut out = Vec::new();
+    let Some(&last) = poly.last() else {
+        return out;
+    };
+    let mut previous = last;
+    let mut previous_inside = if keep_greater {
+        previous.cam[2] >= plane_z
+    } else {
+        previous.cam[2] <= plane_z
+    };
+    for &current in poly {
+        let current_inside = if keep_greater {
+            current.cam[2] >= plane_z
+        } else {
+            current.cam[2] <= plane_z
+        };
+        if current_inside != previous_inside {
+            let dz = current.cam[2] - previous.cam[2];
+            if dz.abs() > 0.0 {
+                let t = (plane_z - previous.cam[2]) / dz;
+                out.push(MeshVertex {
+                    cam: [
+                        previous.cam[0] + (current.cam[0] - previous.cam[0]) * t,
+                        previous.cam[1] + (current.cam[1] - previous.cam[1]) * t,
+                        plane_z,
+                    ],
+                    world: [
+                        previous.world[0] + (current.world[0] - previous.world[0]) * t,
+                        previous.world[1] + (current.world[1] - previous.world[1]) * t,
+                        previous.world[2] + (current.world[2] - previous.world[2]) * t,
+                    ],
+                    normal: [
+                        previous.normal[0] + (current.normal[0] - previous.normal[0]) * t,
+                        previous.normal[1] + (current.normal[1] - previous.normal[1]) * t,
+                        previous.normal[2] + (current.normal[2] - previous.normal[2]) * t,
+                    ],
+                });
+            }
+        }
+        if current_inside {
+            out.push(current);
+        }
+        previous = current;
+        previous_inside = current_inside;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh(
+    op_index: usize,
+    camera: &CameraFrame,
+    draw: &DrawMesh3DV2,
+    mesh: &MeshV2,
+    lighting: &LightingV2,
+    shadow_frame: Option<&ShadowFrame>,
+    canvas: &mut Canvas,
+) -> Result<(), BackendError> {
+    let normal_matrix =
+        pbr::normal_matrix(&draw.transform).ok_or_else(|| BackendError::V2State {
+            op_index,
+            message: format!(
+                "draw_mesh3d transform upper-left 3x3 block is singular for mesh {}",
+                mesh.id
+            ),
+        })?;
+    let opacity = f64::from(draw.opacity) / 255.0;
+    if opacity <= 0.0 {
+        return Ok(());
+    }
+    let opaque = draw.opacity == 255 && draw.depth_test;
+    for triangle in mesh.indices.chunks_exact(3) {
+        let mut polygon: Vec<MeshVertex> = Vec::with_capacity(3);
+        for &index in triangle {
+            let vertex = mesh.vertices.get(index as usize).copied().ok_or_else(|| {
+                BackendError::V2State {
+                    op_index,
+                    message: format!("mesh {} index {index} out of range", mesh.id),
+                }
+            })?;
+            let world = pbr::transform_point(&draw.transform, vertex);
+            let normal = if mesh.normals.is_empty() {
+                [0.0, 0.0, 0.0]
+            } else {
+                let raw = mesh.normals.get(index as usize).copied().ok_or_else(|| {
+                    BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} normal index {index} out of range", mesh.id),
+                    }
+                })?;
+                pbr::transform_normal(&normal_matrix, raw).unwrap_or([0.0, 0.0, 1.0])
+            };
+            polygon.push(MeshVertex {
+                cam: camera.to_camera(world),
+                world,
+                normal,
+            });
+        }
+        if mesh.normals.is_empty() {
+            let [a, b, c] = [polygon[0].world, polygon[1].world, polygon[2].world];
+            let face = normalize3(cross3(sub3(b, a), sub3(c, a))).unwrap_or([0.0, 0.0, 1.0]);
+            for vertex in &mut polygon {
+                vertex.normal = face;
+            }
+        }
+        polygon = clip_mesh_polygon(&polygon, camera.near, true);
+        if polygon.len() < 3 {
+            continue;
+        }
+        polygon = clip_mesh_polygon(&polygon, camera.far, false);
+        if polygon.len() < 3 {
+            continue;
+        }
+        let mut screen: Vec<MeshScreenVertex> = Vec::with_capacity(polygon.len());
+        for vertex in &polygon {
+            let Some((pos, z)) = camera.project(vertex.cam) else {
+                return Err(BackendError::Ir(IrError::InvalidOpV2 {
+                    op_index,
+                    message: "draw_mesh3d projected a vertex to a non-finite screen position"
+                        .to_string(),
+                }));
+            };
+            screen.push(MeshScreenVertex {
+                pos,
+                inv_z: 1.0 / z,
+                world: vertex.world,
+                normal: vertex.normal,
+            });
+        }
+        for index in 1..screen.len() - 1 {
+            rasterize_mesh_triangle(
+                screen[0],
+                screen[index],
+                screen[index + 1],
+                camera,
+                draw,
+                lighting,
+                shadow_frame,
+                opacity,
+                opaque,
+                canvas,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_mesh_triangle(
+    v0: MeshScreenVertex,
+    v1: MeshScreenVertex,
+    v2: MeshScreenVertex,
+    camera: &CameraFrame,
+    draw: &DrawMesh3DV2,
+    lighting: &LightingV2,
+    shadow_frame: Option<&ShadowFrame>,
+    opacity: f64,
+    opaque: bool,
+    canvas: &mut Canvas,
+) {
+    let a = v0;
+    let mut b = v1;
+    let mut c = v2;
+    let mut area = edge(a.pos, b.pos, c.pos);
+    if !area.is_finite() || area == 0.0 {
+        return;
+    }
+    if area < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+        area = -area;
+    }
+    let min_x = a.pos[0].min(b.pos[0]).min(c.pos[0]);
+    let max_x = a.pos[0].max(b.pos[0]).max(c.pos[0]);
+    let min_y = a.pos[1].min(b.pos[1]).min(c.pos[1]);
+    let max_y = a.pos[1].max(b.pos[1]).max(c.pos[1]);
+    let width_f = canvas.width as f64;
+    let height_f = canvas.height as f64;
+    let x_begin = min_x.floor().max(0.0).min(width_f) as usize;
+    let x_end = max_x.ceil().max(0.0).min(width_f) as usize;
+    let y_begin = min_y.floor().max(0.0).min(height_f) as usize;
+    let y_end = max_y.ceil().max(0.0).min(height_f) as usize;
+
+    for y in y_begin..y_end {
+        let py = y as f64 + 0.5;
+        for x in x_begin..x_end {
+            let p = [x as f64 + 0.5, py];
+            let e0 = edge(b.pos, c.pos, p);
+            let e1 = edge(c.pos, a.pos, p);
+            let e2 = edge(a.pos, b.pos, p);
+            if !edge_inside(e0, b.pos, c.pos)
+                || !edge_inside(e1, c.pos, a.pos)
+                || !edge_inside(e2, a.pos, b.pos)
+            {
+                continue;
+            }
+            let w0 = e0 / area;
+            let w1 = e1 / area;
+            let w2 = e2 / area;
+            let denom = w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z;
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            let z = 1.0 / denom;
+            let world = [
+                (w0 * a.inv_z * a.world[0] + w1 * b.inv_z * b.world[0] + w2 * c.inv_z * c.world[0])
+                    / denom,
+                (w0 * a.inv_z * a.world[1] + w1 * b.inv_z * b.world[1] + w2 * c.inv_z * c.world[1])
+                    / denom,
+                (w0 * a.inv_z * a.world[2] + w1 * b.inv_z * b.world[2] + w2 * c.inv_z * c.world[2])
+                    / denom,
+            ];
+            let normal = [
+                (w0 * a.inv_z * a.normal[0]
+                    + w1 * b.inv_z * b.normal[0]
+                    + w2 * c.inv_z * c.normal[0])
+                    / denom,
+                (w0 * a.inv_z * a.normal[1]
+                    + w1 * b.inv_z * b.normal[1]
+                    + w2 * c.inv_z * c.normal[1])
+                    / denom,
+                (w0 * a.inv_z * a.normal[2]
+                    + w1 * b.inv_z * b.normal[2]
+                    + w2 * c.inv_z * c.normal[2])
+                    / denom,
+            ];
+            let index = y * canvas.width + x;
+            let Some(existing_depth) = canvas.z_buffer.get(index).copied() else {
+                continue;
+            };
+            if draw.depth_test && z > existing_depth + 1e-9 {
+                continue;
+            }
+            let mut shadow_normal = normalize3(normal).unwrap_or([0.0, 1.0, 0.0]);
+            let to_camera = sub3(camera.pos, world);
+            if dot3(shadow_normal, to_camera) < 0.0 {
+                shadow_normal = [-shadow_normal[0], -shadow_normal[1], -shadow_normal[2]];
+            }
+            let shadow_pos = [
+                world[0] + shadow_normal[0] * SHADOW_NORMAL_OFFSET,
+                world[1] + shadow_normal[1] * SHADOW_NORMAL_OFFSET,
+                world[2] + shadow_normal[2] * SHADOW_NORMAL_OFFSET,
+            ];
+            let shadow_factor = shadow_frame
+                .map(|frame| frame.sample_pcf(shadow_pos, SHADOW_BIAS))
+                .unwrap_or(1.0);
+            let linear = pbr::shade_pbr(
+                world,
+                normal,
+                camera.pos,
+                &draw.material,
+                lighting,
+                shadow_factor,
+            );
+            let srgb = [
+                linear_to_srgb(linear[0]),
+                linear_to_srgb(linear[1]),
+                linear_to_srgb(linear[2]),
+            ];
+            let base = index * 4;
+            if let Some(slot) = canvas.velocity.get_mut(index) {
+                *slot = [0.0; 2];
+            }
+            if opaque {
+                if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[to_u8(srgb[0]), to_u8(srgb[1]), to_u8(srgb[2]), 255]);
+                }
+                if let Some(slot) = canvas.z_buffer.get_mut(index) {
+                    *slot = z;
+                }
+                if let Some(slot) = canvas.depth_out.get_mut(index) {
+                    *slot = z;
+                }
+                continue;
+            }
+            let Some(dst) = canvas.framebuffer.get(base..base + 4) else {
+                continue;
+            };
+            let dst_a = f64::from(dst[3]) / 255.0;
+            let dst_straight = [
+                f64::from(dst[0]) / 255.0,
+                f64::from(dst[1]) / 255.0,
+                f64::from(dst[2]) / 255.0,
+            ];
+            let out_a = (opacity + dst_a * (1.0 - opacity)).clamp(0.0, 1.0);
+            let (out_r, out_g, out_b) = if out_a <= 0.0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                let inv = 1.0 / out_a;
+                (
+                    ((srgb[0] * opacity + dst_straight[0] * dst_a * (1.0 - opacity)) * inv)
+                        .clamp(0.0, 1.0),
+                    ((srgb[1] * opacity + dst_straight[1] * dst_a * (1.0 - opacity)) * inv)
+                        .clamp(0.0, 1.0),
+                    ((srgb[2] * opacity + dst_straight[2] * dst_a * (1.0 - opacity)) * inv)
+                        .clamp(0.0, 1.0),
+                )
+            };
+            let pixel = [to_u8(out_r), to_u8(out_g), to_u8(out_b), to_u8(out_a)];
+            if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
+                slot.copy_from_slice(&pixel);
+            }
+            let current_depth_out = canvas
+                .depth_out
+                .get(index)
+                .copied()
+                .unwrap_or(f64::INFINITY);
+            if current_depth_out.is_infinite() || z < current_depth_out - 1e-6 {
+                if let Some(slot) = canvas.depth_out.get_mut(index) {
+                    *slot = z;
                 }
             }
         }

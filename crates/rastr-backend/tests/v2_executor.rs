@@ -658,3 +658,256 @@ fn linear_grading_post_ops_require_shutter_accumulation() {
         Err(BackendError::V2State { op_index: 1, .. })
     ));
 }
+
+fn pbr_quad_mesh(
+    id: u32,
+    half_extent: f64,
+) -> Result<rastr_ir::v2::MeshV2, Box<dyn std::error::Error>> {
+    use rastr_ir::v2::MeshV2;
+    Ok(MeshV2::new(
+        id,
+        vec![
+            [-half_extent, -half_extent, 0.0],
+            [half_extent, -half_extent, 0.0],
+            [half_extent, half_extent, 0.0],
+            [-half_extent, half_extent, 0.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 0.0, 1.0]; 4],
+        Vec::new(),
+    )?)
+}
+
+#[test]
+fn pbr_executor_roughness_and_metallic_response() -> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, PbrMaterialV2, ResourcePoolV2,
+    };
+    let pool = ResourcePoolV2 {
+        meshes: vec![pbr_quad_mesh(0, 2.0)?],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let render = |base_color: [f64; 3], metallic: f64, roughness: f64| {
+        let program = ProgramV2 {
+            header: header(48, 48),
+            ops: vec![
+                OpV2::Clear { rgb: [0, 0, 0] },
+                OpV2::SetCamera(camera(4.0, 60.0)),
+                OpV2::SetLighting(LightingV2 {
+                    directional: Some(DirectionalLightV2 {
+                        dir: [0.25, 0.25, 1.0],
+                        color: [1.0, 1.0, 1.0],
+                        intensity: 1.0,
+                        cast_shadow: false,
+                    }),
+                    ambient: AmbientLightV2 {
+                        color: [0.0, 0.0, 0.0],
+                        intensity: 0.0,
+                    },
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawMesh3D(DrawMesh3DV2 {
+                    mesh: 0,
+                    transform: identity,
+                    material: PbrMaterialV2 {
+                        base_color,
+                        metallic,
+                        roughness,
+                        emissive: [0.0, 0.0, 0.0],
+                    },
+                    opacity: 255,
+                    depth_test: true,
+                }),
+            ],
+        };
+        execute_frame_v2(&program, &pool)
+    };
+    let smooth = render([0.8, 0.8, 0.8], 0.0, 0.12)?;
+    let rough = render([0.8, 0.8, 0.8], 0.0, 0.8)?;
+    let lum = |buf: &[u8], x: usize, y: usize| -> f64 {
+        let p = rgba_at(buf, 48, x, y);
+        0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+    };
+    // Peak highlight is softened (strictly dimmer) at high roughness.
+    let max_lum = |buf: &[u8]| -> f64 {
+        let mut best = 0.0_f64;
+        for y in 0..48 {
+            for x in 0..48 {
+                best = best.max(lum(buf, x, y));
+            }
+        }
+        best
+    };
+    let smooth_peak = max_lum(&smooth);
+    let rough_peak = max_lum(&rough);
+    assert!(
+        smooth_peak > rough_peak,
+        "higher roughness must soften the highlight peak ({smooth_peak} vs {rough_peak})"
+    );
+    // Count pixels above mid-bright threshold: rough highlight is wider.
+    let bright_count = |buf: &[u8], threshold: f64| -> usize {
+        let mut count = 0_usize;
+        for y in 0..48 {
+            for x in 0..48 {
+                if lum(buf, x, y) > threshold {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let smooth_threshold = smooth_peak * 0.55;
+    let rough_count = bright_count(&rough, rough_peak * 0.9);
+    let smooth_count = bright_count(&smooth, smooth_peak * 0.9);
+    assert!(
+        rough_count > smooth_count,
+        "higher roughness must widen the highlight core ({rough_count} vs {smooth_count})"
+    );
+    let _ = smooth_threshold;
+
+    // Metallic tints specular reflection with base_color.
+    let red_metal = render([0.9, 0.08, 0.08], 1.0, 0.2)?;
+    let blue_metal = render([0.08, 0.08, 0.9], 1.0, 0.2)?;
+    let center_red = rgba_at(&red_metal, 48, 24, 24);
+    let center_blue = rgba_at(&blue_metal, 48, 24, 24);
+    assert!(
+        center_red[0] > center_red[2] * 2,
+        "red metal must reflect warm specular: {center_red:?}"
+    );
+    assert!(
+        center_blue[2] > center_blue[0] * 2,
+        "blue metal must reflect cool specular: {center_blue:?}"
+    );
+    // Determinism: identical inputs give byte-identical output.
+    assert_eq!(smooth, render([0.8, 0.8, 0.8], 0.0, 0.12)?);
+    Ok(())
+}
+
+#[test]
+fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn std::error::Error>>
+{
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2,
+        ResourcePoolV2,
+    };
+    let ground = MeshV2::new(
+        0,
+        vec![
+            [-4.0, 0.0, 4.0],
+            [4.0, 0.0, 4.0],
+            [4.0, 0.0, -4.0],
+            [-4.0, 0.0, -4.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 1.0, 0.0]; 4],
+        Vec::new(),
+    )?;
+    let occluder = MeshV2::new(
+        1,
+        vec![
+            [-0.8, 1.2, 0.8],
+            [0.8, 1.2, 0.8],
+            [0.8, 1.2, -0.8],
+            [-0.8, 1.2, -0.8],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 1.0, 0.0]; 4],
+        Vec::new(),
+    )?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![ground, occluder],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let render = |cast_shadow: bool| {
+        let program = ProgramV2 {
+            header: header(96, 96),
+            ops: vec![
+                OpV2::Clear { rgb: [0, 0, 0] },
+                OpV2::SetCamera(CameraV2 {
+                    pos: [0.0, 5.0, 5.0],
+                    target: [0.0, 0.3, 0.0],
+                    up: [0.0, 1.0, 0.0],
+                    fov_deg: 55.0,
+                    near: 0.1,
+                    far: 100.0,
+                }),
+                OpV2::SetLighting(LightingV2 {
+                    directional: Some(DirectionalLightV2 {
+                        dir: [0.35, 1.0, 0.25],
+                        color: [1.0, 1.0, 1.0],
+                        intensity: 1.2,
+                        cast_shadow,
+                    }),
+                    ambient: AmbientLightV2 {
+                        color: [0.0, 0.0, 0.0],
+                        intensity: 0.0,
+                    },
+                    shadow_map_size: 256,
+                }),
+                OpV2::DrawMesh3D(DrawMesh3DV2 {
+                    mesh: 0,
+                    transform: identity,
+                    material: PbrMaterialV2 {
+                        base_color: [0.7, 0.7, 0.7],
+                        metallic: 0.0,
+                        roughness: 0.7,
+                        emissive: [0.0, 0.0, 0.0],
+                    },
+                    opacity: 255,
+                    depth_test: true,
+                }),
+                OpV2::DrawMesh3D(DrawMesh3DV2 {
+                    mesh: 1,
+                    transform: identity,
+                    material: PbrMaterialV2 {
+                        base_color: [0.0, 0.0, 0.0],
+                        metallic: 0.0,
+                        roughness: 0.5,
+                        emissive: [0.0, 0.0, 0.0],
+                    },
+                    opacity: 255,
+                    depth_test: true,
+                }),
+            ],
+        };
+        execute_frame_v2(&program, &pool)
+    };
+    let lit = render(false)?;
+    let shadowed = render(true)?;
+    // Ground pixels must darken where the occluder's shadow lands.
+    let mut darkened = 0_usize;
+    let mut partial = 0_usize;
+    for (lit_px, shadow_px) in lit.chunks_exact(4).zip(shadowed.chunks_exact(4)) {
+        let lit_l = f64::from(lit_px[0]) + f64::from(lit_px[1]) + f64::from(lit_px[2]);
+        let sh_l = f64::from(shadow_px[0]) + f64::from(shadow_px[1]) + f64::from(shadow_px[2]);
+        if sh_l + 12.0 < lit_l {
+            darkened += 1;
+            if sh_l > lit_l * 0.45 {
+                partial += 1;
+            }
+        }
+    }
+    assert!(
+        darkened > 30,
+        "occluder must cast a shadow onto the receiver plane, darkened={darkened}"
+    );
+    assert!(
+        partial > 4,
+        "3x3 PCF must produce soft penumbra pixels, partial={partial}"
+    );
+    // Determinism: repeated render is byte-identical.
+    assert_eq!(shadowed, render(true)?);
+    Ok(())
+}

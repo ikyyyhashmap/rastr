@@ -1013,3 +1013,243 @@ fn gpu_v2_linear_color_grading_lut3d_and_curves_match_cpu() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[test]
+fn gpu_v2_pbr_mesh_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2,
+    };
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    // Simple camera-facing quad mesh made of two triangles.
+    let mesh = MeshV2::new(
+        0,
+        vec![
+            [-1.5, -1.5, 0.0],
+            [1.5, -1.5, 0.0],
+            [1.5, 1.5, 0.0],
+            [-1.5, 1.5, 0.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 0.0, 1.0]; 4],
+        Vec::new(),
+    )?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![mesh],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: vec![
+            OpV2::Clear { rgb: [10, 20, 30] },
+            OpV2::SetCamera(CameraV2 {
+                pos: [0.0, 0.0, 5.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 60.0,
+                near: 0.1,
+                far: 100.0,
+            }),
+            OpV2::SetLighting(LightingV2 {
+                directional: Some(DirectionalLightV2 {
+                    dir: [0.4, 0.7, 0.6],
+                    color: [1.0, 0.95, 0.9],
+                    intensity: 1.0,
+                    cast_shadow: false,
+                }),
+                ambient: AmbientLightV2 {
+                    color: [0.2, 0.25, 0.3],
+                    intensity: 0.5,
+                },
+                shadow_map_size: 256,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: PbrMaterialV2 {
+                    base_color: [0.8, 0.2, 0.1],
+                    metallic: 0.0,
+                    roughness: 0.4,
+                    emissive: [0.0, 0.0, 0.0],
+                },
+                opacity: 255,
+                depth_test: true,
+            }),
+        ],
+    };
+    let cpu = execute_frame_v2(&program, &pool)?;
+    let gpu = execute_frame_v2_gpu(&program, &pool)?;
+    let mae = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum::<f64>()
+        / cpu.len() as f64;
+    let max_diff = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    println!("PBR mesh GPU parity MAE={mae:.6} max_diff={max_diff}");
+    assert!(
+        mae <= 1.0,
+        "PBR mesh GPU parity MAE must be <= 1.0, got {mae:.6} (max_diff={max_diff})"
+    );
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_pbr_shadow_map_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2,
+    };
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let ground = MeshV2::new(
+        0,
+        vec![
+            [-4.0, 0.0, 4.0],
+            [4.0, 0.0, 4.0],
+            [4.0, 0.0, -4.0],
+            [-4.0, 0.0, -4.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 1.0, 0.0]; 4],
+        Vec::new(),
+    )?;
+    let occluder = MeshV2::new(
+        1,
+        vec![
+            [-0.8, 1.2, 0.8],
+            [0.8, 1.2, 0.8],
+            [0.8, 1.2, -0.8],
+            [-0.8, 1.2, -0.8],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 1.0, 0.0]; 4],
+        Vec::new(),
+    )?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![ground, occluder],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 96,
+            height: 96,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: vec![
+            OpV2::Clear { rgb: [10, 12, 16] },
+            OpV2::SetCamera(CameraV2 {
+                pos: [0.0, 5.0, 5.0],
+                target: [0.0, 0.3, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 55.0,
+                near: 0.1,
+                far: 100.0,
+            }),
+            OpV2::SetLighting(LightingV2 {
+                directional: Some(DirectionalLightV2 {
+                    dir: [0.35, 1.0, 0.25],
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 1.2,
+                    cast_shadow: true,
+                }),
+                ambient: AmbientLightV2 {
+                    color: [0.25, 0.3, 0.4],
+                    intensity: 0.4,
+                },
+                shadow_map_size: 256,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: PbrMaterialV2 {
+                    base_color: [0.7, 0.7, 0.7],
+                    metallic: 0.0,
+                    roughness: 0.7,
+                    emissive: [0.0, 0.0, 0.0],
+                },
+                opacity: 255,
+                depth_test: true,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 1,
+                transform: identity,
+                material: PbrMaterialV2 {
+                    base_color: [0.8, 0.3, 0.1],
+                    metallic: 0.0,
+                    roughness: 0.5,
+                    emissive: [0.0, 0.0, 0.0],
+                },
+                opacity: 255,
+                depth_test: true,
+            }),
+        ],
+    };
+    let cpu = execute_frame_v2(&program, &pool)?;
+    let gpu = execute_frame_v2_gpu(&program, &pool)?;
+    // A shadow-disabled render must be visibly brighter where the shadow lands.
+    let mut unshadowed_program = program.clone();
+    if let Some(OpV2::SetLighting(lighting)) = unshadowed_program
+        .ops
+        .iter_mut()
+        .find(|op| matches!(op, OpV2::SetLighting(_)))
+    {
+        if let Some(dir) = lighting.directional.as_mut() {
+            dir.cast_shadow = false;
+        }
+    }
+    let lit_cpu = execute_frame_v2(&unshadowed_program, &pool)?;
+    let darkened = cpu
+        .chunks_exact(4)
+        .zip(lit_cpu.chunks_exact(4))
+        .filter(|(a, b)| a[0] + 20 < b[0])
+        .count();
+    assert!(
+        darkened > 20,
+        "directional PCF shadow must darken receiver pixels, darkened={darkened}"
+    );
+    let mae = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum::<f64>()
+        / cpu.len() as f64;
+    let max_diff = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    println!("PBR shadow GPU parity MAE={mae:.6} max_diff={max_diff}");
+    assert!(
+        mae <= 1.0,
+        "PBR shadow GPU parity MAE must be <= 1.0, got {mae:.6} (max_diff={max_diff})"
+    );
+    Ok(())
+}

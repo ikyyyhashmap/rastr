@@ -59,6 +59,19 @@ pub const OPCODE_V2_BEGIN_SHUTTER: u8 = 0x0B;
 pub const OPCODE_V2_END_SHUTTER_SAMPLE: u8 = 0x0C;
 /// Opcode tag for [`OpV2::SetVelocity`].
 pub const OPCODE_V2_SET_VELOCITY: u8 = 0x0D;
+/// Opcode tag for [`OpV2::SetLighting`].
+pub const OPCODE_V2_SET_LIGHTING: u8 = 0x0E;
+/// Opcode tag for [`OpV2::DrawMesh3D`].
+pub const OPCODE_V2_DRAW_MESH3D: u8 = 0x0F;
+
+/// Minimum supported directional shadow-map edge length in texels.
+pub const MIN_SHADOW_MAP_SIZE: u32 = 32;
+/// Maximum supported directional shadow-map edge length in texels.
+pub const MAX_SHADOW_MAP_SIZE: u32 = 2048;
+/// Default directional shadow-map edge length in texels.
+pub const DEFAULT_SHADOW_MAP_SIZE: u32 = 512;
+/// Minimum physically-clamped GGX roughness accepted by PBR validation.
+pub const MIN_PBR_ROUGHNESS: f64 = 0.02;
 
 const MIN_OP_LEN: usize = 1;
 
@@ -684,6 +697,80 @@ pub struct DrawQuad3DV2 {
     pub depth_test: bool,
 }
 
+/// Directional light declaration for physically-based mesh shading.
+///
+/// `dir` points from the surface toward the light (the vector used in
+/// `N·L`). It is normalized by the executor after validation requires a
+/// non-degenerate vector. `color` is linear RGB in `[0, 1]` and `intensity`
+/// is a non-negative scalar radiance multiplier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectionalLightV2 {
+    /// Direction pointing toward the light (non-zero, finite).
+    pub dir: [f64; 3],
+    /// Linear RGB light color (each channel finite and `>= 0`).
+    pub color: [f64; 3],
+    /// Non-negative radiance multiplier (finite).
+    pub intensity: f64,
+    /// When true, the executor renders a deterministic orthographic depth
+    /// shadow map and applies 3x3 PCF soft shadow sampling.
+    pub cast_shadow: bool,
+}
+
+/// Uniform ambient / HDR environment irradiance for PBR mesh shading.
+///
+/// The environment is modeled as a constant linear radiance field of
+/// `color * intensity`; diffuse and specular responses are computed from it
+/// analytically without a cubemap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AmbientLightV2 {
+    /// Linear RGB ambient color (each channel finite and `>= 0`).
+    pub color: [f64; 3],
+    /// Non-negative radiance multiplier (finite).
+    pub intensity: f64,
+}
+
+/// Complete deterministic lighting state established by [`OpV2::SetLighting`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightingV2 {
+    /// Optional directional light (also the shadow-casting light).
+    pub directional: Option<DirectionalLightV2>,
+    /// Uniform ambient / environment irradiance.
+    pub ambient: AmbientLightV2,
+    /// Square shadow-map resolution in texels.
+    pub shadow_map_size: u32,
+}
+
+/// Metallic/roughness PBR material parameters for [`DrawMesh3DV2`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PbrMaterialV2 {
+    /// Linear base color (albedo) in `[0, 1]` per channel.
+    pub base_color: [f64; 3],
+    /// Metalness in `[0, 1]` (`0` = dielectric, `1` = metal).
+    pub metallic: f64,
+    /// Perceptual roughness in `[MIN_PBR_ROUGHNESS, 1]`.
+    pub roughness: f64,
+    /// Linear emissive radiance (`>= 0` per channel).
+    pub emissive: [f64; 3],
+}
+
+/// Rasterizes a content-addressed triangle mesh with a GGX metallic/roughness
+/// PBR material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawMesh3DV2 {
+    /// Mesh pool slot in [`ResourcePoolV2::meshes`].
+    pub mesh: u32,
+    /// Row-major affine world transform matrix (`p_world = M * [p, 1]^T`).
+    /// The bottom row must be exactly `[0, 0, 0, 1]` and the upper-left 3x3
+    /// block must be invertible.
+    pub transform: [[f64; 4]; 4],
+    /// Metallic/roughness PBR material.
+    pub material: PbrMaterialV2,
+    /// Global opacity multiplier `0..=255`.
+    pub opacity: u8,
+    /// When true, participate in the shared Z-buffer.
+    pub depth_test: bool,
+}
+
 /// A single undrawn instruction in a v0.2 frame program.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpV2 {
@@ -739,6 +826,11 @@ pub enum OpV2 {
     },
     /// Rasterizes a textured or solid quad with depth test and blending.
     DrawQuad3D(DrawQuad3DV2),
+    /// Establishes deterministic lighting (directional + ambient environment)
+    /// for subsequent `DrawMesh3D` instructions.
+    SetLighting(LightingV2),
+    /// Rasterizes a triangle mesh with metallic/roughness PBR shading.
+    DrawMesh3D(DrawMesh3DV2),
     /// Composites another render target onto the active canvas.
     CompositeTarget {
         /// Source target identifier.
@@ -795,6 +887,7 @@ impl ProgramV2 {
         let total_pixels = self.header.pixel_count()?;
         let mut target_depth: usize = 0;
         let mut max_target_id: usize = 0;
+        let mut lighting_set = false;
         for (op_index, op) in self.ops.iter().enumerate() {
             match op {
                 OpV2::Clear { .. } => {}
@@ -845,6 +938,20 @@ impl ProgramV2 {
                 }
                 OpV2::DrawQuad3D(quad) => {
                     validate_quad(op_index, quad)?;
+                }
+                OpV2::SetLighting(lighting) => {
+                    validate_lighting(op_index, lighting)?;
+                    lighting_set = true;
+                }
+                OpV2::DrawMesh3D(mesh) => {
+                    if !lighting_set {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: "draw_mesh3d requires a preceding set_lighting instruction"
+                                .to_string(),
+                        });
+                    }
+                    validate_mesh_draw(op_index, mesh)?;
                 }
                 OpV2::PushTarget => {
                     if target_depth >= MAX_TARGET_DEPTH {
@@ -963,6 +1070,17 @@ impl ProgramV2 {
                     return Err(IrError::InvalidOpV2 {
                         op_index,
                         message: format!("curves references missing curve lut pool slot {lut_id}"),
+                    });
+                }
+            }
+            if let OpV2::DrawMesh3D(mesh) = op {
+                if pool.mesh(mesh.mesh).is_none() {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_mesh3d references missing mesh pool slot {}",
+                            mesh.mesh
+                        ),
                     });
                 }
             }
@@ -1087,6 +1205,165 @@ fn validate_quad(op_index: usize, quad: &DrawQuad3DV2) -> Result<(), IrError> {
                     ),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_lighting(op_index: usize, lighting: &LightingV2) -> Result<(), IrError> {
+    let ambient = &lighting.ambient;
+    for (channel, value) in ambient.color.iter().enumerate() {
+        if !value.is_finite() || *value < 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting ambient color channel {channel} must be finite and >= 0, found {value}"
+                ),
+            });
+        }
+    }
+    if !ambient.intensity.is_finite() || ambient.intensity < 0.0 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "set_lighting ambient intensity must be finite and >= 0, found {}",
+                ambient.intensity
+            ),
+        });
+    }
+    if !(MIN_SHADOW_MAP_SIZE..=MAX_SHADOW_MAP_SIZE).contains(&lighting.shadow_map_size) {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "set_lighting shadow_map_size {} must be within {}..={}",
+                lighting.shadow_map_size, MIN_SHADOW_MAP_SIZE, MAX_SHADOW_MAP_SIZE
+            ),
+        });
+    }
+    if let Some(dir) = &lighting.directional {
+        for (component, value) in dir.dir.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "set_lighting directional dir[{component}] must be finite, found {value}"
+                    ),
+                });
+            }
+        }
+        let len_sq = dir.dir[0] * dir.dir[0] + dir.dir[1] * dir.dir[1] + dir.dir[2] * dir.dir[2];
+        if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting directional dir must be non-degenerate, length^2={len_sq}"
+                ),
+            });
+        }
+        for (channel, value) in dir.color.iter().enumerate() {
+            if !value.is_finite() || *value < 0.0 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "set_lighting directional color channel {channel} must be finite and >= 0, found {value}"
+                    ),
+                });
+            }
+        }
+        if !dir.intensity.is_finite() || dir.intensity < 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting directional intensity must be finite and >= 0, found {}",
+                    dir.intensity
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrError> {
+    for (row, values) in mesh.transform.iter().enumerate() {
+        for (col, value) in values.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "draw_mesh3d transform[{row}][{col}] must be finite, found {value}"
+                    ),
+                });
+            }
+        }
+    }
+    if mesh.transform[3] != [0.0, 0.0, 0.0, 1.0] {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_mesh3d transform bottom row must be [0, 0, 0, 1], found {:?}",
+                mesh.transform[3]
+            ),
+        });
+    }
+    // Determinant of the upper-left 3x3 affine block must be non-zero so
+    // normals and ray directions remain well-defined.
+    let m = &mesh.transform;
+    let a = m[0][0];
+    let b = m[0][1];
+    let c = m[0][2];
+    let d = m[1][0];
+    let e = m[1][1];
+    let f = m[1][2];
+    let g = m[2][0];
+    let h = m[2][1];
+    let i = m[2][2];
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!("draw_mesh3d transform upper-left 3x3 block is singular (det={det})"),
+        });
+    }
+    let material = &mesh.material;
+    for (channel, value) in material.base_color.iter().enumerate() {
+        if !value.is_finite() || !(0.0..=1.0).contains(value) {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "draw_mesh3d base_color channel {channel} must be finite and within [0, 1], found {value}"
+                ),
+            });
+        }
+    }
+    if !material.metallic.is_finite() || !(0.0..=1.0).contains(&material.metallic) {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_mesh3d metallic must be finite and within [0, 1], found {}",
+                material.metallic
+            ),
+        });
+    }
+    if !material.roughness.is_finite()
+        || material.roughness < MIN_PBR_ROUGHNESS
+        || material.roughness > 1.0
+    {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_mesh3d roughness must be finite and within [{MIN_PBR_ROUGHNESS}, 1], found {}",
+                material.roughness
+            ),
+        });
+    }
+    for (channel, value) in material.emissive.iter().enumerate() {
+        if !value.is_finite() || *value < 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "draw_mesh3d emissive channel {channel} must be finite and >= 0, found {value}"
+                ),
+            });
         }
     }
     Ok(())
@@ -2431,6 +2708,47 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
                 out.push(quad.mask_mode.to_u8());
                 out.push(u8::from(quad.depth_test));
             }
+            OpV2::SetLighting(lighting) => {
+                out.push(OPCODE_V2_SET_LIGHTING);
+                match &lighting.directional {
+                    Some(dir) => {
+                        out.push(1);
+                        for value in dir.dir {
+                            write_f64(&mut out, value);
+                        }
+                        for value in dir.color {
+                            write_f64(&mut out, value);
+                        }
+                        write_f64(&mut out, dir.intensity);
+                        out.push(u8::from(dir.cast_shadow));
+                    }
+                    None => out.push(0),
+                }
+                for value in lighting.ambient.color {
+                    write_f64(&mut out, value);
+                }
+                write_f64(&mut out, lighting.ambient.intensity);
+                write_u32(&mut out, lighting.shadow_map_size);
+            }
+            OpV2::DrawMesh3D(mesh) => {
+                out.push(OPCODE_V2_DRAW_MESH3D);
+                write_u32(&mut out, mesh.mesh);
+                for row in mesh.transform {
+                    for value in row {
+                        write_f64(&mut out, value);
+                    }
+                }
+                for value in mesh.material.base_color {
+                    write_f64(&mut out, value);
+                }
+                write_f64(&mut out, mesh.material.metallic);
+                write_f64(&mut out, mesh.material.roughness);
+                for value in mesh.material.emissive {
+                    write_f64(&mut out, value);
+                }
+                out.push(mesh.opacity);
+                out.push(u8::from(mesh.depth_test));
+            }
             OpV2::CompositeTarget {
                 source,
                 blend,
@@ -2669,6 +2987,112 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
                     matte,
                 }
             }
+            OPCODE_V2_SET_LIGHTING => {
+                let has_directional = cursor.read_u8("set_lighting directional presence")?;
+                let directional = match has_directional {
+                    0 => None,
+                    1 => {
+                        let dir = [
+                            cursor.read_f64("set_lighting dir.x")?,
+                            cursor.read_f64("set_lighting dir.y")?,
+                            cursor.read_f64("set_lighting dir.z")?,
+                        ];
+                        let color = [
+                            cursor.read_f64("set_lighting color.r")?,
+                            cursor.read_f64("set_lighting color.g")?,
+                            cursor.read_f64("set_lighting color.b")?,
+                        ];
+                        let intensity = cursor.read_f64("set_lighting intensity")?;
+                        let cast_byte = cursor.read_u8("set_lighting cast_shadow")?;
+                        let cast_shadow = match cast_byte {
+                            0 => false,
+                            1 => true,
+                            other => {
+                                return Err(IrError::InvalidOpV2 {
+                                    op_index,
+                                    message: format!(
+                                        "set_lighting cast_shadow byte {other} must be 0 or 1"
+                                    ),
+                                });
+                            }
+                        };
+                        Some(DirectionalLightV2 {
+                            dir,
+                            color,
+                            intensity,
+                            cast_shadow,
+                        })
+                    }
+                    other => {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "set_lighting directional presence byte {other} must be 0 or 1"
+                            ),
+                        });
+                    }
+                };
+                let ambient_color = [
+                    cursor.read_f64("set_lighting ambient.r")?,
+                    cursor.read_f64("set_lighting ambient.g")?,
+                    cursor.read_f64("set_lighting ambient.b")?,
+                ];
+                let ambient_intensity = cursor.read_f64("set_lighting ambient.intensity")?;
+                let shadow_map_size = cursor.read_u32("set_lighting shadow_map_size")?;
+                OpV2::SetLighting(LightingV2 {
+                    directional,
+                    ambient: AmbientLightV2 {
+                        color: ambient_color,
+                        intensity: ambient_intensity,
+                    },
+                    shadow_map_size,
+                })
+            }
+            OPCODE_V2_DRAW_MESH3D => {
+                let mesh = cursor.read_u32("draw_mesh3d mesh")?;
+                let mut transform = [[0.0_f64; 4]; 4];
+                for row in &mut transform {
+                    for value in row.iter_mut() {
+                        *value = cursor.read_f64("draw_mesh3d transform")?;
+                    }
+                }
+                let base_color = [
+                    cursor.read_f64("draw_mesh3d base_color.r")?,
+                    cursor.read_f64("draw_mesh3d base_color.g")?,
+                    cursor.read_f64("draw_mesh3d base_color.b")?,
+                ];
+                let metallic = cursor.read_f64("draw_mesh3d metallic")?;
+                let roughness = cursor.read_f64("draw_mesh3d roughness")?;
+                let emissive = [
+                    cursor.read_f64("draw_mesh3d emissive.r")?,
+                    cursor.read_f64("draw_mesh3d emissive.g")?,
+                    cursor.read_f64("draw_mesh3d emissive.b")?,
+                ];
+                let opacity = cursor.read_u8("draw_mesh3d opacity")?;
+                let depth_byte = cursor.read_u8("draw_mesh3d depth_test")?;
+                let depth_test = match depth_byte {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!("draw_mesh3d depth_test byte {other} must be 0 or 1"),
+                        });
+                    }
+                };
+                OpV2::DrawMesh3D(DrawMesh3DV2 {
+                    mesh,
+                    transform,
+                    material: PbrMaterialV2 {
+                        base_color,
+                        metallic,
+                        roughness,
+                        emissive,
+                    },
+                    opacity,
+                    depth_test,
+                })
+            }
             OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
             OPCODE_V2_POP_TARGET => OpV2::PopTarget,
             OPCODE_V2_POST_OP => OpV2::PostOp(decode_post_op(&mut cursor, op_index)?),
@@ -2845,6 +3269,58 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     quad.mask_mode.token(),
                     if quad.depth_test { "depth_on" } else { "depth_off" },
                 ));
+            }
+            OpV2::SetLighting(lighting) => {
+                match &lighting.directional {
+                    Some(dir) => {
+                        out.push_str(&format!(
+                            "set_lighting 1 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} ",
+                            dir.dir[0],
+                            dir.dir[1],
+                            dir.dir[2],
+                            dir.color[0],
+                            dir.color[1],
+                            dir.color[2],
+                            dir.intensity,
+                            if dir.cast_shadow { 1 } else { 0 }
+                        ));
+                    }
+                    None => out.push_str("set_lighting 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0 "),
+                }
+                out.push_str(&format!(
+                    "{:?} {:?} {:?} {:?} {}\n",
+                    lighting.ambient.color[0],
+                    lighting.ambient.color[1],
+                    lighting.ambient.color[2],
+                    lighting.ambient.intensity,
+                    lighting.shadow_map_size
+                ));
+            }
+            OpV2::DrawMesh3D(mesh) => {
+                out.push_str(&format!("draw_mesh3d {}", mesh.mesh));
+                for row in mesh.transform {
+                    for value in row {
+                        out.push_str(&format!(" {value:?}"));
+                    }
+                }
+                out.push_str(&format!(
+                    " {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {}",
+                    mesh.material.base_color[0],
+                    mesh.material.base_color[1],
+                    mesh.material.base_color[2],
+                    mesh.material.metallic,
+                    mesh.material.roughness,
+                    mesh.material.emissive[0],
+                    mesh.material.emissive[1],
+                    mesh.material.emissive[2],
+                    mesh.opacity,
+                    if mesh.depth_test {
+                        "depth_on"
+                    } else {
+                        "depth_off"
+                    }
+                ));
+                out.push('\n');
             }
             OpV2::CompositeTarget {
                 source,
@@ -3348,6 +3824,124 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 blend,
                 mask,
                 mask_mode,
+                depth_test,
+            }))
+        }
+        "set_lighting" => {
+            expect_token_count(
+                tokens,
+                15,
+                line,
+                "set_lighting <0|1> <dir xyz> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size>",
+            )?;
+            let has_directional = match tokens[1] {
+                "0" => false,
+                "1" => true,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!(
+                            "invalid set_lighting directional presence `{other}`: expected 0 or 1"
+                        ),
+                    ));
+                }
+            };
+            let mut values = [0.0_f64; 7];
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = parse_f64(tokens[2 + index], line, "set_lighting value")?;
+            }
+            let cast = match tokens[9] {
+                "0" => false,
+                "1" => true,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!("invalid set_lighting cast_shadow `{other}`: expected 0 or 1"),
+                    ));
+                }
+            };
+            let directional = if has_directional {
+                Some(DirectionalLightV2 {
+                    dir: [values[0], values[1], values[2]],
+                    color: [values[3], values[4], values[5]],
+                    intensity: values[6],
+                    cast_shadow: cast,
+                })
+            } else {
+                if values.iter().any(|value| *value != 0.0) || cast {
+                    return Err(text_error(
+                        line,
+                        "set_lighting with directional presence 0 must zero all directional fields"
+                            .to_string(),
+                    ));
+                }
+                None
+            };
+            let ambient_color = [
+                parse_f64(tokens[10], line, "set_lighting ambient.r")?,
+                parse_f64(tokens[11], line, "set_lighting ambient.g")?,
+                parse_f64(tokens[12], line, "set_lighting ambient.b")?,
+            ];
+            let ambient_intensity = parse_f64(tokens[13], line, "set_lighting ambient intensity")?;
+            let shadow_map_size = parse_u32(tokens[14], line, "set_lighting shadow_map_size")?;
+            Ok(OpV2::SetLighting(LightingV2 {
+                directional,
+                ambient: AmbientLightV2 {
+                    color: ambient_color,
+                    intensity: ambient_intensity,
+                },
+                shadow_map_size,
+            }))
+        }
+        "draw_mesh3d" => {
+            expect_token_count(
+                tokens,
+                28,
+                line,
+                "draw_mesh3d <mesh_id> <16 matrix f64> <base r g b> <metallic> <roughness> <emissive r g b> <opacity> <depth_on|depth_off>",
+            )?;
+            let mesh = parse_u32(tokens[1], line, "draw_mesh3d mesh")?;
+            let mut transform = [[0.0_f64; 4]; 4];
+            for (index, row) in transform.iter_mut().enumerate() {
+                for (col, value) in row.iter_mut().enumerate() {
+                    *value = parse_f64(tokens[2 + index * 4 + col], line, "draw_mesh3d transform")?;
+                }
+            }
+            let base_color = [
+                parse_f64(tokens[18], line, "draw_mesh3d base_color.r")?,
+                parse_f64(tokens[19], line, "draw_mesh3d base_color.g")?,
+                parse_f64(tokens[20], line, "draw_mesh3d base_color.b")?,
+            ];
+            let metallic = parse_f64(tokens[21], line, "draw_mesh3d metallic")?;
+            let roughness = parse_f64(tokens[22], line, "draw_mesh3d roughness")?;
+            let emissive = [
+                parse_f64(tokens[23], line, "draw_mesh3d emissive.r")?,
+                parse_f64(tokens[24], line, "draw_mesh3d emissive.g")?,
+                parse_f64(tokens[25], line, "draw_mesh3d emissive.b")?,
+            ];
+            let opacity = parse_u8(tokens[26], line, "draw_mesh3d opacity")?;
+            let depth_test = match tokens[27] {
+                "depth_on" => true,
+                "depth_off" => false,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!(
+                            "unknown draw_mesh3d depth test token `{other}` (expected depth_on or depth_off)"
+                        ),
+                    ));
+                }
+            };
+            Ok(OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh,
+                transform,
+                material: PbrMaterialV2 {
+                    base_color,
+                    metallic,
+                    roughness,
+                    emissive,
+                },
+                opacity,
                 depth_test,
             }))
         }
@@ -4554,6 +5148,173 @@ mod tests {
         assert!(matches!(
             bad_strength.validate(),
             Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+    }
+    fn sample_lighting() -> LightingV2 {
+        LightingV2 {
+            directional: Some(DirectionalLightV2 {
+                dir: [0.3, 0.8, 0.5],
+                color: [1.0, 0.95, 0.9],
+                intensity: 1.4,
+                cast_shadow: true,
+            }),
+            ambient: AmbientLightV2 {
+                color: [0.2, 0.25, 0.3],
+                intensity: 0.4,
+            },
+            shadow_map_size: 512,
+        }
+    }
+
+    fn sample_mesh_draw() -> DrawMesh3DV2 {
+        DrawMesh3DV2 {
+            mesh: 0,
+            transform: [
+                [1.0, 0.0, 0.0, -0.5],
+                [0.0, 0.9, -0.1, 0.25],
+                [0.0, 0.1, 0.9, 0.75],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            material: PbrMaterialV2 {
+                base_color: [0.8, 0.3, 0.1],
+                metallic: 0.85,
+                roughness: 0.25,
+                emissive: [0.02, 0.0, 0.0],
+            },
+            opacity: 255,
+            depth_test: true,
+        }
+    }
+
+    #[test]
+    fn mesh_and_lighting_round_trip_binary_and_rir() -> Result<(), IrError> {
+        let program = ProgramV2 {
+            header: header(16, 16),
+            ops: vec![
+                OpV2::Clear { rgb: [4, 5, 6] },
+                OpV2::SetCamera(camera()),
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawMesh3D(sample_mesh_draw()),
+            ],
+        };
+        program.validate()?;
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = disasm_v2(&program);
+        assert!(text.contains("set_lighting 1 "));
+        assert!(text.contains("draw_mesh3d 0 "));
+        let assembled = asm_v2(&text)?;
+        assert_eq!(assembled, program);
+        assert_eq!(disasm_v2(&assembled), text);
+        // Ambient-only lighting round-trips too.
+        let ambient_only = ProgramV2 {
+            header: header(16, 16),
+            ops: vec![
+                OpV2::SetLighting(LightingV2 {
+                    directional: None,
+                    ambient: AmbientLightV2 {
+                        color: [0.5, 0.5, 0.5],
+                        intensity: 1.0,
+                    },
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawMesh3D(sample_mesh_draw()),
+            ],
+        };
+        ambient_only.validate()?;
+        let bytes = encode_rbc_v2(&ambient_only)?;
+        assert_eq!(decode_rbc_v2(&bytes)?, ambient_only);
+        let text = disasm_v2(&ambient_only);
+        assert!(text.contains("set_lighting 0 "));
+        assert_eq!(asm_v2(&text)?, ambient_only);
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_and_lighting_validation_rejects_loudly() {
+        let mesh_before_light = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::DrawMesh3D(sample_mesh_draw())],
+        };
+        assert!(matches!(
+            mesh_before_light.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+        let mut bad_roughness = sample_mesh_draw();
+        bad_roughness.material.roughness = 0.0;
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawMesh3D(bad_roughness),
+            ],
+        };
+        assert!(matches!(
+            program.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
+        ));
+        let mut bad_matrix = sample_mesh_draw();
+        bad_matrix.transform[3][3] = 2.0;
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawMesh3D(bad_matrix),
+            ],
+        };
+        assert!(matches!(
+            program.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
+        ));
+        let mut singular = sample_mesh_draw();
+        singular.transform[0][0] = 0.0;
+        singular.transform[1][1] = 0.0;
+        singular.transform[2][2] = 0.0;
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawMesh3D(singular),
+            ],
+        };
+        assert!(matches!(
+            program.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
+        ));
+        let mut bad_shadow = sample_lighting();
+        if let Some(dir) = bad_shadow.directional.as_mut() {
+            dir.dir = [0.0, 0.0, 0.0];
+        }
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::SetLighting(bad_shadow)],
+        };
+        assert!(matches!(
+            program.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+        let mut bad_size = sample_lighting();
+        bad_size.shadow_map_size = 4;
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::SetLighting(bad_size)],
+        };
+        assert!(matches!(
+            program.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+        // Missing mesh reference is rejected by validate_references.
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawMesh3D(sample_mesh_draw()),
+            ],
+        };
+        assert!(matches!(
+            program.validate_references(&ResourcePoolV2::default()),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
         ));
     }
 }
