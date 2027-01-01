@@ -2314,6 +2314,7 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
             if !scene.post_effects.is_empty() {
                 out.push_str(&format!("post_effects {}\n", scene.post_effects.len()));
                 out.push_str("emitted_frame_path full_canvas_blit_pixels (post_effects active)\n");
+                out.push_str(&post_effect_plan_lines(&scene.post_effects));
             }
             if !scene.audio.is_empty() {
                 out.push_str(&format!("audio_clips {}\n", scene.audio.len()));
@@ -2331,6 +2332,45 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
 
 fn format_rgb(rgb: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb.0[0], rgb.0[1], rgb.0[2])
+}
+
+/// Formats deterministic `--plan` lines describing every global post effect
+/// and the exact math the lowered IR applies.
+#[must_use]
+pub fn post_effect_plan_lines(effects: &[EffectSpec]) -> String {
+    let mut out = String::new();
+    for effect in effects {
+        match effect {
+            EffectSpec::PrimaryGrade {
+                lift,
+                gamma,
+                gain,
+                offset,
+            } => out.push_str(&format!(
+                "  post_effect primary_grade linear lift {lift:?} gamma {gamma:?} gain {gain:?} offset {offset:?} formula v=max(0,x*(1-lift)+lift); out=pow(v,1/gamma)*gain+offset\n"
+            )),
+            EffectSpec::Lut3D { path, strength } => out.push_str(&format!(
+                "  post_effect lut3d linear path {path:?} strength {strength} interpolation=trilinear domain_from_cube=true\n"
+            )),
+            EffectSpec::Curves { rgb, luma } => out.push_str(&format!(
+                "  post_effect curves linear rgb {rgb:?} luma {luma:?} spline=monotone_cubic samples={}\n",
+                rastr_ir::lut::CURVE_LUT_SIZE
+            )),
+            EffectSpec::ColorGrade {
+                brightness,
+                contrast,
+                saturation,
+                gamma,
+            } => out.push_str(&format!(
+                "  post_effect color_grade display brightness {brightness} contrast {contrast} saturation {saturation} gamma {gamma}\n"
+            )),
+            EffectSpec::BoxBlur { radius } => {
+                out.push_str(&format!("  post_effect box_blur radius {radius}\n"));
+            }
+            other => out.push_str(&format!("  post_effect {other:?}\n")),
+        }
+    }
+    out
 }
 
 /// Re-exported helper for tests: decodes `.rbc` and returns the `FrameProgram`.

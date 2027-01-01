@@ -64,7 +64,8 @@ pub use lower::{
     compile_scene, compile_scene_at_times, compile_scene_frame, compile_scene_frames,
     compile_scene_streaming, compile_scene_to_frames, compile_scene_to_rbc,
     compile_scene_to_rbc_with_jobs, compile_scene_with_base_dir, compile_yaml, compile_yaml_to_rbc,
-    compile_yaml_with_base_dir, lower_frame, plan_summary, shutter_adaptive_sample_count,
+    compile_yaml_with_base_dir, lower_frame, plan_summary, post_effect_plan_lines,
+    shutter_adaptive_sample_count,
 };
 pub use precomp::flatten_compositions;
 pub use scene3d::{

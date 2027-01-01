@@ -19,7 +19,7 @@ use thiserror::Error;
 
 pub mod encode;
 
-pub use encode::{ImageFormat, encode_image};
+pub use encode::{DecodedImage, ImageFormat, decode_image, encode_image};
 
 /// Default cache directory name used by tooling when no directory is given.
 pub const CACHE_DIR_NAME: &str = ".rastr-cache";
@@ -112,6 +112,9 @@ pub enum CacheError {
     /// PNG encoding failed.
     #[error("png encoding failed: {0}")]
     PngEncode(String),
+    /// Image decoding failed.
+    #[error("image decoding failed: {0}")]
+    ImageDecode(String),
 }
 
 /// Result of [`FrameCache::get_or_render_rbc`].

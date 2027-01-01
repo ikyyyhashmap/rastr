@@ -1081,6 +1081,138 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(crate) const COLOR_GRADE_HDR_SHADER: &str = r#"
+struct Params {
+    lift: vec4<f32>,
+    gamma: vec4<f32>,
+    gain: vec4<f32>,
+    offset: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+
+fn grade_channel(x: f32, lift: f32, gamma: f32, gain: f32, offset: f32) -> f32 {
+    let lifted = x * (1.0 - lift) + lift;
+    let nonneg = max(lifted, 0.0);
+    var shaped = nonneg;
+    if (abs(gamma - 1.0) > 1.0e-6) {
+        shaped = pow(nonneg, 1.0 / gamma);
+    }
+    return shaped * gain + offset;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let px = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let rgb = vec3<f32>(
+        grade_channel(px.r, p.lift.x, p.gamma.x, p.gain.x, p.offset.x),
+        grade_channel(px.g, p.lift.y, p.gamma.y, p.gain.y, p.offset.y),
+        grade_channel(px.b, p.lift.z, p.gamma.z, p.gain.z, p.offset.z),
+    );
+    return vec4<f32>(rgb, px.a);
+}
+"#;
+
+pub(crate) const LUT3D_HDR_SHADER: &str = r#"
+struct Params {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+@group(0) @binding(2) var t_lut: texture_3d<f32>;
+
+fn lut_fetch(coord: vec3<i32>) -> vec3<f32> {
+    return textureLoad(t_lut, coord, 0).rgb;
+}
+
+fn lerp3(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+    return vec3<f32>(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+    );
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let px = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let lo = p.lo.xyz;
+    let hi = p.hi.xyz;
+    let range = hi - lo;
+    let norm = clamp((px.rgb - lo) / range, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lut_dims = vec3<i32>(textureDimensions(t_lut));
+    let last = f32(lut_dims.x - 1);
+    let coords = norm * last;
+    let lo_i = vec3<i32>(floor(coords));
+    let hi_i = min(lo_i + vec3<i32>(1), lut_dims - vec3<i32>(1));
+    let frac = coords - vec3<f32>(lo_i);
+    let c000 = lut_fetch(vec3<i32>(lo_i.x, lo_i.y, lo_i.z));
+    let c100 = lut_fetch(vec3<i32>(hi_i.x, lo_i.y, lo_i.z));
+    let c010 = lut_fetch(vec3<i32>(lo_i.x, hi_i.y, lo_i.z));
+    let c110 = lut_fetch(vec3<i32>(hi_i.x, hi_i.y, lo_i.z));
+    let c001 = lut_fetch(vec3<i32>(lo_i.x, lo_i.y, hi_i.z));
+    let c101 = lut_fetch(vec3<i32>(hi_i.x, lo_i.y, hi_i.z));
+    let c011 = lut_fetch(vec3<i32>(lo_i.x, hi_i.y, hi_i.z));
+    let c111 = lut_fetch(vec3<i32>(hi_i.x, hi_i.y, hi_i.z));
+    let c00 = lerp3(c000, c100, frac.x);
+    let c10 = lerp3(c010, c110, frac.x);
+    let c01 = lerp3(c001, c101, frac.x);
+    let c11 = lerp3(c011, c111, frac.x);
+    let c0 = lerp3(c00, c10, frac.y);
+    let c1 = lerp3(c01, c11, frac.y);
+    let mapped = lerp3(c0, c1, frac.z);
+    let mixed = px.rgb + (mapped - px.rgb) * p.lo.w;
+    return vec4<f32>(mixed, px.a);
+}
+"#;
+
+pub(crate) const CURVES_HDR_SHADER: &str = r#"
+struct Params {
+    mode: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+@group(0) @binding(2) var t_curve: texture_2d<f32>;
+
+fn lookup_curve(x: f32) -> vec4<f32> {
+    let dims = textureDimensions(t_curve);
+    let n = i32(dims.x);
+    let clamped = clamp(x, 0.0, 1.0);
+    let pos = clamped * f32(n - 1);
+    let base = min(i32(floor(pos)), n - 2);
+    let frac = pos - f32(base);
+    let a = textureLoad(t_curve, vec2<i32>(base, 0), 0);
+    let b = textureLoad(t_curve, vec2<i32>(base + 1, 0), 0);
+    return a + (b - a) * frac;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let px = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let rgb = vec3<f32>(
+        lookup_curve(px.r).x,
+        lookup_curve(px.g).y,
+        lookup_curve(px.b).z,
+    );
+    var out_rgb = rgb;
+    if (p.mode.x > 0.5) {
+        let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
+        let mapped_luma = lookup_curve(luma).w;
+        if (luma > 1.0e-12) {
+            let scale = mapped_luma / luma;
+            out_rgb = rgb * scale;
+        } else {
+            out_rgb = vec3<f32>(mapped_luma, mapped_luma, mapped_luma);
+        }
+    }
+    return vec4<f32>(out_rgb, px.a);
+}
+"#;
+
 pub(crate) const TONEMAP_SHADER: &str = r#"
 @group(0) @binding(0) var<uniform> p: vec4<f32>; // mode
 @group(0) @binding(1) var t0: texture_2d<f32>;

@@ -14,12 +14,14 @@
 use rastr_ir::{FrameHeader, FrameProgram, IrError, Op, decode_rbc};
 use thiserror::Error;
 
+pub mod scopes;
 mod v2;
 #[cfg(feature = "gpu")]
 mod v2_gpu;
 #[cfg(feature = "gpu")]
 mod v2_gpu_wgsl;
 
+pub use scopes::{ColorScopes, compute_scopes_rgb, compute_scopes_rgba};
 pub use v2::{execute_frame_v2, execute_frame_v2_with_validated_pool, execute_rbc_v2};
 #[cfg(feature = "gpu")]
 pub use v2_gpu::{GpuExecutorV2, execute_frame_v2_gpu, probe_gpu_adapter};
@@ -101,6 +103,9 @@ pub enum BackendError {
     #[cfg(feature = "gpu")]
     #[error("gpu backend error: {0}")]
     Gpu(String),
+    /// Headless color-scope computation or serialization failed.
+    #[error("color scopes: {0}")]
+    Scopes(String),
 }
 
 /// Executes a validated [`FrameProgram`] into a packed RGB framebuffer.

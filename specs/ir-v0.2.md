@@ -91,6 +91,38 @@ Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. 
 
 Unchanged from v0.1: a RIFF/WAVE payload with known chunk structure. SHA-256 of the WAV bytes serves as the content address; the pool stores the full `Vec<u8>` payload.
 
+### 3D LUT resources (`.cube`)
+
+| Field | Type | Description |
+|-----------------------------|--------------|--------------------------------------------------------------------------------|
+| `id` | `u32` | Pool slot index (`ResourcePoolV2.luts`). |
+| `size` | `u32` | Cube edge length `N` in `2..=65`; data contains `N^3` RGB triples. |
+| `domain_min`, `domain_max` | `[f64;3]` | Per-channel input domain (`max > min`, finite). |
+| `values` | `Vec<[f64;3]>` | Output RGB triples ordered red-fastest (`index = r + N*(g + N*b)`). |
+| `sha256` | `[u8;32]` | SHA-256 over size, domain bounds, and `f64` table bits (content address/dedup key). |
+
+Parsed by the pure safe `rastr_ir::lut::parse_cube` from `.cube` text: optional
+quoted `TITLE`, required `LUT_3D_SIZE`, optional `DOMAIN_MIN`/`DOMAIN_MAX`
+(defaults `0 0 0` / `1 1 1`), `#` comments, and exactly `N^3` finite `r g b`
+lines. Unknown directives, `LUT_1D_SIZE`, duplicates, non-finite values,
+inverted domains, bad sizes, and wrong entry counts fail loudly with line
+numbers. Inputs outside the domain clamp to the cube border; interpolation is
+deterministic trilinear in red, green, blue order (mirrored by WGSL).
+
+### 1D curve LUT resources
+
+| Field | Type | Description |
+|-----------------|-------------------|-------------------------------------------------------------------------|
+| `id` | `u32` | Pool slot index (`ResourcePoolV2.curves`). |
+| `size` | `u32` | Sample count (`2..=4096`; compiler bakes `1024` samples). |
+| `values` | `Vec<[f64;4]>` | `[r_curve, g_curve, b_curve, luma_curve]` outputs at input `i/(size-1)`. |
+| `sha256` | `[u8;32]` | SHA-256 over size and sample bits. |
+
+Curves are baked at compile time from strictly increasing `[x, y]` control
+points in `[0, 1]` using a monotonic cubic Hermite (Fritsch–Carlson) spline;
+values outside the first/last control point clamp to
+the endpoint value.
+
 ## 3. Minimal, Orthogonal IR v0.2 Opcode Set (Undrawn Instructions)
 
 The following opcodes form the complete v0.2 instruction set. They are **undrawn**: they emit no pixels until executed by a backend. The executor (CPU golden or optional wgpu GPU) interprets them deterministically.
@@ -99,7 +131,7 @@ The following opcodes form the complete v0.2 instruction set. They are **undrawn
 
 The codec (`rastr-ir::v2`) implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`, `PostOp`, `BeginShutter`, and `EndShutterSample`. Reserved future opcodes (mesh, glyph-run) remain unimplemented and are rejected loudly rather than silently ignored.
 
-The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `SetVelocity`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), the `PushTarget` / `PopTarget` / `CompositeTarget` offscreen target stack, display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `VelocityMotionBlur` / `Dof` / `Bloom` / `Exposure` / `ToneMap`). The optional `wgpu` GPU backend implements the same instruction set and matches the CPU golden executor with deterministic MAE parity tests.
+The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `SetVelocity`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), the `PushTarget` / `PopTarget` / `CompositeTarget` offscreen target stack, display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `VelocityMotionBlur` / `Dof` / `Bloom` / `Exposure` / `ColorGrade` / `Lut3D` / `Curves` / `ToneMap`). The optional `wgpu` GPU backend implements the same instruction set (including hardware 3D textures for `.cube` LUTs and 2D LUT textures for curves) and matches the CPU golden executor with deterministic MAE parity tests.
 
 The v0.2 camera shutter supports two explicit modes: `mode: velocity` (default) emits a single sample plus a per-pixel velocity buffer and `postop velocity_motion_blur`, while `mode: samples` keeps the temporal multi-sample accumulation used as the ground-truth reference. In multi-sample mode, deferred per-element `glow` / `gaussian_blur` effects are baked once per frame into the content-addressed element source texture instead of re-running the full-canvas target chain per sub-sample.
 
@@ -161,7 +193,18 @@ Post operations are explicit undrawn instructions in the frame stream. `BeginShu
 - `Dof { focal_length_mm, sensor_width_mm, f_stop, max_coc_px, focus_distance: Option<f64> }` — depth-aware thin-lens gather on the linear HDR buffer (`focus_distance = None` uses deterministic center-window autofocus). Foreground-bleed aware: nearer out-of-focus pixels bleed softly across sharper background pixels using a separable foreground CoC reach map, avoiding hard cutouts.
 - `Bloom { threshold, soft_knee, intensity, octaves }` — multi-octave linear-HDR optical bloom.
 - `Exposure { ev }` — linear exposure multiplier `2^ev`.
+- `ColorGrade { lift: [f64;3], gamma: [f64;3], gain: [f64;3], offset: [f64;3] }` — exact primary color wheels in linear light. Per channel: `v = max(0, x * (1 - lift) + lift)`, `v = v^(1 / gamma)` (gamma > 0), `out = v * gain + offset` (gain >= 0). Identity at `lift=0, gamma=1, gain=1, offset=0`.
+- `Lut3D { lut_id, strength }` — linear-light `.cube` 3D LUT lookup from `ResourcePoolV2.luts` using deterministic trilinear interpolation, mixed with the input by `strength` in `[0, 1]`.
+- `Curves { lut_id, luma }` — linear-light 1D baked RGB curves from `ResourcePoolV2.curves`; when `luma` is true the resulting Rec.709 linear luminance is mapped through the luma curve and RGB is scaled by `mapped_luma / luma` (or set to neutral `mapped_luma` when `luma <= 1e-12`).
 - `ToneMap { mode }` — resolves the linear HDR buffer to display sRGB (`none`/`reinhard`/`aces_filmic`/`agx`).
+
+`ColorGrade`, `Lut3D`, and `Curves` are linear-HDR operations and require an active `BeginShutter` accumulation; using them on the display canvas fails loudly. In `.rir` text they disassemble to `postop color_grade <12 values>`, `postop lut3d <lut_id> <strength>`, and `postop curves <lut_id> <true|false>`.
+
+Global YAML `post_effects` map `primary_grade` (aliases `primary_color_grade`, `lift_gamma_gain`, `color_wheels`; `color_grade` also maps here when any of `lift`/`gamma`/`gain`/`offset` is supplied as a color-wheel field) to `ColorGrade`, `lut3d` (aliases `cube_lut`, `lut`; `path` resolved against the scene base dir) to `Lut3D`, and `curves` (`rgb` and/or `luma` monotonic control points) to `Curves`. They are emitted in the linear-HDR chain before `ToneMap`; remaining display effects are emitted after `ToneMap` in declared order. When a scene has no physical camera optics but uses linear grading, the emitter wraps rendering in a single-sample shutter accumulation. `--plan` prints the exact linear math for each global post effect.
+
+`.rseq` v2 containers serialize `ResourcePoolV2.luts` and `ResourcePoolV2.curves` (format version 3) as Zstd-compressed little-endian `f64` streams alongside the texture pool.
+
+Headless color scopes are exposed via `rastr_backend::compute_scopes_rgba` / `compute_scopes_rgb` with deterministic JSON report (`luma` min/max/avg, per-channel min/max/avg, 256-bin RGB/luma histograms, 64-column luma waveform, 64-column RGB parade, and a 32×32 `(Cb, Cr)` vectorscope) and the CLI command `rastr scopes <input.ppm|png|rbc|rir|rseq> [--frame N] [--compact]`.
 
 Display-space post operations (on the active display canvas) are:
 

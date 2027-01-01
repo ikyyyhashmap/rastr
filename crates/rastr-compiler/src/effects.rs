@@ -29,6 +29,34 @@ pub enum EffectSpec {
         /// Gamma exponent (`> 0`).
         gamma: f64,
     },
+    /// Primary Lift / Gamma / Gain / Offset color wheels evaluated in linear
+    /// light (requires the IR v0.2 linear-HDR pipeline).
+    PrimaryGrade {
+        /// Per-channel lift `[r, g, b]`.
+        lift: [f64; 3],
+        /// Per-channel gamma `[r, g, b]` (`> 0`).
+        gamma: [f64; 3],
+        /// Per-channel gain `[r, g, b]` (`>= 0`).
+        gain: [f64; 3],
+        /// Per-channel additive offset `[r, g, b]`.
+        offset: [f64; 3],
+    },
+    /// `.cube` 3D LUT applied in linear light; `path` is resolved against the
+    /// scene base directory by the v0.2 emitter.
+    Lut3D {
+        /// Path to a `.cube` file.
+        path: String,
+        /// Linear mix strength in `[0, 1]`.
+        strength: f64,
+    },
+    /// Parametric RGB / Luma curves baked into a deterministic monotonic cubic
+    /// spline 1D lookup table.
+    Curves {
+        /// Optional RGB control points `[x, y]` (identity when empty).
+        rgb: Vec<[f64; 2]>,
+        /// Optional Luma control points `[x, y]` (identity when empty).
+        luma: Vec<[f64; 2]>,
+    },
     /// Sub-frame transform averaging.
     MotionBlur {
         /// Number of samples (`>= 1`).
@@ -171,6 +199,72 @@ impl EffectSpec {
                 }
                 if gamma <= 0.0 {
                     return Err(err(format!("gamma must be > 0, found {gamma}")));
+                }
+                Ok(())
+            }
+            Self::PrimaryGrade {
+                lift,
+                gamma,
+                gain,
+                offset,
+            } => {
+                for (name, values) in [
+                    ("lift", lift),
+                    ("gamma", gamma),
+                    ("gain", gain),
+                    ("offset", offset),
+                ] {
+                    for (channel, value) in values.iter().enumerate() {
+                        if !value.is_finite() {
+                            return Err(err(format!(
+                                "primary_grade {name} channel {channel} must be finite, found {value}"
+                            )));
+                        }
+                    }
+                }
+                for channel in 0..3 {
+                    if gamma[channel] <= 0.0 {
+                        return Err(err(format!(
+                            "primary_grade gamma channel {channel} must be > 0, found {}",
+                            gamma[channel]
+                        )));
+                    }
+                    if gain[channel] < 0.0 {
+                        return Err(err(format!(
+                            "primary_grade gain channel {channel} must be >= 0, found {}",
+                            gain[channel]
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::Lut3D { ref path, strength } => {
+                if path.is_empty() || path.contains('\0') {
+                    return Err(err(
+                        "lut3d path must be a non-empty path without NUL bytes".to_string()
+                    ));
+                }
+                if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+                    return Err(err(format!(
+                        "lut3d strength must be finite and within [0, 1], found {strength}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Curves { ref rgb, ref luma } => {
+                if rgb.is_empty() && luma.is_empty() {
+                    return Err(err(
+                        "curves requires at least one of `rgb` or `luma` control points"
+                            .to_string(),
+                    ));
+                }
+                if !rgb.is_empty() {
+                    rastr_ir::validate_curve_points(rgb)
+                        .map_err(|error| err(format!("curves rgb: {}", error.message)))?;
+                }
+                if !luma.is_empty() {
+                    rastr_ir::validate_curve_points(luma)
+                        .map_err(|error| err(format!("curves luma: {}", error.message)))?;
                 }
                 Ok(())
             }
@@ -391,6 +485,7 @@ impl EffectSpec {
         match self {
             Self::BoxBlur { radius } => *radius > 0,
             Self::ColorGrade { .. } => true,
+            Self::PrimaryGrade { .. } | Self::Lut3D { .. } | Self::Curves { .. } => true,
             Self::MotionBlur { .. } => true,
             Self::GaussianBlur { radius } => *radius > 0.0,
             Self::Glow {
@@ -465,12 +560,73 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             Ok(EffectSpec::GaussianBlur { radius })
         }
         "color_grade" | "colorgrade" => {
-            reject_unknown(map, &["brightness", "contrast", "saturation", "gamma"])?;
-            Ok(EffectSpec::ColorGrade {
-                brightness: optional_f64(map, "brightness")?.unwrap_or(0.0),
-                contrast: optional_f64(map, "contrast")?.unwrap_or(1.0),
-                saturation: optional_f64(map, "saturation")?.unwrap_or(1.0),
-                gamma: optional_f64(map, "gamma")?.unwrap_or(1.0),
+            reject_unknown(
+                map,
+                &[
+                    "brightness",
+                    "contrast",
+                    "saturation",
+                    "gamma",
+                    "lift",
+                    "gain",
+                    "offset",
+                ],
+            )?;
+            let has_legacy = get(map, "brightness").is_some()
+                || get(map, "contrast").is_some()
+                || get(map, "saturation").is_some();
+            let gamma_is_vector =
+                get(map, "gamma").is_some_and(|value| value.as_sequence().is_some());
+            let has_wheels = get(map, "lift").is_some()
+                || get(map, "gain").is_some()
+                || get(map, "offset").is_some()
+                || gamma_is_vector;
+            if has_wheels {
+                if has_legacy {
+                    return Err(
+                        "color_grade cannot mix legacy brightness/contrast/saturation with linear lift/gamma/gain/offset color wheels"
+                            .to_string(),
+                    );
+                }
+                Ok(EffectSpec::PrimaryGrade {
+                    lift: optional_vec3(map, "lift", 0.0)?,
+                    gamma: optional_vec3(map, "gamma", 1.0)?,
+                    gain: optional_vec3(map, "gain", 1.0)?,
+                    offset: optional_vec3(map, "offset", 0.0)?,
+                })
+            } else {
+                Ok(EffectSpec::ColorGrade {
+                    brightness: optional_f64(map, "brightness")?.unwrap_or(0.0),
+                    contrast: optional_f64(map, "contrast")?.unwrap_or(1.0),
+                    saturation: optional_f64(map, "saturation")?.unwrap_or(1.0),
+                    gamma: optional_f64(map, "gamma")?.unwrap_or(1.0),
+                })
+            }
+        }
+        "primary_grade" | "primary_color_grade" | "lift_gamma_gain" | "color_wheels" => {
+            reject_unknown(map, &["lift", "gamma", "gain", "offset"])?;
+            Ok(EffectSpec::PrimaryGrade {
+                lift: optional_vec3(map, "lift", 0.0)?,
+                gamma: optional_vec3(map, "gamma", 1.0)?,
+                gain: optional_vec3(map, "gain", 1.0)?,
+                offset: optional_vec3(map, "offset", 0.0)?,
+            })
+        }
+        "lut3d" | "cube_lut" | "lut" => {
+            reject_unknown(map, &["path", "strength"])?;
+            let path = get(map, "path")
+                .ok_or_else(|| "lut3d requires a `path` field".to_string())?
+                .as_str()
+                .ok_or_else(|| "lut3d `path` must be a string".to_string())?
+                .to_string();
+            let strength = optional_f64(map, "strength")?.unwrap_or(1.0);
+            Ok(EffectSpec::Lut3D { path, strength })
+        }
+        "curves" | "color_curves" => {
+            reject_unknown(map, &["rgb", "luma"])?;
+            Ok(EffectSpec::Curves {
+                rgb: optional_curve_points(map, "rgb")?,
+                luma: optional_curve_points(map, "luma")?,
             })
         }
         "motion_blur" | "motionblur" => {
@@ -663,7 +819,7 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             })
         }
         other => Err(format!(
-            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, or motion_blur"
+            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, or motion_blur"
         )),
     }
 }
@@ -704,6 +860,71 @@ fn optional_f64(map: &serde_yaml_ng::Mapping, key: &str) -> Result<Option<f64>, 
             })?))
         }
     }
+}
+
+fn optional_vec3(
+    map: &serde_yaml_ng::Mapping,
+    key: &str,
+    default: f64,
+) -> Result<[f64; 3], String> {
+    let Some(value) = get(map, key) else {
+        return Ok([default; 3]);
+    };
+    if let Some(values) = value.as_sequence() {
+        if values.len() != 3 {
+            return Err(format!(
+                "field `{key}` must be a number or a 3-element [r, g, b] list, found {} elements",
+                values.len()
+            ));
+        }
+        let mut out = [0.0_f64; 3];
+        for (index, item) in values.iter().enumerate() {
+            out[index] = item
+                .as_f64()
+                .ok_or_else(|| format!("field `{key}[{index}]` must be a number"))?;
+        }
+        return Ok(out);
+    }
+    if let Some(scalar) = value.as_f64() {
+        return Ok([scalar; 3]);
+    }
+    Err(format!(
+        "field `{key}` must be a number or a 3-element [r, g, b] list"
+    ))
+}
+
+fn optional_curve_points(map: &serde_yaml_ng::Mapping, key: &str) -> Result<Vec<[f64; 2]>, String> {
+    let Some(value) = get(map, key) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("field `{key}` must be a list of [x, y] control points"))?;
+    if items.is_empty() {
+        return Err(format!(
+            "field `{key}` must contain at least 2 control points, found 0"
+        ));
+    }
+    let mut points = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let pair = item
+            .as_sequence()
+            .ok_or_else(|| format!("field `{key}[{index}]` must be an [x, y] pair"))?;
+        if pair.len() != 2 {
+            return Err(format!(
+                "field `{key}[{index}]` must have exactly 2 numbers, found {}",
+                pair.len()
+            ));
+        }
+        let x = pair[0]
+            .as_f64()
+            .ok_or_else(|| format!("field `{key}[{index}][0]` must be a number"))?;
+        let y = pair[1]
+            .as_f64()
+            .ok_or_else(|| format!("field `{key}[{index}][1]` must be a number"))?;
+        points.push([x, y]);
+    }
+    Ok(points)
 }
 
 /// Blend modes used when compositing source pixels over destination pixels.
@@ -778,6 +999,18 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
                 && (saturation - 1.0).abs() < 1e-12
                 && (gamma - 1.0).abs() < 1e-12
         }
+        EffectSpec::PrimaryGrade {
+            lift,
+            gamma,
+            gain,
+            offset,
+        } => {
+            lift.iter().all(|value| value.abs() < 1e-12)
+                && gamma.iter().all(|value| (value - 1.0).abs() < 1e-12)
+                && gain.iter().all(|value| (value - 1.0).abs() < 1e-12)
+                && offset.iter().all(|value| value.abs() < 1e-12)
+        }
+        EffectSpec::Lut3D { .. } | EffectSpec::Curves { .. } => false,
         EffectSpec::MotionBlur { samples, .. } => *samples <= 1,
         EffectSpec::GaussianBlur { radius } => *radius <= 0.0,
         EffectSpec::Glow {
@@ -1205,6 +1438,12 @@ pub fn apply_rgba_effect(
             color,
             opacity,
         } => apply_stroke(pixels, width, height, *stroke_width, *color, *opacity),
+        EffectSpec::PrimaryGrade { .. }
+        | EffectSpec::Lut3D { .. }
+        | EffectSpec::Curves { .. } => Err(CompileError::InvalidEffect {
+            id: "<buffer>".to_string(),
+            message: "linear-light grading effects (primary_grade, lut3d, curves) require the IR v0.2 linear-HDR pipeline; use `--emit-v2` and place them in global `post_effects`".to_string(),
+        }),
         EffectSpec::MotionBlur { .. } => Err(CompileError::InvalidEffect {
             id: "<buffer>".to_string(),
             message: "motion_blur requires the compositor motion-blur pass".to_string(),

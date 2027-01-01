@@ -33,7 +33,7 @@ impl SceneSpec {
         }
         let fps = parse_fps(&self.canvas.fps)?;
         let background = parse_color("canvas.background", &self.canvas.background)?;
-        validate_effect_stack("<scene>", &self.post_effects)?;
+        validate_effect_stack("<scene>", &self.post_effects, true)?;
 
         FrameHeader {
             width: self.canvas.width,
@@ -540,7 +540,7 @@ fn normalize_element_list(
                 });
             }
         }
-        validate_effect_stack(id, &element.effects)?;
+        validate_effect_stack(id, &element.effects, false)?;
         let sampling = element.sampling.unwrap_or_default();
 
         if let Some(repeat) = &element.repeat {
@@ -719,7 +719,7 @@ fn normalize_override_fields(
         shape.validate(id)?;
     }
     if let Some(effects) = &fields.effects {
-        validate_effect_stack(id, effects)?;
+        validate_effect_stack(id, effects, false)?;
     }
     Ok(NormalizedOverrides {
         pos: fields.pos.clone(),
@@ -1024,10 +1024,29 @@ fn validate_opacity_channel(id: &str, anim: &AnimScalar) -> Result<(), CompileEr
     }
 }
 
-fn validate_effect_stack(id: &str, effects: &[EffectSpec]) -> Result<(), CompileError> {
+fn validate_effect_stack(
+    id: &str,
+    effects: &[EffectSpec],
+    allow_linear_hdr: bool,
+) -> Result<(), CompileError> {
     let mut motion_blur_count = 0_usize;
     for effect in effects {
         effect.validate(id)?;
+        if !allow_linear_hdr
+            && matches!(
+                effect,
+                EffectSpec::PrimaryGrade { .. }
+                    | EffectSpec::Lut3D { .. }
+                    | EffectSpec::Curves { .. }
+            )
+        {
+            return Err(CompileError::InvalidEffect {
+                id: id.to_string(),
+                message: format!(
+                    "effect `{effect:?}` is a linear-HDR grading effect and is only supported in global `post_effects`"
+                ),
+            });
+        }
         if matches!(effect, EffectSpec::MotionBlur { .. }) {
             motion_blur_count += 1;
         }

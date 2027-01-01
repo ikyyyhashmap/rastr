@@ -27,7 +27,7 @@ use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
     CompileError, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
 };
-use rastr_ir::v2::encode_rbc_v2;
+use rastr_ir::v2::{ResourcePoolV2, decode_rbc_v2, encode_rbc_v2};
 use rastr_ir::{RseqWriter, asm, decode_rbc, decode_rseq, disasm, encode_rbc, read_rseq_file};
 use rastr_ir::{decode_rseq_v2, encode_rseq_v2};
 use std::fs::{self, File};
@@ -164,6 +164,17 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Compute headless color scopes and print deterministic JSON.
+    Scopes {
+        /// Input image (`.ppm` / `.png`) or IR frame (`.rbc`, `.rir`, `.rseq`).
+        input: PathBuf,
+        /// Zero-based frame index for `.rseq` v2 containers (defaults to 0).
+        #[arg(long)]
+        frame: Option<u64>,
+        /// Emit compact single-line JSON instead of pretty JSON.
+        #[arg(long)]
+        compact: bool,
+    },
     /// Validate an input YAML document (not implemented yet).
     Validate {
         /// Path to the YAML source file.
@@ -256,6 +267,11 @@ fn run(command: Command) -> Result<(), String> {
             audio,
             output,
         } => cmd_pack(&input_dir, audio.as_deref(), &output),
+        Command::Scopes {
+            input,
+            frame,
+            compact,
+        } => cmd_scopes(&input, frame, compact),
         Command::Validate { input } => Err(format!(
             "`validate` is not implemented yet (input: {})",
             input.display()
@@ -289,6 +305,66 @@ fn read_text(path: &Path) -> Result<String, String> {
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|error| format!("failed to write `{}`: {error}", path.display()))
+}
+
+fn cmd_scopes(input: &Path, frame: Option<u64>, compact: bool) -> Result<(), String> {
+    let bytes = read_bytes(input)?;
+    let extension = input
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let scopes = if extension == "ppm" || extension == "png" {
+        let decoded = rastr_cache::decode_image(&bytes)
+            .map_err(|error| format!("failed to decode `{}`: {error}", input.display()))?;
+        rastr_backend::compute_scopes_rgb(&decoded.rgb, decoded.width, decoded.height)
+            .map_err(|error| format!("failed to compute scopes: {error}"))?
+    } else if bytes.starts_with(b"RSV2") {
+        let container = decode_rseq_v2(&bytes)
+            .map_err(|error| format!("failed to decode `{}`: {error}", input.display()))?;
+        let frame_index = usize::try_from(frame.unwrap_or(0))
+            .map_err(|_| "frame index does not fit usize".to_string())?;
+        let program = container.frames.get(frame_index).ok_or_else(|| {
+            format!(
+                "frame {frame_index} is out of range for `{}` ({} frames)",
+                input.display(),
+                container.frames.len()
+            )
+        })?;
+        let rgba = rastr_backend::execute_frame_v2_with_validated_pool(program, &container.pool)
+            .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?;
+        rastr_backend::compute_scopes_rgba(&rgba, container.width, container.height)
+            .map_err(|error| format!("failed to compute scopes: {error}"))?
+    } else if bytes.starts_with(b"RBV2") {
+        let program = decode_rbc_v2(&bytes)
+            .map_err(|error| format!("failed to decode `{}`: {error}", input.display()))?;
+        let rgba = rastr_backend::execute_frame_v2(&program, &ResourcePoolV2::new())
+            .map_err(|error| format!("failed to render `{}`: {error}", input.display()))?;
+        rastr_backend::compute_scopes_rgba(&rgba, program.header.width, program.header.height)
+            .map_err(|error| format!("failed to compute scopes: {error}"))?
+    } else if extension == "rir" {
+        let text = read_text(input)?;
+        let program = rastr_ir::asm(&text)
+            .map_err(|error| format!("failed to assemble `{}`: {error}", input.display()))?;
+        let rgb = rastr_backend::execute_frame(&program)
+            .map_err(|error| format!("failed to render `{}`: {error}", input.display()))?;
+        rastr_backend::compute_scopes_rgb(&rgb, program.header.width, program.header.height)
+            .map_err(|error| format!("failed to compute scopes: {error}"))?
+    } else {
+        let program = rastr_ir::decode_rbc(&bytes)
+            .map_err(|error| format!("failed to decode `{}`: {error}", input.display()))?;
+        let rgb = rastr_backend::execute_frame(&program)
+            .map_err(|error| format!("failed to render `{}`: {error}", input.display()))?;
+        rastr_backend::compute_scopes_rgb(&rgb, program.header.width, program.header.height)
+            .map_err(|error| format!("failed to compute scopes: {error}"))?
+    };
+    let json = if compact {
+        scopes.to_json_compact()
+    } else {
+        scopes.to_json()
+    }
+    .map_err(|error| format!("failed to serialize scopes: {error}"))?;
+    write_stdout(&format!("{json}\n"))
 }
 
 fn cmd_disasm(input: &Path) -> Result<(), String> {
@@ -745,8 +821,8 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
         let program = compiler
             .compile_frame(0)
             .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
-        let summary = format!(
-            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\npost_effects {}\n",
+        let mut summary = format!(
+            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_luts {}\nframe0_curves {}\npost_effects {}\n",
             scene.width,
             scene.height,
             scene.fps.num,
@@ -760,8 +836,11 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                 .len(),
             program.ops.len(),
             compiler.pool().textures.len(),
+            compiler.pool().luts.len(),
+            compiler.pool().curves.len(),
             scene.post_effects.len()
         );
+        summary.push_str(&rastr_compiler::post_effect_plan_lines(&scene.post_effects));
         return write_stdout(&summary);
     }
 

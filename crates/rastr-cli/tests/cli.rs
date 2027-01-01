@@ -1167,3 +1167,72 @@ fn compile_jobs_one_and_four_produce_identical_rseq_digest()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn scopes_command_prints_deterministic_json_for_images_and_rbc()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ppm_path = temp_path("scopes.ppm");
+    let _ = fs::remove_file(&ppm_path);
+    // 2x1 image: black then white.
+    let image = encode_image(&[0, 0, 0, 255, 255, 255], 2, 1, ImageFormat::Ppm)?;
+    fs::write(&ppm_path, &image)?;
+    let output = rastr(&["scopes", &path_str(&ppm_path)])?;
+    assert!(
+        output.status.success(),
+        "scopes failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    for expected in [
+        "\"width\": 2",
+        "\"height\": 1",
+        "\"pixel_count\": 2",
+        "\"luma\"",
+        "\"min\": 0",
+        "\"max\": 255",
+        "\"avg\": 127.5",
+        "\"histogram\"",
+        "\"waveform\"",
+        "\"rgb_parade\"",
+        "\"vectorscope\"",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "scopes JSON missing `{expected}`:\n{stdout}"
+        );
+    }
+    let compact = rastr(&["scopes", &path_str(&ppm_path), "--compact"])?;
+    assert!(compact.status.success());
+    let compact_stdout = String::from_utf8(compact.stdout)?;
+    assert_eq!(
+        compact_stdout.lines().count(),
+        1,
+        "compact JSON must be one line"
+    );
+
+    // A v0.1 .rbc frame can also be scoped directly.
+    let rbc_path = temp_path("scopes.rbc");
+    let program = FrameProgram {
+        header: FrameHeader {
+            width: 2,
+            height: 1,
+            frame_index: 0,
+            rate: Rational { num: 30, den: 1 },
+        },
+        ops: vec![Op::Clear {
+            rgb: Rgb([10, 20, 30]),
+        }],
+    };
+    fs::write(&rbc_path, encode_rbc(&program)?)?;
+    let rbc_output = rastr(&["scopes", &path_str(&rbc_path)])?;
+    assert!(
+        rbc_output.status.success(),
+        "scopes on rbc failed: {}",
+        String::from_utf8_lossy(&rbc_output.stderr)
+    );
+    let rbc_stdout = String::from_utf8(rbc_output.stdout)?;
+    assert!(rbc_stdout.contains("\"pixel_count\": 2"));
+    let _ = fs::remove_file(&ppm_path);
+    let _ = fs::remove_file(&rbc_path);
+    Ok(())
+}

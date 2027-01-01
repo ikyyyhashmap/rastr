@@ -13,8 +13,8 @@ use crate::v2::CameraFrame;
 use crate::v2_gpu_wgsl as wgsl;
 use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::v2::{
-    BlendMode, MAX_TARGET_DEPTH, MaskMode, OpV2, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
-    ToneMapMode,
+    BlendMode, CurveLutV2, Lut3DV2, MAX_TARGET_DEPTH, MaskMode, OpV2, PostOpV2, ProgramV2,
+    ResourcePoolV2, TextureV2, ToneMapMode,
 };
 use std::collections::HashMap;
 
@@ -44,6 +44,13 @@ enum DepthMode {
 enum QuadKind {
     SrcOver,
     CustomBlend,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GradingKind {
+    ColorGrade,
+    Lut3D,
+    Curves,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,6 +122,9 @@ pub struct GpuExecutorV2 {
     fs_bgls: HashMap<usize, wgpu::BindGroupLayout>,
     fs_pipelines: HashMap<String, wgpu::RenderPipeline>,
     texture_cache: HashMap<[u8; 32], CachedTex>,
+    lut3d_cache: HashMap<[u8; 32], wgpu::TextureView>,
+    curve_cache: HashMap<[u8; 32], wgpu::TextureView>,
+    grading_bgls: HashMap<GradingKind, wgpu::BindGroupLayout>,
     scratch: HashMap<String, ScratchTex>,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: u64,
@@ -195,6 +205,9 @@ impl GpuExecutorV2 {
             fs_bgls: HashMap::new(),
             fs_pipelines: HashMap::new(),
             texture_cache: HashMap::new(),
+            lut3d_cache: HashMap::new(),
+            curve_cache: HashMap::new(),
+            grading_bgls: HashMap::new(),
             scratch: HashMap::new(),
             vertex_buffer,
             vertex_capacity: 1024 * 1024,
@@ -1028,6 +1041,148 @@ impl GpuExecutorV2 {
                             };
                             state.hdr_front = next_slot;
                         }
+                        PostOpV2::ColorGrade {
+                            lift,
+                            gamma,
+                            gain,
+                            offset,
+                        } => {
+                            let Some(state) = accum.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "color_grade requires an active shutter accumulation"
+                                        .to_string(),
+                                });
+                            };
+                            let hdr_slot = state.hdr_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                            let next_slot = if hdr_slot == 5 { 6 } else { 5 };
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                            let mut params = Vec::with_capacity(64);
+                            for group in [lift, gamma, gain, offset] {
+                                for value in group.iter() {
+                                    params.extend_from_slice(&(*value as f32).to_le_bytes());
+                                }
+                                params.extend_from_slice(&0.0_f32.to_le_bytes());
+                            }
+                            let out_view = out.view.clone();
+                            self.run_grading_fs(
+                                &mut encoder,
+                                "color_grade",
+                                wgsl::COLOR_GRADE_HDR_SHADER,
+                                GradingKind::ColorGrade,
+                                &params,
+                                &[&hdr.view],
+                                &out_view,
+                                wgpu::TextureFormat::Rgba16Float,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "color_grade lost accumulation state".to_string(),
+                                });
+                            };
+                            state.hdr_front = next_slot;
+                        }
+                        PostOpV2::Lut3D { lut_id, strength } => {
+                            let Some(state) = accum.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "lut3d requires an active shutter accumulation"
+                                        .to_string(),
+                                });
+                            };
+                            let lut = pool.lut3d(*lut_id).ok_or_else(|| BackendError::V2State {
+                                op_index,
+                                message: format!("lut3d references missing lut pool slot {lut_id}"),
+                            })?;
+                            let lut_view = self.cache_lut3d(lut)?;
+                            let hdr_slot = state.hdr_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                            let next_slot = if hdr_slot == 5 { 6 } else { 5 };
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                            let mut params = Vec::with_capacity(32);
+                            for value in [
+                                lut.domain_min[0] as f32,
+                                lut.domain_min[1] as f32,
+                                lut.domain_min[2] as f32,
+                                *strength as f32,
+                                lut.domain_max[0] as f32,
+                                lut.domain_max[1] as f32,
+                                lut.domain_max[2] as f32,
+                                0.0,
+                            ] {
+                                params.extend_from_slice(&value.to_le_bytes());
+                            }
+                            let out_view = out.view.clone();
+                            self.run_grading_fs(
+                                &mut encoder,
+                                "lut3d",
+                                wgsl::LUT3D_HDR_SHADER,
+                                GradingKind::Lut3D,
+                                &params,
+                                &[&hdr.view, &lut_view],
+                                &out_view,
+                                wgpu::TextureFormat::Rgba16Float,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "lut3d lost accumulation state".to_string(),
+                                });
+                            };
+                            state.hdr_front = next_slot;
+                        }
+                        PostOpV2::Curves { lut_id, luma } => {
+                            let Some(state) = accum.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "curves requires an active shutter accumulation"
+                                        .to_string(),
+                                });
+                            };
+                            let curve =
+                                pool.curve_lut(*lut_id)
+                                    .ok_or_else(|| BackendError::V2State {
+                                        op_index,
+                                        message: format!(
+                                            "curves references missing curve lut pool slot {lut_id}"
+                                        ),
+                                    })?;
+                            let curve_view = self.cache_curve_lut(curve)?;
+                            let hdr_slot = state.hdr_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                            let next_slot = if hdr_slot == 5 { 6 } else { 5 };
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                            let mut params = [0_u8; 16];
+                            params[0..4].copy_from_slice(
+                                &(if *luma { 1.0_f32 } else { 0.0_f32 }).to_le_bytes(),
+                            );
+                            let out_view = out.view.clone();
+                            self.run_grading_fs(
+                                &mut encoder,
+                                "curves",
+                                wgsl::CURVES_HDR_SHADER,
+                                GradingKind::Curves,
+                                &params,
+                                &[&hdr.view, &curve_view],
+                                &out_view,
+                                wgpu::TextureFormat::Rgba16Float,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "curves lost accumulation state".to_string(),
+                                });
+                            };
+                            state.hdr_front = next_slot;
+                        }
                         PostOpV2::ToneMap { mode } => {
                             let Some(state) = accum.take() else {
                                 return Err(BackendError::V2State {
@@ -1538,6 +1693,333 @@ impl GpuExecutorV2 {
         self.queue.write_buffer(&self.arena.buffer, offset, &padded);
         self.arena.used = offset + size;
         (offset, size)
+    }
+
+    fn cache_lut3d(&mut self, lut: &Lut3DV2) -> Result<wgpu::TextureView, BackendError> {
+        if let Some(view) = self.lut3d_cache.get(&lut.sha256) {
+            return Ok(view.clone());
+        }
+        let n = lut.size;
+        let row_floats = usize::try_from(n)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| BackendError::Gpu("lut3d row size overflow".to_string()))?;
+        let row_bytes = row_floats
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::Gpu("lut3d row byte size overflow".to_string()))?;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let n_usize = usize::try_from(n)
+            .map_err(|_| BackendError::Gpu("lut3d size does not fit usize".to_string()))?;
+        let expected = n_usize
+            .checked_mul(n_usize)
+            .and_then(|v| v.checked_mul(n_usize))
+            .ok_or_else(|| BackendError::Gpu("lut3d entry count overflow".to_string()))?;
+        if lut.values.len() != expected || n < 2 {
+            return Err(BackendError::Gpu(format!(
+                "lut3d {} has {} values, expected {expected} for size {n}",
+                lut.id,
+                lut.values.len()
+            )));
+        }
+        let mut data = vec![0_u8; padded_row * n_usize * n_usize];
+        for (index, entry) in lut.values.iter().enumerate() {
+            let r = index % n_usize;
+            let g = (index / n_usize) % n_usize;
+            let b = index / (n_usize * n_usize);
+            let offset = (b * n_usize + g) * padded_row + r * 16;
+            for channel in 0..3 {
+                data[offset + channel * 4..offset + channel * 4 + 4]
+                    .copy_from_slice(&(entry[channel] as f32).to_le_bytes());
+            }
+            data[offset + 12..offset + 16].copy_from_slice(&1.0_f32.to_le_bytes());
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rastr-v2-gpu-lut3d"),
+            size: wgpu::Extent3d {
+                width: n,
+                height: n,
+                depth_or_array_layers: n,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(n),
+            },
+            wgpu::Extent3d {
+                width: n,
+                height: n,
+                depth_or_array_layers: n,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("rastr-v2-gpu-lut3d-view"),
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+        self.lut3d_cache.insert(lut.sha256, view.clone());
+        Ok(view)
+    }
+
+    fn cache_curve_lut(&mut self, curve: &CurveLutV2) -> Result<wgpu::TextureView, BackendError> {
+        if let Some(view) = self.curve_cache.get(&curve.sha256) {
+            return Ok(view.clone());
+        }
+        let width = curve.size;
+        if width < 2 || curve.values.len() != width as usize {
+            return Err(BackendError::Gpu(format!(
+                "curve lut {} size {width} does not match {} samples",
+                curve.id,
+                curve.values.len()
+            )));
+        }
+        let row_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(16))
+            .ok_or_else(|| BackendError::Gpu("curve lut row size overflow".to_string()))?;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let mut data = vec![0_u8; padded_row];
+        for (index, entry) in curve.values.iter().enumerate() {
+            let offset = index * 16;
+            for channel in 0..4 {
+                data[offset + channel * 4..offset + channel * 4 + 4]
+                    .copy_from_slice(&(entry[channel] as f32).to_le_bytes());
+            }
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rastr-v2-gpu-curve-lut"),
+            size: wgpu::Extent3d {
+                width,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.curve_cache.insert(curve.sha256, view.clone());
+        Ok(view)
+    }
+
+    fn grading_layout(&mut self, kind: GradingKind) -> wgpu::BindGroupLayout {
+        if let Some(layout) = self.grading_bgls.get(&kind) {
+            return layout.clone();
+        }
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        match kind {
+            GradingKind::ColorGrade => {}
+            GradingKind::Lut3D => entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            }),
+            GradingKind::Curves => entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }),
+        }
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rastr-v2-gpu-grading-bgl"),
+                entries: &entries,
+            });
+        self.grading_bgls.insert(kind, layout.clone());
+        layout
+    }
+
+    fn grading_pipeline(
+        &mut self,
+        kind: GradingKind,
+        cache_key: &str,
+        wgsl_body: &str,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let key = format!("grading-{cache_key}|{target_format:?}");
+        if let Some(pipeline) = self.fs_pipelines.get(&key) {
+            return pipeline.clone();
+        }
+        let source = format!("{}{}", wgsl::FS_HEADER, wgsl_body);
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("rastr-v2-gpu-grading-shader"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let layout = self.grading_layout(kind);
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rastr-v2-gpu-grading-layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("rastr-v2-gpu-grading-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            });
+        self.fs_pipelines.insert(key, pipeline.clone());
+        pipeline
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_grading_fs(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        key: &str,
+        wgsl_body: &str,
+        kind: GradingKind,
+        params: &[u8],
+        textures: &[&wgpu::TextureView],
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<(), BackendError> {
+        let (offset, size) = self.alloc_uniform(params);
+        let layout = self.grading_layout(kind);
+        let buffer = self.arena.buffer.clone();
+        let size_nz = match std::num::NonZeroU64::new(size.max(4)) {
+            Some(value) => value,
+            None => std::num::NonZeroU64::MIN,
+        };
+        let mut entries = Vec::with_capacity(textures.len() + 1);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset,
+                size: Some(size_nz),
+            }),
+        });
+        for (index, view) in textures.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: index as u32 + 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rastr-v2-gpu-grading-bind-group"),
+            layout: &layout,
+            entries: &entries,
+        });
+        let pipeline = self.grading_pipeline(kind, key, wgsl_body, target_format);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rastr-v2-gpu-grading-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
     }
 
     fn fs_layout(&mut self, tex_count: usize) -> wgpu::BindGroupLayout {
@@ -2317,7 +2799,10 @@ impl GpuExecutorV2 {
             | PostOpV2::Dof { .. }
             | PostOpV2::Bloom { .. }
             | PostOpV2::Exposure { .. }
-            | PostOpV2::ToneMap { .. } => {
+            | PostOpV2::ToneMap { .. }
+            | PostOpV2::ColorGrade { .. }
+            | PostOpV2::Lut3D { .. }
+            | PostOpV2::Curves { .. } => {
                 return Err(BackendError::Gpu(
                     "HDR post op reached display stage".to_string(),
                 ));

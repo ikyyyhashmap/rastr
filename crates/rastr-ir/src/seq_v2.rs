@@ -14,12 +14,19 @@
 //! 30     4   texture_count
 //! ...        textures: id u32, width u32, height u32, format u8, color_space u8,
 //!            raw_len u64, stored_len u64, stored bytes (Zstd if smaller, else raw)
+//! ...    4   lut3d_count
+//! ...        luts: id u32, size u32, domain_min [f64;3] LE, domain_max [f64;3] LE,
+//!            raw_len u64, stored_len u64, stored f64 RGB triple bytes (Zstd if smaller)
+//! ...    4   curve_lut_count
+//! ...        curves: id u32, size u32, raw_len u64, stored_len u64,
+//!            stored f64 RGBA curve sample bytes (Zstd if smaller)
 //! ...        frames: raw_len u64, stored_len u64, stored canonical `.rbc` v2 bytes
 //! ...        audio_len u64, raw WAV bytes
 //! ```
 
 use crate::v2::{
-    ColorSpace, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2, decode_rbc_v2, encode_rbc_v2,
+    ColorSpace, CurveLutV2, Lut3DV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2,
+    decode_rbc_v2, encode_rbc_v2,
 };
 use crate::{FrameHeader, IrError, Rational};
 use zstd_rs::{CompressionConfig, Compressor, Decompressor};
@@ -27,7 +34,7 @@ use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 /// Magic prefix of every `.rseq` v2 container.
 pub const RSEQ_V2_MAGIC: [u8; 4] = *b"RSV2";
 /// Current `.rseq` v2 format version.
-pub const RSEQ_V2_VERSION: u16 = 2;
+pub const RSEQ_V2_VERSION: u16 = 3;
 
 /// Decoded `.rseq` v2 container.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +143,72 @@ pub fn encode_rseq_v2(
             u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
                 context: "texture stored_len",
             })?;
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
+    }
+    let lut_count = u32::try_from(pool.luts.len()).map_err(|_| IrError::SequenceSizeOverflow {
+        context: "lut3d_count",
+    })?;
+    out.extend_from_slice(&lut_count.to_le_bytes());
+    for lut in &pool.luts {
+        lut.validate()?;
+        out.extend_from_slice(&lut.id.to_le_bytes());
+        out.extend_from_slice(&lut.size.to_le_bytes());
+        for value in lut.domain_min.iter().chain(lut.domain_max.iter()) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut raw = Vec::with_capacity(lut.values.len().saturating_mul(24));
+        for entry in &lut.values {
+            for value in entry {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let compressed = compress_bytes(&raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "lut3d raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "lut3d stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
+    }
+    let curve_count =
+        u32::try_from(pool.curves.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "curve_lut_count",
+        })?;
+    out.extend_from_slice(&curve_count.to_le_bytes());
+    for curve in &pool.curves {
+        curve.validate()?;
+        out.extend_from_slice(&curve.id.to_le_bytes());
+        out.extend_from_slice(&curve.size.to_le_bytes());
+        let mut raw = Vec::with_capacity(curve.values.len().saturating_mul(32));
+        for entry in &curve.values {
+            for value in entry {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let compressed = compress_bytes(&raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "curve raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "curve stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&stored_len.to_le_bytes());
         out.extend_from_slice(stored);
     }
@@ -249,8 +322,95 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
             pixels,
         )?);
     }
+    let lut_count = cursor.read_u32("lut3d_count")?;
+    let mut luts = Vec::with_capacity(lut_count as usize);
+    for slot in 0..lut_count {
+        let id = cursor.read_u32("lut3d id")?;
+        let size = cursor.read_u32("lut3d size")?;
+        let mut domain_min = [0.0_f64; 3];
+        let mut domain_max = [0.0_f64; 3];
+        for value in domain_min.iter_mut().chain(domain_max.iter_mut()) {
+            *value = f64::from_le_bytes(cursor.read_array::<8>("lut3d domain")?);
+        }
+        let raw_len = cursor.read_u64("lut3d raw_len")? as usize;
+        let stored_len = cursor.read_u64("lut3d stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "lut3d slot {slot}: stored_len {stored_len} outside 1..={raw_len}"
+                ),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "lut3d payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        if raw.len() % 24 != 0 {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "lut3d slot {slot}: raw byte length {} is not a multiple of 24",
+                    raw.len()
+                ),
+            });
+        }
+        let mut values = Vec::with_capacity(raw.len() / 24);
+        for chunk in raw.chunks_exact(24) {
+            let mut entry = [0.0_f64; 3];
+            for (channel, slot_bytes) in chunk.chunks_exact(8).enumerate() {
+                let mut bytes = [0_u8; 8];
+                bytes.copy_from_slice(slot_bytes);
+                entry[channel] = f64::from_le_bytes(bytes);
+            }
+            values.push(entry);
+        }
+        luts.push(Lut3DV2::new(id, size, domain_min, domain_max, values)?);
+    }
+    let curve_count = cursor.read_u32("curve_lut_count")?;
+    let mut curves = Vec::with_capacity(curve_count as usize);
+    for slot in 0..curve_count {
+        let id = cursor.read_u32("curve id")?;
+        let size = cursor.read_u32("curve size")?;
+        let raw_len = cursor.read_u64("curve raw_len")? as usize;
+        let stored_len = cursor.read_u64("curve stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "curve slot {slot}: stored_len {stored_len} outside 1..={raw_len}"
+                ),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "curve payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        if raw.len() % 32 != 0 {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "curve slot {slot}: raw byte length {} is not a multiple of 32",
+                    raw.len()
+                ),
+            });
+        }
+        let mut values = Vec::with_capacity(raw.len() / 32);
+        for chunk in raw.chunks_exact(32) {
+            let mut entry = [0.0_f64; 4];
+            for (channel, slot_bytes) in chunk.chunks_exact(8).enumerate() {
+                let mut bytes = [0_u8; 8];
+                bytes.copy_from_slice(slot_bytes);
+                entry[channel] = f64::from_le_bytes(bytes);
+            }
+            values.push(entry);
+        }
+        curves.push(CurveLutV2::new(id, size, values)?);
+    }
     let pool = ResourcePoolV2 {
         textures,
+        luts,
+        curves,
         ..ResourcePoolV2::default()
     };
     pool.validate()?;
@@ -481,6 +641,64 @@ mod tests {
         let decoded = decode_rseq_v2(&bytes)?;
         assert_eq!(decoded.frames, vec![program]);
         assert_eq!(decoded.pool, pool);
+        Ok(())
+    }
+
+    #[test]
+    fn rseq_v2_round_trips_lut_and_curve_resources() -> Result<(), IrError> {
+        let values = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let lut = crate::v2::Lut3DV2::new(0, 2, [-0.5, -0.5, -0.5], [1.5, 1.5, 1.5], values)?;
+        let curve_values: Vec<[f64; 4]> = (0..8)
+            .map(|index| {
+                let x = f64::from(index) / 7.0;
+                [x, x, x, x]
+            })
+            .collect();
+        let curve = crate::v2::CurveLutV2::new(0, 8, curve_values)?;
+        let pool = ResourcePoolV2 {
+            luts: vec![lut],
+            curves: vec![curve],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 4,
+                height: 4,
+                frame_index: 0,
+                rate: Rational { num: 24, den: 1 },
+            },
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [0, 0, 0],
+                },
+                OpV2::EndShutterSample,
+                OpV2::PostOp(crate::v2::PostOpV2::Lut3D {
+                    lut_id: 0,
+                    strength: 0.5,
+                }),
+                OpV2::PostOp(crate::v2::PostOpV2::Curves {
+                    lut_id: 0,
+                    luma: true,
+                }),
+                OpV2::PostOp(crate::v2::PostOpV2::ToneMap {
+                    mode: ToneMapMode::None,
+                }),
+            ],
+        };
+        let bytes = encode_rseq_v2(std::slice::from_ref(&program), &pool, None)?;
+        let decoded = decode_rseq_v2(&bytes)?;
+        assert_eq!(decoded.pool, pool);
+        assert_eq!(decoded.frames, vec![program]);
         Ok(())
     }
 }

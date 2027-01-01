@@ -827,3 +827,189 @@ fn gpu_v2_dof_foreground_bleed_matches_cpu() -> Result<(), Box<dyn std::error::E
     assert_gpu_parity("dof-foreground-bleed", &program, &pool)?;
     Ok(())
 }
+
+#[test]
+fn gpu_v2_linear_color_grading_lut3d_and_curves_match_cpu() -> Result<(), Box<dyn std::error::Error>>
+{
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    use rastr_ir::v2::{CurveLutV2, Lut3DV2, PostOpV2, ToneMapMode};
+
+    let texture = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..8 * 8)
+            .flat_map(|index| {
+                let x = (index % 8) as u8;
+                let y = (index / 8) as u8;
+                [x * 36, y * 36, 220 - x * 20, 255]
+            })
+            .collect(),
+    )?;
+    let identity_values: Vec<[f64; 3]> = (0..8)
+        .map(|index| {
+            let r = (index % 2) as f64;
+            let g = ((index / 2) % 2) as f64;
+            let b = (index / 4) as f64;
+            [r, g, b]
+        })
+        .collect();
+    let identity = Lut3DV2::new(0, 2, [0.0; 3], [1.0; 3], identity_values)?;
+    let warm_values: Vec<[f64; 3]> = identity
+        .values
+        .iter()
+        .map(|value| [(value[0] * 1.2).min(1.0), value[1], value[2] * 0.8])
+        .collect();
+    let warm = Lut3DV2::new(1, 2, [0.0; 3], [1.0; 3], warm_values)?;
+    let size = rastr_ir::lut::CURVE_LUT_SIZE;
+    let rgb_table =
+        rastr_ir::bake_monotone_curve(&[[0.0, 0.0], [0.25, 0.2], [0.75, 0.8], [1.0, 1.0]], size)
+            .map_err(|error| error.message)?;
+    let luma_table = rastr_ir::bake_monotone_curve(&[[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]], size)
+        .map_err(|error| error.message)?;
+    let curve_values: Vec<[f64; 4]> = rgb_table
+        .iter()
+        .zip(luma_table.iter())
+        .map(|(rgb, luma)| [*rgb, *rgb, *rgb, *luma])
+        .collect();
+    let curve = CurveLutV2::new(0, size, curve_values)?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        luts: vec![identity, warm],
+        curves: vec![curve],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 100.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 1000.0,
+    };
+    let quad = DrawQuad3DV2 {
+        corners: [
+            [-17.3, 18.7, 0.0],
+            [18.6, 18.2, 0.0],
+            [18.1, -17.4, 0.0],
+            [-18.4, -17.9, 0.0],
+        ],
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    };
+    let make_program = |grade: Vec<PostOpV2>| -> ProgramV2 {
+        let mut ops = vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [18, 24, 30],
+            },
+            OpV2::SetCamera(camera),
+            OpV2::DrawQuad3D(quad.clone()),
+            OpV2::EndShutterSample,
+        ];
+        ops.extend(grade.into_iter().map(OpV2::PostOp));
+        ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+            mode: ToneMapMode::None,
+        }));
+        ProgramV2 {
+            header: FrameHeader {
+                width: 64,
+                height: 64,
+                frame_index: 0,
+                rate: Rational { num: 24, den: 1 },
+            },
+            ops,
+        }
+    };
+
+    let identity_program = make_program(vec![PostOpV2::Lut3D {
+        lut_id: 0,
+        strength: 1.0,
+    }]);
+    let plain_program = make_program(vec![]);
+    let identity_cpu = execute_frame_v2(&identity_program, &pool)?;
+    let plain_cpu = execute_frame_v2(&plain_program, &pool)?;
+    let identity_mae = identity_cpu
+        .iter()
+        .zip(plain_cpu.iter())
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum::<f64>()
+        / identity_cpu.len() as f64;
+    println!("identity .cube LUT CPU MAE vs ungraded = {identity_mae:.6}");
+    assert!(
+        identity_mae <= 1.0,
+        "identity .cube LUT must be within MAE <= 1.0 of ungraded, got {identity_mae}"
+    );
+    assert_gpu_parity("lut3d-identity", &identity_program, &pool)?;
+
+    let grade_sets = [
+        (
+            "color-grade",
+            vec![PostOpV2::ColorGrade {
+                lift: [0.02, 0.01, 0.0],
+                gamma: [0.95, 1.0, 1.05],
+                gain: [1.1, 1.0, 0.9],
+                offset: [0.0, 0.01, -0.01],
+            }],
+        ),
+        (
+            "lut3d-warm",
+            vec![PostOpV2::Lut3D {
+                lut_id: 1,
+                strength: 0.8,
+            }],
+        ),
+        (
+            "curves-rgb-luma",
+            vec![PostOpV2::Curves {
+                lut_id: 0,
+                luma: true,
+            }],
+        ),
+        (
+            "curves-rgb-only",
+            vec![PostOpV2::Curves {
+                lut_id: 0,
+                luma: false,
+            }],
+        ),
+        (
+            "combined-resolve-stack",
+            vec![
+                PostOpV2::ColorGrade {
+                    lift: [0.02, 0.01, 0.0],
+                    gamma: [0.95, 1.0, 1.05],
+                    gain: [1.1, 1.0, 0.9],
+                    offset: [0.0, 0.01, -0.01],
+                },
+                PostOpV2::Lut3D {
+                    lut_id: 1,
+                    strength: 0.8,
+                },
+                PostOpV2::Curves {
+                    lut_id: 0,
+                    luma: true,
+                },
+            ],
+        ),
+    ];
+    for (label, grade) in grade_sets {
+        let program = make_program(grade);
+        let cpu = execute_frame_v2(&program, &pool)?;
+        let plain = &plain_cpu;
+        let changed = cpu.iter().zip(plain.iter()).any(|(a, b)| a != b);
+        assert!(changed, "{label}: grading must alter the frame");
+        assert_gpu_parity(label, &program, &pool)?;
+    }
+    Ok(())
+}

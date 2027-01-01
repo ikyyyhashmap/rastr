@@ -88,6 +88,7 @@ workspace = true
 [dev-dependencies]
 rastr-audio = { workspace = true }
 rastr-backend = { workspace = true }
+rastr-cache = { workspace = true }
 rastr-compiler = { workspace = true }
 rastr-ir = { workspace = true }
 serde_yaml_ng = { workspace = true }
@@ -115,3 +116,7 @@ path = "tests/keyflow_render.rs"
 [[test]]
 name = "optics_clip"
 path = "tests/optics_clip.rs"
+
+[[test]]
+name = "color_pipeline"
+path = "tests/color_pipeline.rs"

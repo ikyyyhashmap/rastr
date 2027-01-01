@@ -1,0 +1,74 @@
+# Color pipeline showcase: linear-HDR Render -> primary Lift/Gamma/Gain/Offset
+# -> `.cube` 3D LUT (linear trilinear) -> RGB/Luma curves -> ACES Filmic tone map.
+canvas:
+  width: 256
+  height: 256
+  fps: 30/1
+  frames: 1
+  background: "#0b1020"
+camera3d:
+  pos: [0.0, 0.0, 309.019336]
+  target: [0.0, 0.0, 0.0]
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 45.0
+  near: 0.1
+  far: 2000.0
+  tone_map: aces_filmic
+post_effects:
+  - type: primary_grade
+    lift: [0.01, 0.015, 0.02]
+    gamma: [1.06, 1.0, 0.97]
+    gain: [1.08, 1.02, 0.94]
+    offset: [0.0, 0.0, 0.0]
+  - type: lut3d
+    path: luts/teal_orange.cube
+    strength: 0.85
+  - type: curves
+    rgb: [[0.0, 0.0], [0.25, 0.21], [0.75, 0.82], [1.0, 1.0]]
+    luma: [[0.0, 0.0], [0.5, 0.53], [1.0, 1.0]]
+elements:
+  - id: backdrop
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [256, 256]
+    shape:
+      type: linear_gradient
+      start_color: "#ff8a3d"
+      end_color: "#16306e"
+      angle: 0
+  - id: orb
+    range: [0, 1]
+    pos: [104, 52]
+    anchor: [48, 48]
+    dim: [96, 96]
+    shape:
+      type: gradient_ellipse
+      start_color: "#fff3b0"
+      end_color: "#ff3b6b"
+      angle: 90
+  - id: cool_tile
+    range: [0, 1]
+    pos: [26, 150]
+    dim: [88, 72]
+    shape:
+      type: rect
+      corner_radius: 14
+    fill: "#33d6a6"
+    opacity: 0.9
+  - id: violet_bar
+    range: [0, 1]
+    pos: [140, 168]
+    dim: [96, 22]
+    shape: circle
+    fill: "#8c6cff"
+    blend: screen
+    opacity: 0.9
+  - id: divider
+    range: [0, 1]
+    pos: [140, 96]
+    dim: [84, 6]
+    shape:
+      type: rect
+      corner_radius: 3
+    fill: "#ffffff"
+    opacity: 0.75

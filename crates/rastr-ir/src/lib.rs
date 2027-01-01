@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod binary;
+pub mod lut;
 pub mod post;
 pub mod seq;
 pub mod seq_v2;
@@ -24,6 +25,10 @@ pub mod text;
 pub mod v2;
 
 pub use binary::{decode_rbc, encode_rbc};
+pub use lut::{
+    CubeLut, MAX_LUT3D_SIZE, MIN_LUT3D_SIZE, bake_monotone_curve, parse_cube, trilinear_sample,
+    validate_curve_points,
+};
 pub use seq::{
     RseqWriter, SequenceContainer, SequenceWriteStats, decode_rseq, encode_rseq, read_rseq_file,
     write_rseq_streaming,

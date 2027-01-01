@@ -627,6 +627,35 @@ pub enum PostOpV2 {
         /// Tone-mapping curve.
         mode: ToneMapMode,
     },
+    /// Primary Lift / Gamma / Gain / Offset color wheels evaluated in linear
+    /// light on the shutter accumulation buffer. Per channel:
+    /// `v = max(0, x * (1 - lift) + lift)`, `v = v^(1 / gamma)`,
+    /// `out = v * gain + offset`.
+    ColorGrade {
+        /// Per-channel lift `[r, g, b]` (black-point shift; `0` = identity).
+        lift: [f64; 3],
+        /// Per-channel gamma `[r, g, b]` (`> 0`; `1` = identity).
+        gamma: [f64; 3],
+        /// Per-channel gain `[r, g, b]` (`>= 0`; `1` = identity).
+        gain: [f64; 3],
+        /// Per-channel additive offset `[r, g, b]` (`0` = identity).
+        offset: [f64; 3],
+    },
+    /// Linear-light 3D LUT lookup from [`ResourcePoolV2::luts`].
+    Lut3D {
+        /// Pool slot index of the 3D LUT resource.
+        lut_id: u32,
+        /// Linear mix strength `0..=1` between input (`0`) and LUT output (`1`).
+        strength: f64,
+    },
+    /// Linear-light 1D RGB / Luma curve lookup from
+    /// [`ResourcePoolV2::curves`].
+    Curves {
+        /// Pool slot index of the baked 1D curve LUT resource.
+        lut_id: u32,
+        /// When true, the luma curve is applied after the RGB curves.
+        luma: bool,
+    },
 }
 
 /// A perspective-projected textured or solid quad in world space.
@@ -921,6 +950,22 @@ impl ProgramV2 {
                     }
                 }
             }
+            if let OpV2::PostOp(PostOpV2::Lut3D { lut_id, .. }) = op {
+                if pool.lut3d(*lut_id).is_none() {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("lut3d references missing lut pool slot {lut_id}"),
+                    });
+                }
+            }
+            if let OpV2::PostOp(PostOpV2::Curves { lut_id, .. }) = op {
+                if pool.curve_lut(*lut_id).is_none() {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("curves references missing curve lut pool slot {lut_id}"),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1129,6 +1174,63 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
         } => vec![*threshold, *soft_knee, *intensity],
         PostOpV2::Exposure { ev } => vec![*ev],
         PostOpV2::ToneMap { .. } => Vec::new(),
+        PostOpV2::ColorGrade {
+            lift,
+            gamma,
+            gain,
+            offset,
+        } => {
+            for (name, values) in [
+                ("lift", lift),
+                ("gamma", gamma),
+                ("gain", gain),
+                ("offset", offset),
+            ] {
+                for (channel, value) in values.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "color_grade {name} channel {channel} must be finite, found {value}"
+                            ),
+                        });
+                    }
+                }
+            }
+            for channel in 0..3 {
+                if gamma[channel] <= 0.0 {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "color_grade gamma channel {channel} must be > 0, found {}",
+                            gamma[channel]
+                        ),
+                    });
+                }
+                if gain[channel] < 0.0 {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "color_grade gain channel {channel} must be >= 0, found {}",
+                            gain[channel]
+                        ),
+                    });
+                }
+            }
+            Vec::new()
+        }
+        PostOpV2::Lut3D { strength, .. } => {
+            if !strength.is_finite() || !(0.0..=1.0).contains(strength) {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "lut3d strength must be finite and within [0, 1], found {strength}"
+                    ),
+                });
+            }
+            vec![*strength]
+        }
+        PostOpV2::Curves { .. } => Vec::new(),
     };
     for value in values {
         if !value.is_finite() {
@@ -1271,6 +1373,27 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
             write_f64(out, *shutter_angle_deg);
             write_f64(out, *phase_deg);
         }
+        PostOpV2::ColorGrade {
+            lift,
+            gamma,
+            gain,
+            offset,
+        } => {
+            out.push(12);
+            for value in lift.iter().chain(gamma).chain(gain).chain(offset) {
+                write_f64(out, *value);
+            }
+        }
+        PostOpV2::Lut3D { lut_id, strength } => {
+            out.push(13);
+            write_u32(out, *lut_id);
+            write_f64(out, *strength);
+        }
+        PostOpV2::Curves { lut_id, luma } => {
+            out.push(14);
+            write_u32(out, *lut_id);
+            out.push(u8::from(*luma));
+        }
     }
 }
 
@@ -1395,6 +1518,43 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
         11 => Ok(PostOpV2::VelocityMotionBlur {
             shutter_angle_deg: read_f(cursor, "velocity_motion_blur shutter_angle_deg")?,
             phase_deg: read_f(cursor, "velocity_motion_blur phase_deg")?,
+        }),
+        12 => {
+            let mut channels = [[0.0_f64; 3]; 4];
+            for (group, name) in ["lift", "gamma", "gain", "offset"].iter().enumerate() {
+                for value in &mut channels[group] {
+                    *value = read_f(cursor, "color_grade channel")?;
+                }
+                if channels[group].iter().any(|value| !value.is_finite()) {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("color_grade {name} contains a non-finite value"),
+                    });
+                }
+            }
+            Ok(PostOpV2::ColorGrade {
+                lift: channels[0],
+                gamma: channels[1],
+                gain: channels[2],
+                offset: channels[3],
+            })
+        }
+        13 => Ok(PostOpV2::Lut3D {
+            lut_id: cursor.read_u32("lut3d lut_id")?,
+            strength: read_f(cursor, "lut3d strength")?,
+        }),
+        14 => Ok(PostOpV2::Curves {
+            lut_id: cursor.read_u32("curves lut_id")?,
+            luma: match cursor.read_u8("curves luma flag")? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("curves luma flag byte {other} must be 0 or 1"),
+                    });
+                }
+            },
         }),
         other => Err(IrError::InvalidOpV2 {
             op_index,
@@ -1766,6 +1926,221 @@ impl AudioTrackV2 {
     }
 }
 
+/// A content-addressed 3D color lookup table resource.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lut3DV2 {
+    /// Pool slot index (must equal the position in [`ResourcePoolV2::luts`]).
+    pub id: u32,
+    /// Cube edge size `N`; `values.len()` must equal `N * N * N`.
+    pub size: u32,
+    /// Input domain minimum per RGB channel.
+    pub domain_min: [f64; 3],
+    /// Input domain maximum per RGB channel.
+    pub domain_max: [f64; 3],
+    /// Output RGB triples ordered with red varying fastest.
+    pub values: Vec<[f64; 3]>,
+    /// SHA-256 content address over size, domain bounds, and table values.
+    pub sha256: [u8; 32],
+}
+
+impl Lut3DV2 {
+    /// Constructs a validated 3D LUT resource, computing its SHA-256 content
+    /// address.
+    pub fn new(
+        id: u32,
+        size: u32,
+        domain_min: [f64; 3],
+        domain_max: [f64; 3],
+        values: Vec<[f64; 3]>,
+    ) -> Result<Self, IrError> {
+        let sha256 = lut3d_hash(size, domain_min, domain_max, &values);
+        let lut = Self {
+            id,
+            size,
+            domain_min,
+            domain_max,
+            values,
+            sha256,
+        };
+        lut.validate()?;
+        Ok(lut)
+    }
+
+    /// Validates cube size, domain bounds, entry count/values, and content ID.
+    pub fn validate(&self) -> Result<(), IrError> {
+        crate::lut::validate_lut3d(self.size, self.domain_min, self.domain_max, &self.values)
+            .map_err(|error| IrError::InvalidResourceV2 {
+                message: format!("lut3d {}: {error}", self.id),
+            })?;
+        let digest = lut3d_hash(self.size, self.domain_min, self.domain_max, &self.values);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("lut3d {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+
+    /// Samples this LUT with deterministic trilinear interpolation.
+    pub fn sample(&self, rgb: [f64; 3]) -> Result<[f64; 3], crate::lut::LutError> {
+        crate::lut::trilinear_sample(
+            self.size,
+            self.domain_min,
+            self.domain_max,
+            &self.values,
+            rgb,
+        )
+    }
+}
+
+fn lut3d_hash(
+    size: u32,
+    domain_min: [f64; 3],
+    domain_max: [f64; 3],
+    values: &[[f64; 3]],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    for value in domain_min
+        .iter()
+        .chain(domain_max.iter())
+        .chain(values.iter().flat_map(|entry| entry.iter()))
+    {
+        hasher.update(value.to_bits().to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// A content-addressed 1D curve lookup table resource baked from monotonic
+/// cubic splines.
+///
+/// Each entry stores `[rgb_r, rgb_g, rgb_b, luma]` outputs for input
+/// `i / (size - 1)` over `[0, 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurveLutV2 {
+    /// Pool slot index (must equal the position in [`ResourcePoolV2::curves`]).
+    pub id: u32,
+    /// Number of baked samples; must equal `values.len()` and lie in
+    /// `2..=4096`.
+    pub size: u32,
+    /// Baked per-channel outputs ordered by ascending input sample.
+    pub values: Vec<[f64; 4]>,
+    /// SHA-256 content address over size and table values.
+    pub sha256: [u8; 32],
+}
+
+impl CurveLutV2 {
+    /// Constructs a validated 1D curve LUT resource, computing its SHA-256
+    /// content address.
+    pub fn new(id: u32, size: u32, values: Vec<[f64; 4]>) -> Result<Self, IrError> {
+        let sha256 = curve_lut_hash(size, &values);
+        let curve = Self {
+            id,
+            size,
+            values,
+            sha256,
+        };
+        curve.validate()?;
+        Ok(curve)
+    }
+
+    /// Validates sample count, finite bounded values, and content ID.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if !(2..=4096).contains(&self.size) {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "curve lut {} size {} must be within 2..=4096",
+                    self.id, self.size
+                ),
+            });
+        }
+        if self.values.len() != self.size as usize {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "curve lut {} has {} samples, expected {}",
+                    self.id,
+                    self.values.len(),
+                    self.size
+                ),
+            });
+        }
+        for (index, entry) in self.values.iter().enumerate() {
+            for (channel, value) in entry.iter().enumerate() {
+                if !value.is_finite() || !(0.0..=1.0).contains(value) {
+                    return Err(IrError::InvalidResourceV2 {
+                        message: format!(
+                            "curve lut {} sample {index} channel {channel} must be finite within [0, 1], found {value}",
+                            self.id
+                        ),
+                    });
+                }
+            }
+        }
+        let digest = curve_lut_hash(self.size, &self.values);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("curve lut {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+
+    /// Applies the baked RGB curves to linear RGB channels in ascending
+    /// channel order.
+    pub fn sample_rgb(&self, rgb: [f64; 3]) -> Result<[f64; 3], crate::lut::LutError> {
+        if self.values.len() != self.size as usize || self.size < 2 {
+            return Err(crate::lut::LutError {
+                message: format!(
+                    "curve lut size {} does not match {} samples",
+                    self.size,
+                    self.values.len()
+                ),
+            });
+        }
+        let mut out = [0.0_f64; 3];
+        for channel in 0..3 {
+            out[channel] = sample_curve_channel(&self.values, channel, rgb[channel]);
+        }
+        Ok(out)
+    }
+
+    /// Samples the baked luma curve at linear luminance `luma`.
+    pub fn sample_luma(&self, luma: f64) -> Result<f64, crate::lut::LutError> {
+        if self.values.len() != self.size as usize || self.size < 2 {
+            return Err(crate::lut::LutError {
+                message: format!(
+                    "curve lut size {} does not match {} samples",
+                    self.size,
+                    self.values.len()
+                ),
+            });
+        }
+        Ok(sample_curve_channel(&self.values, 3, luma))
+    }
+}
+
+fn sample_curve_channel(values: &[[f64; 4]], channel: usize, input: f64) -> f64 {
+    let n = values.len();
+    let x = input.clamp(0.0, 1.0);
+    let pos = x * (n - 1) as f64;
+    let base = (pos.floor() as usize).min(n - 2);
+    let frac = pos - base as f64;
+    let a = values[base][channel];
+    let b = values[base + 1][channel];
+    a + (b - a) * frac
+}
+
+fn curve_lut_hash(size: u32, values: &[[f64; 4]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    for entry in values {
+        for value in entry {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
 /// Shared content-addressed resource pool for v0.2 frame programs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResourcePoolV2 {
@@ -1777,6 +2152,10 @@ pub struct ResourcePoolV2 {
     pub meshes: Vec<MeshV2>,
     /// Audio track resources indexed by pool slot.
     pub audio: Vec<AudioTrackV2>,
+    /// 3D LUT resources indexed by pool slot.
+    pub luts: Vec<Lut3DV2>,
+    /// 1D curve LUT resources indexed by pool slot.
+    pub curves: Vec<CurveLutV2>,
 }
 
 impl ResourcePoolV2 {
@@ -1816,6 +2195,22 @@ impl ResourcePoolV2 {
         usize::try_from(id)
             .ok()
             .and_then(|slot| self.audio.get(slot))
+    }
+
+    /// Returns the 3D LUT at pool slot `id`, if present.
+    #[must_use]
+    pub fn lut3d(&self, id: u32) -> Option<&Lut3DV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.luts.get(slot))
+    }
+
+    /// Returns the 1D curve LUT at pool slot `id`, if present.
+    #[must_use]
+    pub fn curve_lut(&self, id: u32) -> Option<&CurveLutV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.curves.get(slot))
     }
 
     /// Validates every resource and enforces `id == slot index` invariants.
@@ -1869,6 +2264,31 @@ impl ResourcePoolV2 {
                 });
             }
             track.validate()?;
+        }
+        for (slot, lut) in self.luts.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "lut3d pool exceeds u32 slot indices".to_string(),
+            })?;
+            if lut.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("lut3d slot {slot} has id {}, expected {expected}", lut.id),
+                });
+            }
+            lut.validate()?;
+        }
+        for (slot, curve) in self.curves.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "curve lut pool exceeds u32 slot indices".to_string(),
+            })?;
+            if curve.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "curve lut slot {slot} has id {}, expected {expected}",
+                        curve.id
+                    ),
+                });
+            }
+            curve.validate()?;
         }
         Ok(())
     }
@@ -2531,6 +2951,30 @@ fn format_post_op(post_op: &PostOpV2) -> String {
         } => format!("postop bloom {threshold:?} {soft_knee:?} {intensity:?} {octaves}"),
         PostOpV2::Exposure { ev } => format!("postop exposure {ev:?}"),
         PostOpV2::ToneMap { mode } => format!("postop tone_map {}", mode.token()),
+        PostOpV2::ColorGrade {
+            lift,
+            gamma,
+            gain,
+            offset,
+        } => format!(
+            "postop color_grade {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            lift[0],
+            lift[1],
+            lift[2],
+            gamma[0],
+            gamma[1],
+            gamma[2],
+            gain[0],
+            gain[1],
+            gain[2],
+            offset[0],
+            offset[1],
+            offset[2]
+        ),
+        PostOpV2::Lut3D { lut_id, strength } => {
+            format!("postop lut3d {lut_id} {strength:?}")
+        }
+        PostOpV2::Curves { lut_id, luma } => format!("postop curves {lut_id} {luma}"),
     }
 }
 
@@ -3054,6 +3498,48 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
                 amount: parse_f64(tokens[2], line, "unsharp_mask amount")?,
                 radius: parse_f64(tokens[3], line, "unsharp_mask radius")?,
                 threshold: parse_f64(tokens[4], line, "unsharp_mask threshold")?,
+            })
+        }
+        "color_grade" => {
+            expect_token_count(
+                tokens,
+                14,
+                line,
+                "postop color_grade <lift_r> <lift_g> <lift_b> <gamma_r> <gamma_g> <gamma_b> <gain_r> <gain_g> <gain_b> <offset_r> <offset_g> <offset_b>",
+            )?;
+            let mut values = [0.0_f64; 12];
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = parse_f64(tokens[index + 2], line, "color_grade channel")?;
+            }
+            Ok(PostOpV2::ColorGrade {
+                lift: [values[0], values[1], values[2]],
+                gamma: [values[3], values[4], values[5]],
+                gain: [values[6], values[7], values[8]],
+                offset: [values[9], values[10], values[11]],
+            })
+        }
+        "lut3d" => {
+            expect_token_count(tokens, 4, line, "postop lut3d <lut_id> <strength>")?;
+            Ok(PostOpV2::Lut3D {
+                lut_id: parse_u32(tokens[2], line, "lut3d lut_id")?,
+                strength: parse_f64(tokens[3], line, "lut3d strength")?,
+            })
+        }
+        "curves" => {
+            expect_token_count(tokens, 4, line, "postop curves <lut_id> <true|false>")?;
+            let luma = match tokens[3] {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!("invalid curves luma `{other}`: expected true or false"),
+                    ));
+                }
+            };
+            Ok(PostOpV2::Curves {
+                lut_id: parse_u32(tokens[2], line, "curves lut_id")?,
+                luma,
             })
         }
         "velocity_motion_blur" => {
@@ -3788,6 +4274,20 @@ mod tests {
                     threshold: 0.1,
                 }),
                 OpV2::PostOp(PostOpV2::GaussianBlur { radius: 1.5 }),
+                OpV2::PostOp(PostOpV2::ColorGrade {
+                    lift: [0.01, 0.02, 0.03],
+                    gamma: [0.9, 1.0, 1.1],
+                    gain: [1.05, 1.0, 0.95],
+                    offset: [-0.01, 0.0, 0.02],
+                }),
+                OpV2::PostOp(PostOpV2::Lut3D {
+                    lut_id: 3,
+                    strength: 0.75,
+                }),
+                OpV2::PostOp(PostOpV2::Curves {
+                    lut_id: 2,
+                    luma: true,
+                }),
             ],
         };
         let bytes = encode_rbc_v2(&program)?;
@@ -3962,5 +4462,98 @@ mod tests {
         assert_eq!(pool.texture(0).map(|t| t.width), Some(1));
         assert_eq!(pool.texture(1), None);
         Ok(())
+    }
+
+    #[test]
+    fn lut3d_and_curve_lut_resources_validate_and_hash() -> Result<(), IrError> {
+        let mut values = Vec::with_capacity(8);
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    values.push([r as f64, g as f64, b as f64]);
+                }
+            }
+        }
+        let lut = Lut3DV2::new(0, 2, [0.0; 3], [1.0; 3], values)?;
+        let sample = lut
+            .sample([0.25, 0.5, 0.75])
+            .map_err(|error| IrError::InvalidResourceV2 {
+                message: error.message,
+            })?;
+        assert_eq!(sample, [0.25, 0.5, 0.75]);
+        let curve_values: Vec<[f64; 4]> = (0..16)
+            .map(|index| {
+                let x = f64::from(index) / 15.0;
+                [x, x, x, x]
+            })
+            .collect();
+        let curve = CurveLutV2::new(0, 16, curve_values)?;
+        let pool = ResourcePoolV2 {
+            luts: vec![lut],
+            curves: vec![curve],
+            ..ResourcePoolV2::default()
+        };
+        pool.validate()?;
+
+        let mut bad_lut = pool.clone();
+        bad_lut.luts[0].values[0][0] = 0.5;
+        assert!(matches!(
+            bad_lut.validate(),
+            Err(IrError::InvalidResourceV2 { .. })
+        ));
+        let mut bad_curve = pool.clone();
+        bad_curve.curves[0].values[0][0] = 0.5;
+        assert!(matches!(
+            bad_curve.validate(),
+            Err(IrError::InvalidResourceV2 { .. })
+        ));
+        let mut bad_slot = pool.clone();
+        bad_slot.luts[0].id = 1;
+        assert!(matches!(
+            bad_slot.validate(),
+            Err(IrError::InvalidResourceV2 { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn post_op_validation_rejects_bad_color_grade_and_lut_strength() {
+        let bad_gamma = ProgramV2 {
+            header: header(4, 4),
+            ops: vec![OpV2::PostOp(PostOpV2::ColorGrade {
+                lift: [0.0; 3],
+                gamma: [1.0, 0.0, 1.0],
+                gain: [1.0; 3],
+                offset: [0.0; 3],
+            })],
+        };
+        assert!(matches!(
+            bad_gamma.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+        let bad_gain = ProgramV2 {
+            header: header(4, 4),
+            ops: vec![OpV2::PostOp(PostOpV2::ColorGrade {
+                lift: [0.0; 3],
+                gamma: [1.0; 3],
+                gain: [1.0, -0.1, 1.0],
+                offset: [0.0; 3],
+            })],
+        };
+        assert!(matches!(
+            bad_gain.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+        let bad_strength = ProgramV2 {
+            header: header(4, 4),
+            ops: vec![OpV2::PostOp(PostOpV2::Lut3D {
+                lut_id: 0,
+                strength: 1.5,
+            })],
+        };
+        assert!(matches!(
+            bad_strength.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
     }
 }

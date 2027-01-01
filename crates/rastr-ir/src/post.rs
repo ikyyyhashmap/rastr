@@ -6,7 +6,7 @@
 //! fixed-iteration IEEE-754 helpers so results are deterministic across
 //! machines.
 
-use crate::v2::{PostOpV2, ToneMapMode};
+use crate::v2::{CurveLutV2, Lut3DV2, PostOpV2, ToneMapMode};
 
 const PI: f64 = std::f64::consts::PI;
 const HALF_PI: f64 = PI / 2.0;
@@ -797,7 +797,10 @@ pub fn apply_display_post_op(
         | PostOpV2::Dof { .. }
         | PostOpV2::Bloom { .. }
         | PostOpV2::Exposure { .. }
-        | PostOpV2::ToneMap { .. } => {
+        | PostOpV2::ToneMap { .. }
+        | PostOpV2::ColorGrade { .. }
+        | PostOpV2::Lut3D { .. }
+        | PostOpV2::Curves { .. } => {
             return Err(format!(
                 "post operation `{}` requires the linear-HDR accumulation buffer",
                 display_post_name(post)
@@ -821,6 +824,9 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::Bloom { .. } => "bloom",
         PostOpV2::Exposure { .. } => "exposure",
         PostOpV2::ToneMap { .. } => "tone_map",
+        PostOpV2::ColorGrade { .. } => "color_grade",
+        PostOpV2::Lut3D { .. } => "lut3d",
+        PostOpV2::Curves { .. } => "curves",
     }
 }
 
@@ -1595,6 +1601,90 @@ fn tone_map_rgb(mode: ToneMapMode, rgb: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// Applies exact linear-light Lift / Gamma / Gain / Offset primary color
+/// wheels to every RGB pixel of a linear-HDR buffer.
+///
+/// Per channel: `v = max(0, x * (1 - lift) + lift)`,
+/// `v = v^(1 / gamma)` (gamma > 0), `out = v * gain + offset` (gain >= 0).
+/// Alpha is preserved.
+pub fn apply_color_grade_hdr(
+    buffer: &mut HdrBuffer,
+    lift: [f64; 3],
+    gamma: [f64; 3],
+    gain: [f64; 3],
+    offset: [f64; 3],
+) {
+    for pixel in &mut buffer.rgba {
+        for channel in 0..3 {
+            let x = pixel[channel];
+            let lifted = x * (1.0 - lift[channel]) + lift[channel];
+            let nonneg = lifted.max(0.0);
+            let shaped = if (gamma[channel] - 1.0).abs() <= 1.0e-12 {
+                nonneg
+            } else {
+                pow_f64(nonneg, 1.0 / gamma[channel])
+            };
+            pixel[channel] = shaped * gain[channel] + offset[channel];
+        }
+    }
+}
+
+/// Applies a linear-light 3D LUT with deterministic trilinear interpolation
+/// and a linear mix strength to every RGB pixel of a linear-HDR buffer.
+pub fn apply_lut3d_hdr(buffer: &mut HdrBuffer, lut: &Lut3DV2, strength: f64) -> Result<(), String> {
+    for pixel in &mut buffer.rgba {
+        let input = [pixel[0], pixel[1], pixel[2]];
+        let mapped = lut
+            .sample(input)
+            .map_err(|error| format!("lut3d {}: {}", lut.id, error.message))?;
+        for channel in 0..3 {
+            pixel[channel] = input[channel] + (mapped[channel] - input[channel]) * strength;
+        }
+    }
+    Ok(())
+}
+
+/// Applies a baked linear-light 1D RGB and Luma curve LUT to every RGB pixel
+/// of a linear-HDR buffer.
+///
+/// RGB channels are mapped through their baked channel curves first; the
+/// resulting Rec.709 linear luminance is mapped through the luma curve and
+/// RGB is scaled by `mapped_luma / luma` (or set to neutral `mapped_luma` when
+/// `luma <= 1e-12`).
+pub fn apply_curves_hdr(
+    buffer: &mut HdrBuffer,
+    curve: &CurveLutV2,
+    apply_luma: bool,
+) -> Result<(), String> {
+    for pixel in &mut buffer.rgba {
+        let input = [pixel[0], pixel[1], pixel[2]];
+        let rgb = curve
+            .sample_rgb(input)
+            .map_err(|error| format!("curves {}: {}", curve.id, error.message))?;
+        if !apply_luma {
+            pixel[0] = rgb[0];
+            pixel[1] = rgb[1];
+            pixel[2] = rgb[2];
+            continue;
+        }
+        let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let mapped_luma = curve
+            .sample_luma(luma)
+            .map_err(|error| format!("curves {}: {}", curve.id, error.message))?;
+        if luma > 1.0e-12 {
+            let scale = mapped_luma / luma;
+            pixel[0] = rgb[0] * scale;
+            pixel[1] = rgb[1] * scale;
+            pixel[2] = rgb[2] * scale;
+        } else {
+            pixel[0] = mapped_luma;
+            pixel[1] = mapped_luma;
+            pixel[2] = mapped_luma;
+        }
+    }
+    Ok(())
+}
+
 /// Tone-maps a linear-HDR buffer to sRGB-encoded normalized RGB.
 #[must_use]
 pub fn tonemap_hdr_to_srgb(buffer: &HdrBuffer, mode: ToneMapMode) -> Vec<[f64; 3]> {
@@ -1740,6 +1830,103 @@ mod tests {
         let before = hdr.clone();
         apply_dof_hdr(&mut hdr, 35.0, 36.0, 5.6, 4.0, Some(1000.0))?;
         assert_eq!(hdr, before);
+        Ok(())
+    }
+
+    #[test]
+    fn color_grade_linear_math_is_exact_and_identity_preserving() {
+        let mut hdr = HdrBuffer::new(4, 1);
+        hdr.rgba[0] = [0.0, 0.25, 0.5, 1.0];
+        hdr.rgba[1] = [1.0, 2.0, 0.0, 1.0];
+        let identity = hdr.clone();
+        apply_color_grade_hdr(&mut hdr, [0.0; 3], [1.0; 3], [1.0; 3], [0.0; 3]);
+        assert_eq!(hdr.rgba, identity.rgba);
+
+        let mut graded = HdrBuffer::new(1, 1);
+        graded.rgba[0] = [0.0, 0.25, 0.5, 1.0];
+        apply_color_grade_hdr(
+            &mut graded,
+            [0.1, 0.2, 0.0],
+            [1.0, 2.0, 0.5],
+            [1.0, 1.0, 2.0],
+            [0.05, -0.1, 0.25],
+        );
+        // channel 0: lifted = 0.0*(1-0.1)+0.1 = 0.1; gamma 1; *1 + 0.05 = 0.15
+        assert!((graded.rgba[0][0] - 0.15).abs() < 1e-12);
+        // channel 1: lifted = 0.25*(1-0.2)+0.2 = 0.4; gamma 2 -> sqrt(0.4); *1 - 0.1
+        let expected_g = sqrt_f64(0.4) - 0.1;
+        assert!((graded.rgba[0][1] - expected_g).abs() < 1e-12);
+        // channel 2: lifted = 0.5; gamma 0.5 -> 0.25; *2 + 0.25 = 0.75
+        assert!((graded.rgba[0][2] - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lut3d_identity_and_warm_grade_behave_deterministically() -> Result<(), String> {
+        let identity_values: Vec<[f64; 3]> = (0..2)
+            .flat_map(|b| {
+                (0..2).flat_map(move |g| (0..2).map(move |r| [r as f64, g as f64, b as f64]))
+            })
+            .collect();
+        let identity = Lut3DV2::new(0, 2, [0.0; 3], [1.0; 3], identity_values)
+            .map_err(|error| error.to_string())?;
+        let mut hdr = HdrBuffer::new(3, 1);
+        hdr.rgba[0] = [0.0, 0.0, 0.0, 1.0];
+        hdr.rgba[1] = [0.25, 0.5, 0.75, 1.0];
+        hdr.rgba[2] = [1.0, 1.0, 1.0, 1.0];
+        let before = hdr.clone();
+        apply_lut3d_hdr(&mut hdr, &identity, 1.0)?;
+        for (a, b) in hdr.rgba.iter().zip(before.rgba.iter()) {
+            for channel in 0..3 {
+                assert!((a[channel] - b[channel]).abs() < 1e-12);
+            }
+        }
+
+        // Warm LUT: red scaled 1.2, blue scaled 0.5.
+        let warm_values: Vec<[f64; 3]> = identity
+            .values
+            .iter()
+            .map(|v| [v[0] * 1.2, v[1], v[2] * 0.5])
+            .collect();
+        let warm = Lut3DV2::new(0, 2, [0.0; 3], [1.0; 3], warm_values)
+            .map_err(|error| error.to_string())?;
+        let mut warm_hdr = HdrBuffer::new(1, 1);
+        warm_hdr.rgba[0] = [0.5, 0.4, 0.8, 1.0];
+        apply_lut3d_hdr(&mut warm_hdr, &warm, 0.5)?;
+        assert!((warm_hdr.rgba[0][0] - (0.5 + (0.6 - 0.5) * 0.5)).abs() < 1e-12);
+        assert!((warm_hdr.rgba[0][1] - 0.4).abs() < 1e-12);
+        assert!((warm_hdr.rgba[0][2] - (0.8 + (0.4 - 0.8) * 0.5)).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn curves_rgb_and_luma_are_monotonic_and_deterministic() -> Result<(), String> {
+        let size = crate::lut::CURVE_LUT_SIZE;
+        let rgb_table = crate::lut::bake_monotone_curve(
+            &[[0.0, 0.0], [0.25, 0.2], [0.75, 0.8], [1.0, 1.0]],
+            size,
+        )
+        .map_err(|error| error.message)?;
+        let luma_table =
+            crate::lut::bake_monotone_curve(&[[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]], size)
+                .map_err(|error| error.message)?;
+        let values: Vec<[f64; 4]> = rgb_table
+            .iter()
+            .zip(luma_table.iter())
+            .map(|(rgb, luma)| [*rgb, *rgb, *rgb, *luma])
+            .collect();
+        let curve = CurveLutV2::new(0, size, values).map_err(|error| error.to_string())?;
+        let mut hdr = HdrBuffer::new(2, 1);
+        hdr.rgba[0] = [0.25, 0.25, 0.25, 1.0];
+        hdr.rgba[1] = [0.0, 0.0, 0.0, 1.0];
+        let mut rgb_only = hdr.clone();
+        apply_curves_hdr(&mut rgb_only, &curve, false)?;
+        for value in rgb_only.rgba[0].iter().take(3) {
+            assert!((*value - 0.2).abs() < 1e-6);
+        }
+        apply_curves_hdr(&mut hdr, &curve, true)?;
+        // RGB 0.25 -> 0.2; luma curve (0.2) approx ~0.2..0.24; scaled rgb.
+        assert!(hdr.rgba[0][0] > 0.2 && hdr.rgba[0][0] < 0.5);
+        assert_eq!(hdr.rgba[1][0..3], [0.0, 0.0, 0.0]);
         Ok(())
     }
 }

@@ -15,8 +15,9 @@
 
 use crate::BackendError;
 use rastr_ir::post::{
-    HdrBuffer, apply_bloom_hdr, apply_display_post_op, apply_dof_hdr, apply_exposure,
-    apply_velocity_motion_blur_hdr, display_rgba_to_hdr, tonemap_hdr_to_srgb,
+    HdrBuffer, apply_bloom_hdr, apply_color_grade_hdr, apply_curves_hdr, apply_display_post_op,
+    apply_dof_hdr, apply_exposure, apply_lut3d_hdr, apply_velocity_motion_blur_hdr,
+    display_rgba_to_hdr, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
     BlendMode, CameraV2, DrawQuad3DV2, MAX_TARGET_DEPTH, MaskMode, MatteMode, OpV2, PixelFormat,
@@ -291,6 +292,53 @@ fn execute_frame_v2_inner(
                         });
                     };
                     apply_exposure(&mut state.hdr, *ev);
+                }
+                PostOpV2::ColorGrade {
+                    lift,
+                    gamma,
+                    gain,
+                    offset,
+                } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "color_grade requires an active shutter accumulation"
+                                .to_string(),
+                        });
+                    };
+                    apply_color_grade_hdr(&mut state.hdr, *lift, *gamma, *gain, *offset);
+                }
+                PostOpV2::Lut3D { lut_id, strength } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "lut3d requires an active shutter accumulation".to_string(),
+                        });
+                    };
+                    let lut = pool.lut3d(*lut_id).ok_or_else(|| BackendError::V2State {
+                        op_index,
+                        message: format!("lut3d references missing lut pool slot {lut_id}"),
+                    })?;
+                    apply_lut3d_hdr(&mut state.hdr, lut, *strength)
+                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                }
+                PostOpV2::Curves { lut_id, luma } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "curves requires an active shutter accumulation".to_string(),
+                        });
+                    };
+                    let curve = pool
+                        .curve_lut(*lut_id)
+                        .ok_or_else(|| BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "curves references missing curve lut pool slot {lut_id}"
+                            ),
+                        })?;
+                    apply_curves_hdr(&mut state.hdr, curve, *luma)
+                        .map_err(|message| BackendError::V2State { op_index, message })?;
                 }
                 PostOpV2::ToneMap { mode } => {
                     let Some(state) = accum.take() else {

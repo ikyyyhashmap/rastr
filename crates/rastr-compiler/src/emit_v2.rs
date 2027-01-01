@@ -11,8 +11,9 @@
 
 use rastr_ir::FrameHeader;
 use rastr_ir::v2::{
-    BlendMode as BlendModeV2, CameraV2, ColorSpace, DrawQuad3DV2, MaskMode as MaskModeV2,
-    MatteMode, OpV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
+    BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2, DrawQuad3DV2, Lut3DV2,
+    MaskMode as MaskModeV2, MatteMode, OpV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2,
+    TextureV2, ToneMapMode,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -56,6 +57,8 @@ pub struct V2SceneCompiler {
     assets: CompileAssets,
     pool: ResourcePoolV2,
     tex_by_hash: BTreeMap<[u8; 32], u32>,
+    lut3d_by_hash: BTreeMap<[u8; 32], u32>,
+    curve_by_hash: BTreeMap<[u8; 32], u32>,
     source_cache: BTreeMap<[u8; 32], CachedQuad>,
 }
 
@@ -73,6 +76,8 @@ impl V2SceneCompiler {
             assets,
             pool: ResourcePoolV2::new(),
             tex_by_hash: BTreeMap::new(),
+            lut3d_by_hash: BTreeMap::new(),
+            curve_by_hash: BTreeMap::new(),
             source_cache: BTreeMap::new(),
         })
     }
@@ -120,8 +125,11 @@ impl V2SceneCompiler {
             .map(|item| (item.element.id.as_str(), item))
             .collect();
 
-        let camera = self.scene.camera3d.as_ref();
-        let uses_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
+        let camera_owned = self.scene.camera3d.clone();
+        let camera = camera_owned.as_ref();
+        let has_linear_grade = self.scene.post_effects.iter().any(is_linear_hdr_grade);
+        let camera_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
+        let uses_physical = camera_physical || (camera.is_some() && has_linear_grade);
         let shutter_mode = camera
             .and_then(|camera| camera.shutter)
             .map_or(ShutterMode::Velocity, |shutter| shutter.mode);
@@ -143,7 +151,7 @@ impl V2SceneCompiler {
                 && camera.tone_map == ToneMap::None
                 && camera.lens.is_none()
                 && camera.bloom.is_none()
-        });
+        }) && !has_linear_grade;
         let velocity_shutter = camera
             .and_then(|camera| camera.shutter)
             .filter(|shutter| shutter.mode == ShutterMode::Velocity && shutter.samples > 1);
@@ -234,6 +242,18 @@ impl V2SceneCompiler {
                 local_max: built.local_max,
                 center_dim: dim,
             });
+        }
+
+        let linear_effects: Vec<EffectSpec> = self
+            .scene
+            .post_effects
+            .iter()
+            .filter(|effect| is_linear_hdr_grade(effect))
+            .cloned()
+            .collect();
+        let mut linear_grade_ops = Vec::with_capacity(linear_effects.len());
+        for effect in &linear_effects {
+            linear_grade_ops.push(OpV2::PostOp(self.map_global_post_effect(effect)?));
         }
 
         let mut ops = Vec::new();
@@ -467,8 +487,46 @@ impl V2SceneCompiler {
                     octaves: bloom.octaves,
                 }));
             }
+            ops.extend(linear_grade_ops.iter().cloned());
             ops.push(OpV2::PostOp(PostOpV2::ToneMap {
                 mode: map_tone_map(camera_optics.tone_map),
+            }));
+        } else if has_linear_grade {
+            ops.push(OpV2::BeginShutter {
+                samples: 1,
+                background: self.scene.background.0,
+            });
+            let frame_camera = resolve_camera_v2(&self.scene, frame_time)?;
+            ops.push(OpV2::SetCamera(frame_camera));
+            for ((meta, item), cached_quad) in self
+                .expanded
+                .iter()
+                .zip(simulated_center.iter())
+                .zip(cached.iter())
+            {
+                let Some(quad) = cached_quad else {
+                    continue;
+                };
+                let resolved = &item.element;
+                let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
+                    continue;
+                };
+                emit_draw_quad(
+                    &mut ops,
+                    meta,
+                    resolved,
+                    quad,
+                    world,
+                    &frame_camera,
+                    self.scene.height,
+                    defer_allowed,
+                    None,
+                )?;
+            }
+            ops.push(OpV2::EndShutterSample);
+            ops.extend(linear_grade_ops.iter().cloned());
+            ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+                mode: ToneMapMode::None,
             }));
         } else {
             ops.push(OpV2::Clear {
@@ -507,14 +565,163 @@ impl V2SceneCompiler {
         // optical chain and before global post effects.
         self.emit_particles(frame, &mut ops)?;
 
-        // Global post-processing stack.
+        // Global display post-processing stack (linear-HDR grading ops were
+        // emitted before ToneMap above).
         for effect in &self.scene.post_effects {
+            if is_linear_hdr_grade(effect) {
+                continue;
+            }
             ops.push(OpV2::PostOp(map_post_effect(effect)?));
         }
 
         let program = ProgramV2 { header, ops };
         program.validate_references(&self.pool)?;
         Ok(program)
+    }
+
+    fn intern_lut3d(&mut self, cube: &rastr_ir::CubeLut) -> Result<u32, CompileError> {
+        let candidate = Lut3DV2::new(
+            0,
+            cube.size,
+            cube.domain_min,
+            cube.domain_max,
+            cube.values.clone(),
+        )
+        .map_err(|error| CompileError::InvalidEffect {
+            id: "<post_effects>".to_string(),
+            message: format!("failed to intern lut3d resource: {error}"),
+        })?;
+        if let Some(existing) = self.lut3d_by_hash.get(&candidate.sha256) {
+            return Ok(*existing);
+        }
+        let id = u32::try_from(self.pool.luts.len()).map_err(|_| CompileError::InvalidEffect {
+            id: "<post_effects>".to_string(),
+            message: "IR v0.2 LUT pool exceeds u32 capacity".to_string(),
+        })?;
+        let lut = Lut3DV2::new(
+            id,
+            cube.size,
+            cube.domain_min,
+            cube.domain_max,
+            cube.values.clone(),
+        )
+        .map_err(|error| CompileError::InvalidEffect {
+            id: "<post_effects>".to_string(),
+            message: format!("failed to build lut3d resource: {error}"),
+        })?;
+        let hash = lut.sha256;
+        self.pool.luts.push(lut);
+        self.lut3d_by_hash.insert(hash, id);
+        Ok(id)
+    }
+
+    fn intern_curve_lut(
+        &mut self,
+        rgb: &[[f64; 2]],
+        luma: &[[f64; 2]],
+    ) -> Result<u32, CompileError> {
+        let size = rastr_ir::lut::CURVE_LUT_SIZE;
+        let identity: Vec<f64> = (0..size)
+            .map(|sample| f64::from(sample) / f64::from(size - 1))
+            .collect();
+        let rgb_table = if rgb.is_empty() {
+            identity.clone()
+        } else {
+            rastr_ir::bake_monotone_curve(rgb, size).map_err(|error| {
+                CompileError::InvalidEffect {
+                    id: "<post_effects>".to_string(),
+                    message: format!("failed to bake curves rgb: {}", error.message),
+                }
+            })?
+        };
+        let luma_table = if luma.is_empty() {
+            identity
+        } else {
+            rastr_ir::bake_monotone_curve(luma, size).map_err(|error| {
+                CompileError::InvalidEffect {
+                    id: "<post_effects>".to_string(),
+                    message: format!("failed to bake curves luma: {}", error.message),
+                }
+            })?
+        };
+        let values: Vec<[f64; 4]> = rgb_table
+            .iter()
+            .zip(luma_table.iter())
+            .map(|(value, luma_value)| [*value, *value, *value, *luma_value])
+            .collect();
+        let candidate = CurveLutV2::new(0, size, values.clone()).map_err(|error| {
+            CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: format!("failed to intern curve LUT resource: {error}"),
+            }
+        })?;
+        if let Some(existing) = self.curve_by_hash.get(&candidate.sha256) {
+            return Ok(*existing);
+        }
+        let id =
+            u32::try_from(self.pool.curves.len()).map_err(|_| CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: "IR v0.2 curve LUT pool exceeds u32 capacity".to_string(),
+            })?;
+        let curve =
+            CurveLutV2::new(id, size, values).map_err(|error| CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: format!("failed to build curve LUT resource: {error}"),
+            })?;
+        let hash = curve.sha256;
+        self.pool.curves.push(curve);
+        self.curve_by_hash.insert(hash, id);
+        Ok(id)
+    }
+
+    fn map_global_post_effect(&mut self, effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
+        match effect {
+            EffectSpec::PrimaryGrade {
+                lift,
+                gamma,
+                gain,
+                offset,
+            } => Ok(PostOpV2::ColorGrade {
+                lift: *lift,
+                gamma: *gamma,
+                gain: *gain,
+                offset: *offset,
+            }),
+            EffectSpec::Lut3D { path, strength } => {
+                let full_path = self.scene.base_dir.join(path);
+                let text = std::fs::read_to_string(&full_path).map_err(|error| {
+                    CompileError::InvalidEffect {
+                        id: "<post_effects>".to_string(),
+                        message: format!(
+                            "failed to read lut3d `.cube` file `{}`: {error}",
+                            full_path.display()
+                        ),
+                    }
+                })?;
+                let cube =
+                    rastr_ir::parse_cube(&text).map_err(|error| CompileError::InvalidEffect {
+                        id: "<post_effects>".to_string(),
+                        message: format!(
+                            "invalid `.cube` LUT `{}`: {}",
+                            full_path.display(),
+                            error.message
+                        ),
+                    })?;
+                let lut_id = self.intern_lut3d(&cube)?;
+                Ok(PostOpV2::Lut3D {
+                    lut_id,
+                    strength: *strength,
+                })
+            }
+            EffectSpec::Curves { rgb, luma } => {
+                let lut_id = self.intern_curve_lut(rgb, luma)?;
+                Ok(PostOpV2::Curves {
+                    lut_id,
+                    luma: !luma.is_empty(),
+                })
+            }
+            other => map_post_effect(other),
+        }
     }
 
     fn emit_particles(&mut self, frame: u64, ops: &mut Vec<OpV2>) -> Result<(), CompileError> {
@@ -1088,6 +1295,13 @@ fn is_deferred_effect(effect: &EffectSpec) -> bool {
     )
 }
 
+fn is_linear_hdr_grade(effect: &EffectSpec) -> bool {
+    matches!(
+        effect,
+        EffectSpec::PrimaryGrade { .. } | EffectSpec::Lut3D { .. } | EffectSpec::Curves { .. }
+    )
+}
+
 fn deferred_effects(meta: &ExpandedElement, defer_allowed: bool) -> Option<Vec<&EffectSpec>> {
     if !defer_allowed {
         return None;
@@ -1428,6 +1642,12 @@ fn map_post_effect(effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
             amount: *amount,
             radius: *radius,
             threshold: *threshold,
+        }),
+        EffectSpec::PrimaryGrade { .. }
+        | EffectSpec::Lut3D { .. }
+        | EffectSpec::Curves { .. } => Err(CompileError::InvalidEffect {
+            id: "<post_effects>".to_string(),
+            message: "linear-light grading effects are only supported as global post_effects in the v0.2 linear-HDR pipeline".to_string(),
         }),
         other => Err(CompileError::InvalidEffect {
             id: "<post_effects>".to_string(),
@@ -2382,6 +2602,256 @@ elements:
                 && static_spread[2] <= static_spread[1]
                 && static_spread[3] <= static_spread[2],
             "stationary card must lose peak sharpness as focus diverges: {static_spread:?}"
+        );
+        Ok(())
+    }
+
+    fn grading_temp_dir(name: &str) -> Result<std::path::PathBuf, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "rastr-emit-v2-grading-{}-{name}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn write_cube_file(
+        dir: &std::path::Path,
+        name: &str,
+        warm: bool,
+    ) -> Result<(), std::io::Error> {
+        let mut text = String::from("TITLE \"test\"\nLUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    let r_f = r as f64;
+                    let g_f = g as f64;
+                    let b_f = b as f64;
+                    if warm {
+                        text.push_str(&format!(
+                            "{:.6} {:.6} {:.6}\n",
+                            (r_f * 1.2 + 0.05).min(1.0),
+                            g_f,
+                            (b_f * 0.8).max(0.0)
+                        ));
+                    } else {
+                        text.push_str(&format!("{r_f:.6} {g_f:.6} {b_f:.6}\n"));
+                    }
+                }
+            }
+        }
+        std::fs::write(dir.join(name), text)
+    }
+
+    #[test]
+    fn primary_grade_lut3d_and_curves_emit_linear_hdr_ops_and_pool_resources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = grading_temp_dir("emit")?;
+        write_cube_file(&dir, "warm.cube", true)?;
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 1, background: "#204060"}
+elements:
+  - id: card
+    range: [0, 1]
+    pos: [12, 12]
+    dim: [40, 40]
+    fill: "#d08040"
+post_effects:
+  - type: primary_grade
+    lift: [0.02, 0.01, 0.0]
+    gamma: [0.95, 1.0, 1.05]
+    gain: [1.1, 1.0, 0.9]
+    offset: [0.0, 0.01, -0.01]
+  - type: lut3d
+    path: warm.cube
+    strength: 0.8
+  - type: curves
+    rgb: [[0.0, 0.0], [0.25, 0.22], [0.75, 0.82], [1.0, 1.0]]
+    luma: [[0.0, 0.0], [0.5, 0.52], [1.0, 1.0]]
+"##;
+        let scene = crate::lower::compile_scene_with_base_dir(yaml, &dir)?;
+        let (program, pool) = compile_frame_to_v2(&scene, 0)?;
+        program.validate_with_pool(&pool)?;
+        assert_eq!(pool.luts.len(), 1);
+        assert_eq!(pool.curves.len(), 1);
+        assert_eq!(pool.luts[0].sha256.len(), 32);
+
+        let index_of = |predicate: &dyn Fn(&OpV2) -> bool, name: &str| -> Result<usize, String> {
+            program
+                .ops
+                .iter()
+                .position(predicate)
+                .ok_or_else(|| format!("missing {name} op"))
+        };
+        let begin = index_of(
+            &|op| matches!(op, OpV2::BeginShutter { .. }),
+            "begin_shutter",
+        )?;
+        let end = index_of(
+            &|op| matches!(op, OpV2::EndShutterSample),
+            "end_shutter_sample",
+        )?;
+        let grade = index_of(
+            &|op| matches!(op, OpV2::PostOp(PostOpV2::ColorGrade { .. })),
+            "color_grade",
+        )?;
+        let lut = index_of(
+            &|op| matches!(op, OpV2::PostOp(PostOpV2::Lut3D { .. })),
+            "lut3d",
+        )?;
+        let curves = index_of(
+            &|op| matches!(op, OpV2::PostOp(PostOpV2::Curves { .. })),
+            "curves",
+        )?;
+        let tone = index_of(
+            &|op| matches!(op, OpV2::PostOp(PostOpV2::ToneMap { .. })),
+            "tone_map",
+        )?;
+        assert!(begin < end && end < grade && grade < lut && lut < curves && curves < tone);
+
+        let first = execute_frame_v2(&program, &pool)?;
+        let second = execute_frame_v2(&program, &pool)?;
+        assert_eq!(first, second, "graded frame must be deterministic");
+
+        // Identical LUT effects in the same scene are deduplicated by SHA-256.
+        let dedup_yaml = yaml.replace(
+            "  - type: curves",
+            "  - type: lut3d\n    path: warm.cube\n  - type: curves",
+        );
+        let scene = crate::lower::compile_scene_with_base_dir(&dedup_yaml, &dir)?;
+        let (_, pool) = compile_frame_to_v2(&scene, 0)?;
+        assert_eq!(
+            pool.luts.len(),
+            1,
+            "identical .cube LUT content must deduplicate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn grading_yaml_validation_and_cube_errors_fail_loudly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "canvas: {width: 16, height: 16, fps: 30/1, frames: 1, background: \"#000000\"}\nelements:\n  - id: box\n    range: [0, 1]\n    pos: [2, 2]\n    dim: [8, 8]\n    fill: \"#ffffff\"\n";
+        let invalid_cases = [
+            "post_effects:\n  - type: primary_grade\n    gain: -0.1\n",
+            "post_effects:\n  - type: primary_grade\n    gamma: 0\n",
+            "post_effects:\n  - type: primary_grade\n    lift: .nan\n",
+            "post_effects:\n  - type: primary_grade\n    bogus: 1\n",
+            "post_effects:\n  - type: curves\n    rgb: [[0.5, 0.1], [0.25, 0.2]]\n",
+            "post_effects:\n  - type: curves\n    rgb: [[0.0, 0.1]]\n",
+            "post_effects:\n  - type: curves\n",
+            "post_effects:\n  - type: curves\n    luma: [[0.0, -0.1], [1.0, 1.0]]\n",
+            "post_effects:\n  - type: lut3d\n    path: foo.cube\n    strength: 1.5\n",
+            "post_effects:\n  - type: lut3d\n    path: foo.cube\n    extra: 1\n",
+            "post_effects:\n  - type: lut3d\n    strength: 1.0\n",
+        ];
+        for (index, suffix) in invalid_cases.iter().enumerate() {
+            let yaml = format!("{base}{suffix}");
+            let result = compile_scene(&yaml);
+            assert!(
+                result.is_err(),
+                "invalid grading case {index} must fail loudly"
+            );
+        }
+        let element_effect_yaml = "canvas: {width: 16, height: 16, fps: 30/1, frames: 1, background: \"#000000\"}\nelements:\n  - id: box\n    range: [0, 1]\n    pos: [2, 2]\n    dim: [8, 8]\n    fill: \"#ffffff\"\n    effects:\n      - type: primary_grade\n        gain: [1, 1, 1]\n";
+        assert!(
+            compile_scene(element_effect_yaml).is_err(),
+            "linear-HDR grading effects must be rejected in per-element effects"
+        );
+
+        let dir = grading_temp_dir("errors")?;
+        std::fs::write(dir.join("bad.cube"), "LUT_3D_SIZE 2\n0 0 0\n")?;
+        let yaml = format!("{base}post_effects:\n  - type: lut3d\n    path: bad.cube\n");
+        let scene = crate::lower::compile_scene_with_base_dir(&yaml, &dir)?;
+        let result = compile_frame_to_v2(&scene, 0);
+        assert!(result.is_err(), "malformed .cube LUT must fail loudly");
+        let missing = yaml.replace("bad.cube", "missing.cube");
+        let scene = crate::lower::compile_scene_with_base_dir(&missing, &dir)?;
+        assert!(
+            compile_frame_to_v2(&scene, 0).is_err(),
+            "missing .cube LUT must fail loudly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_summary_reports_linear_grading_math() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = grading_temp_dir("plan")?;
+        write_cube_file(&dir, "warm.cube", true)?;
+        let yaml = r##"
+canvas: {width: 16, height: 16, fps: 30/1, frames: 1, background: "#000000"}
+elements:
+  - id: box
+    range: [0, 1]
+    pos: [2, 2]
+    dim: [8, 8]
+    fill: "#ffffff"
+post_effects:
+  - type: primary_grade
+    lift: [0.01, 0.02, 0.03]
+    gamma: [0.9, 1.0, 1.1]
+    gain: [1.05, 1.0, 0.95]
+    offset: [0.0, 0.0, 0.0]
+  - type: lut3d
+    path: warm.cube
+    strength: 0.5
+  - type: curves
+    rgb: [[0.0, 0.0], [1.0, 1.0]]
+"##;
+        let scene = crate::lower::compile_scene_with_base_dir(yaml, &dir)?;
+        let plan = crate::lower::plan_summary(&scene);
+        assert!(plan.contains("post_effect primary_grade linear"), "{plan}");
+        assert!(plan.contains("out=pow(v,1/gamma)*gain+offset"), "{plan}");
+        assert!(
+            plan.contains("post_effect lut3d linear path \"warm.cube\" strength 0.5"),
+            "{plan}"
+        );
+        assert!(plan.contains("post_effect curves linear"), "{plan}");
+        assert!(
+            plan.contains("spline=monotone_cubic samples=1024"),
+            "{plan}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn color_grade_alias_parses_linear_wheels_and_rejects_mixed_legacy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 8, height: 8, fps: 30/1, frames: 1, background: "#000000"}
+elements: []
+post_effects:
+  - type: color_grade
+    lift: [0.01, 0.02, 0.03]
+    gamma: [0.9, 1.0, 1.1]
+    gain: [1.05, 1.0, 0.95]
+    offset: [0.0, 0.0, 0.0]
+"##;
+        let scene = compile_scene(yaml)?;
+        match scene.post_effects.first() {
+            Some(EffectSpec::PrimaryGrade {
+                lift,
+                gamma,
+                gain,
+                offset,
+            }) => {
+                assert_eq!(*lift, [0.01, 0.02, 0.03]);
+                assert_eq!(*gamma, [0.9, 1.0, 1.1]);
+                assert_eq!(*gain, [1.05, 1.0, 0.95]);
+                assert_eq!(*offset, [0.0, 0.0, 0.0]);
+            }
+            other => return Err(format!("expected PrimaryGrade, got {other:?}").into()),
+        }
+        let mixed = yaml.replace("lift:", "brightness: 0.1\n    lift:");
+        assert!(
+            compile_scene(&mixed).is_err(),
+            "mixing legacy brightness with linear wheels must fail loudly"
         );
         Ok(())
     }

@@ -888,6 +888,8 @@ version = "0.1.0"
 dependencies = [
  "pollster",
  "rastr-ir",
+ "serde",
+ "serde_json",
  "thiserror",
  "wgpu",
 ]
@@ -949,6 +951,7 @@ version = "0.0.0"
 dependencies = [
  "rastr-audio",
  "rastr-backend",
+ "rastr-cache",
  "rastr-compiler",
  "rastr-ir",
  "serde_yaml_ng",

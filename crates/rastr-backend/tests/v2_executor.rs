@@ -497,3 +497,164 @@ fn velocity_motion_blur_blurs_symmetrically_along_motion_axis_proportional_to_an
     );
     Ok(())
 }
+
+#[test]
+fn color_grade_lut3d_and_curves_execute_in_linear_hdr_on_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{CurveLutV2, Lut3DV2};
+
+    // Build a 4x4 source texture spanning the tonal range.
+    let tex = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::Srgb,
+        (0..16)
+            .flat_map(|index| {
+                let x = (index % 4) as u8;
+                let y = (index / 4) as u8;
+                [x * 85, y * 85, 128, 255]
+            })
+            .collect(),
+    )?;
+    let identity_values: Vec<[f64; 3]> = (0..8)
+        .map(|index| {
+            let r = (index % 2) as f64;
+            let g = ((index / 2) % 2) as f64;
+            let b = (index / 4) as f64;
+            [r, g, b]
+        })
+        .collect();
+    let identity = Lut3DV2::new(0, 2, [0.0; 3], [1.0; 3], identity_values)?;
+    let warm_values: Vec<[f64; 3]> = identity
+        .values
+        .iter()
+        .map(|value| [value[0] * 1.2, value[1], value[2] * 0.8])
+        .collect();
+    let warm = Lut3DV2::new(1, 2, [0.0; 3], [1.0; 3], warm_values)?;
+    let size = rastr_ir::lut::CURVE_LUT_SIZE;
+    let rgb_table = rastr_ir::bake_monotone_curve(&[[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]], size)
+        .map_err(|error| error.message)?;
+    let luma_table = rastr_ir::bake_monotone_curve(&[[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]], size)
+        .map_err(|error| error.message)?;
+    let curve_values: Vec<[f64; 4]> = rgb_table
+        .iter()
+        .zip(luma_table.iter())
+        .map(|(rgb, luma)| [*rgb, *rgb, *rgb, *luma])
+        .collect();
+    let curve = CurveLutV2::new(0, size, curve_values)?;
+    let pool = ResourcePoolV2 {
+        textures: vec![tex],
+        luts: vec![identity.clone(), warm.clone()],
+        curves: vec![curve],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 10.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let base_ops = |grade: Vec<PostOpV2>| -> Vec<OpV2> {
+        let mut ops = vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [30, 40, 50],
+            },
+            OpV2::SetCamera(camera),
+            OpV2::DrawQuad3D(DrawQuad3DV2 {
+                corners: [
+                    [-8.0, 8.0, 0.0],
+                    [8.0, 8.0, 0.0],
+                    [8.0, -8.0, 0.0],
+                    [-8.0, -8.0, 0.0],
+                ],
+                texture: Some(0),
+                tint: [255, 255, 255, 255],
+                opacity: 255,
+                blend: BlendMode::SrcOver,
+                mask: None,
+                mask_mode: MaskMode::Alpha,
+                depth_test: true,
+            }),
+            OpV2::EndShutterSample,
+        ];
+        ops.extend(grade.into_iter().map(OpV2::PostOp));
+        ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+            mode: ToneMapMode::None,
+        }));
+        ops
+    };
+    let identity_program = ProgramV2 {
+        header: header(32, 32),
+        ops: base_ops(vec![PostOpV2::Lut3D {
+            lut_id: 0,
+            strength: 1.0,
+        }]),
+    };
+    let plain_program = ProgramV2 {
+        header: header(32, 32),
+        ops: base_ops(vec![]),
+    };
+    let identity_rgba = execute_frame_v2(&identity_program, &pool)?;
+    let plain_rgba = execute_frame_v2(&plain_program, &pool)?;
+    let identity_mae = identity_rgba
+        .iter()
+        .zip(plain_rgba.iter())
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum::<f64>()
+        / identity_rgba.len() as f64;
+    assert!(
+        identity_mae <= 1.0,
+        "identity .cube LUT must match the ungraded frame, MAE={identity_mae}"
+    );
+
+    let graded_program = ProgramV2 {
+        header: header(32, 32),
+        ops: base_ops(vec![
+            PostOpV2::ColorGrade {
+                lift: [0.02, 0.01, 0.0],
+                gamma: [0.95, 1.0, 1.05],
+                gain: [1.1, 1.0, 0.9],
+                offset: [0.0, 0.01, -0.01],
+            },
+            PostOpV2::Lut3D {
+                lut_id: 1,
+                strength: 0.8,
+            },
+            PostOpV2::Curves {
+                lut_id: 0,
+                luma: true,
+            },
+        ]),
+    };
+    let first = execute_frame_v2(&graded_program, &pool)?;
+    let second = execute_frame_v2(&graded_program, &pool)?;
+    assert_eq!(first, second, "linear grading must be deterministic");
+    assert_ne!(first, plain_rgba, "grading must alter the frame");
+    Ok(())
+}
+
+#[test]
+fn linear_grading_post_ops_require_shutter_accumulation() {
+    let program = ProgramV2 {
+        header: header(8, 8),
+        ops: vec![
+            OpV2::Clear { rgb: [10, 20, 30] },
+            OpV2::PostOp(PostOpV2::ColorGrade {
+                lift: [0.0; 3],
+                gamma: [1.0; 3],
+                gain: [1.1; 3],
+                offset: [0.0; 3],
+            }),
+        ],
+    };
+    let result = execute_frame_v2(&program, &ResourcePoolV2::default());
+    assert!(matches!(
+        result,
+        Err(BackendError::V2State { op_index: 1, .. })
+    ));
+}
