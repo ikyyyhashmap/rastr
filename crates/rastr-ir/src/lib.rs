@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod binary;
+pub mod post;
 pub mod seq;
+pub mod seq_v2;
 pub mod text;
 pub mod v2;
 
@@ -25,6 +27,9 @@ pub use binary::{decode_rbc, encode_rbc};
 pub use seq::{
     RseqWriter, SequenceContainer, SequenceWriteStats, decode_rseq, encode_rseq, read_rseq_file,
     write_rseq_streaming,
+};
+pub use seq_v2::{
+    RSEQ_V2_MAGIC, RSEQ_V2_VERSION, SequenceContainerV2, decode_rseq_v2, encode_rseq_v2,
 };
 pub use text::{asm, disasm};
 

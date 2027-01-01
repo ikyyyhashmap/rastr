@@ -48,6 +48,12 @@ pub const OPCODE_V2_COMPOSITE_TARGET: u8 = 0x07;
 pub const OPCODE_V2_PUSH_TARGET: u8 = 0x08;
 /// Opcode tag for [`OpV2::PopTarget`].
 pub const OPCODE_V2_POP_TARGET: u8 = 0x09;
+/// Opcode tag for [`OpV2::PostOp`].
+pub const OPCODE_V2_POST_OP: u8 = 0x0A;
+/// Opcode tag for [`OpV2::BeginShutter`].
+pub const OPCODE_V2_BEGIN_SHUTTER: u8 = 0x0B;
+/// Opcode tag for [`OpV2::EndShutterSample`].
+pub const OPCODE_V2_END_SHUTTER_SAMPLE: u8 = 0x0C;
 
 const MIN_OP_LEN: usize = 1;
 
@@ -68,6 +74,10 @@ pub enum BlendMode {
     SrcOut,
     /// Porter-Duff destination-in.
     DstIn,
+    /// Absolute difference `|src - dst|`.
+    Difference,
+    /// Additive blend `min(1, src + dst)`.
+    Add,
 }
 
 impl BlendMode {
@@ -82,6 +92,8 @@ impl BlendMode {
             Self::SrcIn => 4,
             Self::SrcOut => 5,
             Self::DstIn => 6,
+            Self::Difference => 7,
+            Self::Add => 8,
         }
     }
 
@@ -96,6 +108,8 @@ impl BlendMode {
             4 => Some(Self::SrcIn),
             5 => Some(Self::SrcOut),
             6 => Some(Self::DstIn),
+            7 => Some(Self::Difference),
+            8 => Some(Self::Add),
             _ => None,
         }
     }
@@ -111,6 +125,8 @@ impl BlendMode {
             Self::SrcIn => "src_in",
             Self::SrcOut => "src_out",
             Self::DstIn => "dst_in",
+            Self::Difference => "difference",
+            Self::Add => "add",
         }
     }
 
@@ -125,6 +141,8 @@ impl BlendMode {
             "src_in" => Some(Self::SrcIn),
             "src_out" => Some(Self::SrcOut),
             "dst_in" => Some(Self::DstIn),
+            "difference" => Some(Self::Difference),
+            "add" => Some(Self::Add),
             _ => None,
         }
     }
@@ -137,6 +155,10 @@ pub enum MaskMode {
     Alpha,
     /// Use the mask texture's luminance.
     Luminance,
+    /// Use one minus the mask texture's alpha channel.
+    AlphaInverted,
+    /// Use one minus the mask texture's luminance.
+    LuminanceInverted,
 }
 
 impl MaskMode {
@@ -146,6 +168,8 @@ impl MaskMode {
         match self {
             Self::Alpha => 0,
             Self::Luminance => 1,
+            Self::AlphaInverted => 2,
+            Self::LuminanceInverted => 3,
         }
     }
 
@@ -155,6 +179,8 @@ impl MaskMode {
         match value {
             0 => Some(Self::Alpha),
             1 => Some(Self::Luminance),
+            2 => Some(Self::AlphaInverted),
+            3 => Some(Self::LuminanceInverted),
             _ => None,
         }
     }
@@ -165,6 +191,8 @@ impl MaskMode {
         match self {
             Self::Alpha => "alpha",
             Self::Luminance => "luminance",
+            Self::AlphaInverted => "alpha_inverted",
+            Self::LuminanceInverted => "luminance_inverted",
         }
     }
 
@@ -173,7 +201,9 @@ impl MaskMode {
     pub fn parse_token(token: &str) -> Option<Self> {
         match token {
             "alpha" => Some(Self::Alpha),
-            "luminance" => Some(Self::Luminance),
+            "luminance" | "luma" => Some(Self::Luminance),
+            "alpha_inverted" => Some(Self::AlphaInverted),
+            "luminance_inverted" | "luma_inverted" => Some(Self::LuminanceInverted),
             _ => None,
         }
     }
@@ -396,6 +426,181 @@ impl CameraV2 {
     }
 }
 
+/// Tone-mapping curve used by [`PostOpV2::ToneMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneMapMode {
+    /// No filmic curve (clamp linear then encode sRGB).
+    None,
+    /// Extended Reinhard `x / (1 + x)`.
+    Reinhard,
+    /// ACES Filmic fitted curve.
+    AcesFilmic,
+    /// AgX log-encoded curve.
+    Agx,
+}
+
+impl ToneMapMode {
+    /// Encodes the tone map as its canonical byte value.
+    #[must_use]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Reinhard => 1,
+            Self::AcesFilmic => 2,
+            Self::Agx => 3,
+        }
+    }
+
+    /// Decodes a canonical byte value into a tone-map mode.
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Reinhard),
+            2 => Some(Self::AcesFilmic),
+            3 => Some(Self::Agx),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `.rir` token.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Reinhard => "reinhard",
+            Self::AcesFilmic => "aces_filmic",
+            Self::Agx => "agx",
+        }
+    }
+
+    /// Parses a canonical `.rir` token.
+    #[must_use]
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token {
+            "none" => Some(Self::None),
+            "reinhard" => Some(Self::Reinhard),
+            "aces_filmic" => Some(Self::AcesFilmic),
+            "agx" => Some(Self::Agx),
+            _ => None,
+        }
+    }
+}
+
+/// A GPU-friendly post-processing operation in the v0.2 instruction stream.
+///
+/// `Dof`, `Bloom`, `Exposure`, and `ToneMap` operate on the linear-HDR
+/// shutter accumulation buffer created by [`OpV2::BeginShutter`] and
+/// [`OpV2::EndShutterSample`]; `ToneMap` resolves the accumulation buffer to
+/// the display canvas. All remaining operations operate in place on the
+/// active display canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PostOpV2 {
+    /// Mix `amount` of the inverted channel value.
+    Invert {
+        /// Invert mix `0..=1`.
+        amount: f64,
+    },
+    /// Separable Gaussian blur (premultiplied RGBA, clamped edges).
+    GaussianBlur {
+        /// Blur radius (sigma = radius / 2).
+        radius: f64,
+    },
+    /// Threshold bright pass blurred and added back to the canvas.
+    Glow {
+        /// Luminance threshold `0..=1`.
+        threshold: f64,
+        /// Threshold softness `0..=1`.
+        softness: f64,
+        /// Blur radius in pixels.
+        radius: f64,
+        /// Additive intensity.
+        intensity: f64,
+        /// Optional RGB tint (`None` preserves source hue).
+        tint: Option<[u8; 3]>,
+    },
+    /// Deterministic haze/flare glow with optional mirrored reflection.
+    HazeFlare {
+        /// Overall strength.
+        strength: f64,
+        /// Mirror bright pass across the horizontal axis.
+        reflection: bool,
+        /// Reflection red tint.
+        tint_r: f64,
+        /// Reflection green tint.
+        tint_g: f64,
+        /// Reflection blue tint.
+        tint_b: f64,
+        /// Edge spill admission `0..=1`.
+        spillage: f64,
+        /// Softness `0..=1`.
+        softness: f64,
+        /// Normalized horizontal reach `0..=2`.
+        reach: f64,
+        /// Log2 direct exposure.
+        exposure: f64,
+        /// Log2 reflection exposure.
+        reflection_exposure: f64,
+    },
+    /// Hue rotation, saturation multiplier, and lightness shift.
+    HueSaturation {
+        /// Hue rotation in degrees.
+        hue: f64,
+        /// Saturation multiplier.
+        saturation: f64,
+        /// Lightness shift in `[-1, 1]`.
+        lightness: f64,
+    },
+    /// 4-neighbor Laplacian sharpening.
+    Sharpen {
+        /// Sharpen strength `0..=100`.
+        amount: f64,
+    },
+    /// Gaussian unsharp mask.
+    UnsharpMask {
+        /// Strength `0..=500`.
+        amount: f64,
+        /// Gaussian radius.
+        radius: f64,
+        /// Difference threshold `0..=1`.
+        threshold: f64,
+    },
+    /// Linear-HDR depth of field gather on the shutter accumulation buffer.
+    Dof {
+        /// Focal length in millimetres.
+        focal_length_mm: f64,
+        /// Sensor width in millimetres.
+        sensor_width_mm: f64,
+        /// Aperture f-stop.
+        f_stop: f64,
+        /// Maximum circle-of-confusion radius in pixels.
+        max_coc_px: f64,
+        /// Manual focus distance in world units (`None` = center autofocus).
+        focus_distance: Option<f64>,
+    },
+    /// Linear-HDR optical bloom on the shutter accumulation buffer.
+    Bloom {
+        /// Luminance threshold `0..=1`.
+        threshold: f64,
+        /// Soft knee `0..=1`.
+        soft_knee: f64,
+        /// Bloom intensity.
+        intensity: f64,
+        /// Pyramid octave count.
+        octaves: u32,
+    },
+    /// Linear-HDR exposure multiplier (`2^ev`).
+    Exposure {
+        /// Exposure value in stops.
+        ev: f64,
+    },
+    /// Tone-map the linear-HDR accumulation buffer into display sRGB.
+    ToneMap {
+        /// Tone-mapping curve.
+        mode: ToneMapMode,
+    },
+}
+
 /// A perspective-projected textured or solid quad in world space.
 ///
 /// Corners are ordered `TL, TR, BR, BL` (top-left, top-right, bottom-right,
@@ -417,6 +622,9 @@ pub struct DrawQuad3DV2 {
     pub mask: Option<u32>,
     /// How the mask texture modulates the source alpha.
     pub mask_mode: MaskMode,
+    /// When true, participate in the shared Z-buffer. When false, the quad
+    /// composites strictly in painter's order without depth test or depth write.
+    pub depth_test: bool,
 }
 
 /// A single undrawn instruction in a v0.2 frame program.
@@ -481,6 +689,20 @@ pub enum OpV2 {
     PushTarget,
     /// Pops the active render target and restores the previous one.
     PopTarget,
+    /// Applies a post-processing operation to the active display canvas or
+    /// linear-HDR accumulation buffer.
+    PostOp(PostOpV2),
+    /// Begins temporal shutter accumulation with `samples` sub-frame passes
+    /// over the given opaque background color.
+    BeginShutter {
+        /// Total sub-frame sample count (`>= 1`).
+        samples: u32,
+        /// Opaque background color composited behind each sample.
+        background: [u8; 3],
+    },
+    /// Finalizes one shutter sub-frame sample into the linear-HDR
+    /// accumulation buffer and clears the sample canvas for the next pass.
+    EndShutterSample,
 }
 
 /// A validated, self-contained v0.2 frame program.
@@ -539,15 +761,44 @@ impl ProgramV2 {
                     validate_quad(op_index, quad)?;
                 }
                 OpV2::CompositeTarget { .. } | OpV2::PushTarget | OpV2::PopTarget => {}
+                OpV2::PostOp(post_op) => {
+                    validate_post_op(op_index, post_op)?;
+                }
+                OpV2::BeginShutter { samples, .. } => {
+                    if *samples == 0 {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: "begin_shutter samples must be >= 1".to_string(),
+                        });
+                    }
+                }
+                OpV2::EndShutterSample => {}
             }
         }
         Ok(())
     }
 
     /// Validates the program and all referenced resource pool slots.
+    ///
+    /// This strict entry point also re-validates every texture content hash via
+    /// [`ResourcePoolV2::validate`]. Callers that already validated a shared pool
+    /// once (for example streaming compilers or sequence decoders) may use
+    /// [`ProgramV2::validate_references`] to avoid re-hashing every texture on
+    /// every frame.
     pub fn validate_with_pool(&self, pool: &ResourcePoolV2) -> Result<(), IrError> {
-        self.validate()?;
+        self.validate_references(pool)?;
         pool.validate()?;
+        Ok(())
+    }
+
+    /// Validates the program structure and that every referenced texture or
+    /// mask slot exists in `pool`, without re-validating pool texture hashes.
+    ///
+    /// Callers are responsible for having validated the pool itself (all
+    /// [`TextureV2::new`] constructions are self-validating, and sequence
+    /// decoders call [`ResourcePoolV2::validate`] once after decoding).
+    pub fn validate_references(&self, pool: &ResourcePoolV2) -> Result<(), IrError> {
+        self.validate()?;
         for (op_index, op) in self.ops.iter().enumerate() {
             if let OpV2::DrawQuad3D(quad) = op {
                 if let Some(texture_id) = quad.texture {
@@ -693,6 +944,333 @@ fn validate_quad(op_index: usize, quad: &DrawQuad3DV2) -> Result<(), IrError> {
         }
     }
     Ok(())
+}
+
+fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> {
+    let values: Vec<f64> = match post_op {
+        PostOpV2::Invert { amount } => vec![*amount],
+        PostOpV2::GaussianBlur { radius } => vec![*radius],
+        PostOpV2::Glow {
+            threshold,
+            softness,
+            radius,
+            intensity,
+            ..
+        } => vec![*threshold, *softness, *radius, *intensity],
+        PostOpV2::HazeFlare {
+            strength,
+            tint_r,
+            tint_g,
+            tint_b,
+            spillage,
+            softness,
+            reach,
+            exposure,
+            reflection_exposure,
+            ..
+        } => vec![
+            *strength,
+            *tint_r,
+            *tint_g,
+            *tint_b,
+            *spillage,
+            *softness,
+            *reach,
+            *exposure,
+            *reflection_exposure,
+        ],
+        PostOpV2::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+        } => vec![*hue, *saturation, *lightness],
+        PostOpV2::Sharpen { amount } => vec![*amount],
+        PostOpV2::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => vec![*amount, *radius, *threshold],
+        PostOpV2::Dof {
+            focal_length_mm,
+            sensor_width_mm,
+            f_stop,
+            max_coc_px,
+            focus_distance,
+        } => {
+            let mut values = vec![*focal_length_mm, *sensor_width_mm, *f_stop, *max_coc_px];
+            if let Some(focus) = focus_distance {
+                values.push(*focus);
+            }
+            values
+        }
+        PostOpV2::Bloom {
+            threshold,
+            soft_knee,
+            intensity,
+            ..
+        } => vec![*threshold, *soft_knee, *intensity],
+        PostOpV2::Exposure { ev } => vec![*ev],
+        PostOpV2::ToneMap { .. } => Vec::new(),
+    };
+    for value in values {
+        if !value.is_finite() {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: "post-op parameter must be finite".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
+    match post_op {
+        PostOpV2::Invert { amount } => {
+            out.push(0);
+            write_f64(out, *amount);
+        }
+        PostOpV2::GaussianBlur { radius } => {
+            out.push(1);
+            write_f64(out, *radius);
+        }
+        PostOpV2::Glow {
+            threshold,
+            softness,
+            radius,
+            intensity,
+            tint,
+        } => {
+            out.push(2);
+            write_f64(out, *threshold);
+            write_f64(out, *softness);
+            write_f64(out, *radius);
+            write_f64(out, *intensity);
+            match tint {
+                Some(rgb) => {
+                    out.push(1);
+                    out.extend_from_slice(rgb);
+                }
+                None => out.push(0),
+            }
+        }
+        PostOpV2::HazeFlare {
+            strength,
+            reflection,
+            tint_r,
+            tint_g,
+            tint_b,
+            spillage,
+            softness,
+            reach,
+            exposure,
+            reflection_exposure,
+        } => {
+            out.push(3);
+            write_f64(out, *strength);
+            out.push(u8::from(*reflection));
+            for value in [
+                *tint_r,
+                *tint_g,
+                *tint_b,
+                *spillage,
+                *softness,
+                *reach,
+                *exposure,
+                *reflection_exposure,
+            ] {
+                write_f64(out, value);
+            }
+        }
+        PostOpV2::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+        } => {
+            out.push(4);
+            write_f64(out, *hue);
+            write_f64(out, *saturation);
+            write_f64(out, *lightness);
+        }
+        PostOpV2::Sharpen { amount } => {
+            out.push(5);
+            write_f64(out, *amount);
+        }
+        PostOpV2::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => {
+            out.push(6);
+            write_f64(out, *amount);
+            write_f64(out, *radius);
+            write_f64(out, *threshold);
+        }
+        PostOpV2::Dof {
+            focal_length_mm,
+            sensor_width_mm,
+            f_stop,
+            max_coc_px,
+            focus_distance,
+        } => {
+            out.push(7);
+            write_f64(out, *focal_length_mm);
+            write_f64(out, *sensor_width_mm);
+            write_f64(out, *f_stop);
+            write_f64(out, *max_coc_px);
+            match focus_distance {
+                Some(focus) => {
+                    out.push(1);
+                    write_f64(out, *focus);
+                }
+                None => out.push(0),
+            }
+        }
+        PostOpV2::Bloom {
+            threshold,
+            soft_knee,
+            intensity,
+            octaves,
+        } => {
+            out.push(8);
+            write_f64(out, *threshold);
+            write_f64(out, *soft_knee);
+            write_f64(out, *intensity);
+            write_u32(out, *octaves);
+        }
+        PostOpV2::Exposure { ev } => {
+            out.push(9);
+            write_f64(out, *ev);
+        }
+        PostOpV2::ToneMap { mode } => {
+            out.push(10);
+            out.push(mode.to_u8());
+        }
+    }
+}
+
+fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, IrError> {
+    let tag = cursor.read_u8("post_op tag")?;
+    let read_f = |cursor: &mut Cursor<'_>, context: &'static str| cursor.read_f64(context);
+    let read_bool = |cursor: &mut Cursor<'_>, context: &'static str| -> Result<bool, IrError> {
+        match cursor.read_u8(context)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!("{context} byte {other} must be 0 or 1"),
+            }),
+        }
+    };
+    match tag {
+        0 => Ok(PostOpV2::Invert {
+            amount: read_f(cursor, "invert amount")?,
+        }),
+        1 => Ok(PostOpV2::GaussianBlur {
+            radius: read_f(cursor, "gaussian_blur radius")?,
+        }),
+        2 => {
+            let threshold = read_f(cursor, "glow threshold")?;
+            let softness = read_f(cursor, "glow softness")?;
+            let radius = read_f(cursor, "glow radius")?;
+            let intensity = read_f(cursor, "glow intensity")?;
+            let has_tint = read_bool(cursor, "glow tint presence")?;
+            let tint = if has_tint {
+                Some(cursor.read_array::<3>("glow tint")?)
+            } else {
+                None
+            };
+            Ok(PostOpV2::Glow {
+                threshold,
+                softness,
+                radius,
+                intensity,
+                tint,
+            })
+        }
+        3 => {
+            let strength = read_f(cursor, "haze_flare strength")?;
+            let reflection = read_bool(cursor, "haze_flare reflection")?;
+            let tint_r = read_f(cursor, "haze_flare tint_r")?;
+            let tint_g = read_f(cursor, "haze_flare tint_g")?;
+            let tint_b = read_f(cursor, "haze_flare tint_b")?;
+            let spillage = read_f(cursor, "haze_flare spillage")?;
+            let softness = read_f(cursor, "haze_flare softness")?;
+            let reach = read_f(cursor, "haze_flare reach")?;
+            let exposure = read_f(cursor, "haze_flare exposure")?;
+            let reflection_exposure = read_f(cursor, "haze_flare reflection_exposure")?;
+            Ok(PostOpV2::HazeFlare {
+                strength,
+                reflection,
+                tint_r,
+                tint_g,
+                tint_b,
+                spillage,
+                softness,
+                reach,
+                exposure,
+                reflection_exposure,
+            })
+        }
+        4 => Ok(PostOpV2::HueSaturation {
+            hue: read_f(cursor, "hue_saturation hue")?,
+            saturation: read_f(cursor, "hue_saturation saturation")?,
+            lightness: read_f(cursor, "hue_saturation lightness")?,
+        }),
+        5 => Ok(PostOpV2::Sharpen {
+            amount: read_f(cursor, "sharpen amount")?,
+        }),
+        6 => Ok(PostOpV2::UnsharpMask {
+            amount: read_f(cursor, "unsharp_mask amount")?,
+            radius: read_f(cursor, "unsharp_mask radius")?,
+            threshold: read_f(cursor, "unsharp_mask threshold")?,
+        }),
+        7 => {
+            let focal_length_mm = read_f(cursor, "dof focal_length_mm")?;
+            let sensor_width_mm = read_f(cursor, "dof sensor_width_mm")?;
+            let f_stop = read_f(cursor, "dof f_stop")?;
+            let max_coc_px = read_f(cursor, "dof max_coc_px")?;
+            let has_focus = read_bool(cursor, "dof focus presence")?;
+            let focus_distance = if has_focus {
+                Some(read_f(cursor, "dof focus_distance")?)
+            } else {
+                None
+            };
+            Ok(PostOpV2::Dof {
+                focal_length_mm,
+                sensor_width_mm,
+                f_stop,
+                max_coc_px,
+                focus_distance,
+            })
+        }
+        8 => {
+            let threshold = read_f(cursor, "bloom threshold")?;
+            let soft_knee = read_f(cursor, "bloom soft_knee")?;
+            let intensity = read_f(cursor, "bloom intensity")?;
+            let octaves = cursor.read_u32("bloom octaves")?;
+            Ok(PostOpV2::Bloom {
+                threshold,
+                soft_knee,
+                intensity,
+                octaves,
+            })
+        }
+        9 => Ok(PostOpV2::Exposure {
+            ev: read_f(cursor, "exposure ev")?,
+        }),
+        10 => {
+            let value = cursor.read_u8("tone_map mode")?;
+            let mode = ToneMapMode::from_u8(value).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("tone_map has unknown mode byte {value}"),
+            })?;
+            Ok(PostOpV2::ToneMap { mode })
+        }
+        other => Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!("unknown post_op tag {other}"),
+        }),
+    }
 }
 
 /// A texture resource: RGBA pixel bytes plus format, color space, and SHA-256
@@ -1294,6 +1872,7 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
                 out.push(quad.blend.to_u8());
                 write_opt_u32(&mut out, quad.mask);
                 out.push(quad.mask_mode.to_u8());
+                out.push(u8::from(quad.depth_test));
             }
             OpV2::CompositeTarget {
                 source,
@@ -1312,6 +1891,21 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
             }
             OpV2::PopTarget => {
                 out.push(OPCODE_V2_POP_TARGET);
+            }
+            OpV2::PostOp(post_op) => {
+                out.push(OPCODE_V2_POST_OP);
+                encode_post_op(&mut out, post_op);
+            }
+            OpV2::BeginShutter {
+                samples,
+                background,
+            } => {
+                out.push(OPCODE_V2_BEGIN_SHUTTER);
+                write_u32(&mut out, *samples);
+                out.extend_from_slice(background);
+            }
+            OpV2::EndShutterSample => {
+                out.push(OPCODE_V2_END_SHUTTER_SAMPLE);
             }
         }
     }
@@ -1468,6 +2062,17 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
                         op_index,
                         message: format!("draw_quad3d has unknown mask mode byte {mask_byte}"),
                     })?;
+                let depth_byte = cursor.read_u8("draw_quad3d depth_test")?;
+                let depth_test = match depth_byte {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!("draw_quad3d depth_test byte {other} must be 0 or 1"),
+                        });
+                    }
+                };
                 OpV2::DrawQuad3D(DrawQuad3DV2 {
                     corners,
                     texture,
@@ -1476,6 +2081,7 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
                     blend,
                     mask,
                     mask_mode,
+                    depth_test,
                 })
             }
             OPCODE_V2_COMPOSITE_TARGET => {
@@ -1500,6 +2106,16 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
             }
             OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
             OPCODE_V2_POP_TARGET => OpV2::PopTarget,
+            OPCODE_V2_POST_OP => OpV2::PostOp(decode_post_op(&mut cursor, op_index)?),
+            OPCODE_V2_BEGIN_SHUTTER => {
+                let samples = cursor.read_u32("begin_shutter samples")?;
+                let background = cursor.read_array::<3>("begin_shutter background")?;
+                OpV2::BeginShutter {
+                    samples,
+                    background,
+                }
+            }
+            OPCODE_V2_END_SHUTTER_SAMPLE => OpV2::EndShutterSample,
             other => {
                 return Err(IrError::UnknownOpcode {
                     tag: other,
@@ -1632,7 +2248,7 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     None => "none".to_string(),
                 };
                 out.push_str(&format!(
-                    "draw_quad3d {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {texture} {} {} {} {mask} {}\n",
+                    "draw_quad3d {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {texture} {} {} {} {mask} {} {}\n",
                     quad.corners[0][0],
                     quad.corners[0][1],
                     quad.corners[0][2],
@@ -1649,6 +2265,7 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     quad.opacity,
                     quad.blend.token(),
                     quad.mask_mode.token(),
+                    if quad.depth_test { "depth_on" } else { "depth_off" },
                 ));
             }
             OpV2::CompositeTarget {
@@ -1667,9 +2284,92 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
             }
             OpV2::PushTarget => out.push_str("push_target\n"),
             OpV2::PopTarget => out.push_str("pop_target\n"),
+            OpV2::PostOp(post_op) => {
+                out.push_str(&format_post_op(post_op));
+                out.push('\n');
+            }
+            OpV2::BeginShutter {
+                samples,
+                background,
+            } => {
+                out.push_str(&format!(
+                    "begin_shutter {} {}\n",
+                    samples,
+                    format_rgb(*background)
+                ));
+            }
+            OpV2::EndShutterSample => out.push_str("end_shutter_sample\n"),
         }
     }
     out
+}
+
+fn format_post_op(post_op: &PostOpV2) -> String {
+    match post_op {
+        PostOpV2::Invert { amount } => format!("postop invert {amount:?}"),
+        PostOpV2::GaussianBlur { radius } => format!("postop gaussian_blur {radius:?}"),
+        PostOpV2::Glow {
+            threshold,
+            softness,
+            radius,
+            intensity,
+            tint,
+        } => {
+            let tint = match tint {
+                Some(rgb) => format_rgb(*rgb),
+                None => "none".to_string(),
+            };
+            format!("postop glow {threshold:?} {softness:?} {radius:?} {intensity:?} {tint}")
+        }
+        PostOpV2::HazeFlare {
+            strength,
+            reflection,
+            tint_r,
+            tint_g,
+            tint_b,
+            spillage,
+            softness,
+            reach,
+            exposure,
+            reflection_exposure,
+        } => format!(
+            "postop haze_flare {strength:?} {reflection} {tint_r:?} {tint_g:?} {tint_b:?} {spillage:?} {softness:?} {reach:?} {exposure:?} {reflection_exposure:?}"
+        ),
+        PostOpV2::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+        } => format!("postop hue_saturation {hue:?} {saturation:?} {lightness:?}"),
+        PostOpV2::Sharpen { amount } => format!("postop sharpen {amount:?}"),
+        PostOpV2::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => format!("postop unsharp_mask {amount:?} {radius:?} {threshold:?}"),
+        PostOpV2::Dof {
+            focal_length_mm,
+            sensor_width_mm,
+            f_stop,
+            max_coc_px,
+            focus_distance,
+        } => {
+            let focus = match focus_distance {
+                Some(value) => format!("{value:?}"),
+                None => "auto".to_string(),
+            };
+            format!(
+                "postop dof {focal_length_mm:?} {sensor_width_mm:?} {f_stop:?} {max_coc_px:?} {focus}"
+            )
+        }
+        PostOpV2::Bloom {
+            threshold,
+            soft_knee,
+            intensity,
+            octaves,
+        } => format!("postop bloom {threshold:?} {soft_knee:?} {intensity:?} {octaves}"),
+        PostOpV2::Exposure { ev } => format!("postop exposure {ev:?}"),
+        PostOpV2::ToneMap { mode } => format!("postop tone_map {}", mode.token()),
+    }
 }
 
 /// Parses canonical `.rir` v0.2 text into a validated [`ProgramV2`].
@@ -1984,9 +2684,9 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
         "draw_quad3d" => {
             expect_token_count(
                 tokens,
-                19,
+                20,
                 line,
-                "draw_quad3d <4 corners xyz> <texture|none> <#rrggbbaa> <opacity> <blend> <mask|none> <mask_mode>",
+                "draw_quad3d <4 corners xyz> <texture|none> <#rrggbbaa> <opacity> <blend> <mask|none> <mask_mode> <depth_on|depth_off>",
             )?;
             let mut values = [0.0_f64; 12];
             for (index, value) in values.iter_mut().enumerate() {
@@ -2008,6 +2708,18 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                     format!("unknown draw_quad3d mask mode `{}`", tokens[18]),
                 )
             })?;
+            let depth_test = match tokens[19] {
+                "depth_on" => true,
+                "depth_off" => false,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!(
+                            "unknown draw_quad3d depth test token `{other}` (expected depth_on or depth_off)"
+                        ),
+                    ));
+                }
+            };
             Ok(OpV2::DrawQuad3D(DrawQuad3DV2 {
                 corners: [
                     [values[0], values[1], values[2]],
@@ -2021,6 +2733,7 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 blend,
                 mask,
                 mask_mode,
+                depth_test,
             }))
         }
         "composite_target" => {
@@ -2059,7 +2772,172 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
             expect_token_count(tokens, 1, line, "pop_target")?;
             Ok(OpV2::PopTarget)
         }
+        "postop" => parse_post_op(tokens, line).map(OpV2::PostOp),
+        "begin_shutter" => {
+            expect_token_count(tokens, 3, line, "begin_shutter <samples> <#rrggbb>")?;
+            Ok(OpV2::BeginShutter {
+                samples: parse_u32(tokens[1], line, "begin_shutter samples")?,
+                background: parse_rgb(tokens[2], line)?,
+            })
+        }
+        "end_shutter_sample" => {
+            expect_token_count(tokens, 1, line, "end_shutter_sample")?;
+            Ok(OpV2::EndShutterSample)
+        }
         other => Err(text_error(line, format!("unknown operation `{other}`"))),
+    }
+}
+
+fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
+    let kind = tokens.get(1).copied().unwrap_or("");
+    match kind {
+        "invert" => {
+            expect_token_count(tokens, 3, line, "postop invert <amount>")?;
+            Ok(PostOpV2::Invert {
+                amount: parse_f64(tokens[2], line, "invert amount")?,
+            })
+        }
+        "gaussian_blur" => {
+            expect_token_count(tokens, 3, line, "postop gaussian_blur <radius>")?;
+            Ok(PostOpV2::GaussianBlur {
+                radius: parse_f64(tokens[2], line, "gaussian_blur radius")?,
+            })
+        }
+        "glow" => {
+            expect_token_count(
+                tokens,
+                7,
+                line,
+                "postop glow <threshold> <softness> <radius> <intensity> <#rrggbb|none>",
+            )?;
+            let tint = if tokens[6] == "none" {
+                None
+            } else {
+                Some(parse_rgb(tokens[6], line)?)
+            };
+            Ok(PostOpV2::Glow {
+                threshold: parse_f64(tokens[2], line, "glow threshold")?,
+                softness: parse_f64(tokens[3], line, "glow softness")?,
+                radius: parse_f64(tokens[4], line, "glow radius")?,
+                intensity: parse_f64(tokens[5], line, "glow intensity")?,
+                tint,
+            })
+        }
+        "haze_flare" => {
+            expect_token_count(
+                tokens,
+                12,
+                line,
+                "postop haze_flare <strength> <true|false> <tint_r> <tint_g> <tint_b> <spillage> <softness> <reach> <exposure> <reflection_exposure>",
+            )?;
+            let reflection = match tokens[3] {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!("invalid haze_flare reflection `{other}`: expected true or false"),
+                    ));
+                }
+            };
+            Ok(PostOpV2::HazeFlare {
+                strength: parse_f64(tokens[2], line, "haze_flare strength")?,
+                reflection,
+                tint_r: parse_f64(tokens[4], line, "haze_flare tint_r")?,
+                tint_g: parse_f64(tokens[5], line, "haze_flare tint_g")?,
+                tint_b: parse_f64(tokens[6], line, "haze_flare tint_b")?,
+                spillage: parse_f64(tokens[7], line, "haze_flare spillage")?,
+                softness: parse_f64(tokens[8], line, "haze_flare softness")?,
+                reach: parse_f64(tokens[9], line, "haze_flare reach")?,
+                exposure: parse_f64(tokens[10], line, "haze_flare exposure")?,
+                reflection_exposure: parse_f64(tokens[11], line, "haze_flare reflection_exposure")?,
+            })
+        }
+        "hue_saturation" => {
+            expect_token_count(
+                tokens,
+                5,
+                line,
+                "postop hue_saturation <hue> <saturation> <lightness>",
+            )?;
+            Ok(PostOpV2::HueSaturation {
+                hue: parse_f64(tokens[2], line, "hue_saturation hue")?,
+                saturation: parse_f64(tokens[3], line, "hue_saturation saturation")?,
+                lightness: parse_f64(tokens[4], line, "hue_saturation lightness")?,
+            })
+        }
+        "sharpen" => {
+            expect_token_count(tokens, 3, line, "postop sharpen <amount>")?;
+            Ok(PostOpV2::Sharpen {
+                amount: parse_f64(tokens[2], line, "sharpen amount")?,
+            })
+        }
+        "unsharp_mask" => {
+            expect_token_count(
+                tokens,
+                5,
+                line,
+                "postop unsharp_mask <amount> <radius> <threshold>",
+            )?;
+            Ok(PostOpV2::UnsharpMask {
+                amount: parse_f64(tokens[2], line, "unsharp_mask amount")?,
+                radius: parse_f64(tokens[3], line, "unsharp_mask radius")?,
+                threshold: parse_f64(tokens[4], line, "unsharp_mask threshold")?,
+            })
+        }
+        "dof" => {
+            expect_token_count(
+                tokens,
+                7,
+                line,
+                "postop dof <focal_length_mm> <sensor_width_mm> <f_stop> <max_coc_px> <focus_distance|auto>",
+            )?;
+            let focus_distance = if tokens[6] == "auto" {
+                None
+            } else {
+                Some(parse_f64(tokens[6], line, "dof focus_distance")?)
+            };
+            Ok(PostOpV2::Dof {
+                focal_length_mm: parse_f64(tokens[2], line, "dof focal_length_mm")?,
+                sensor_width_mm: parse_f64(tokens[3], line, "dof sensor_width_mm")?,
+                f_stop: parse_f64(tokens[4], line, "dof f_stop")?,
+                max_coc_px: parse_f64(tokens[5], line, "dof max_coc_px")?,
+                focus_distance,
+            })
+        }
+        "bloom" => {
+            expect_token_count(
+                tokens,
+                6,
+                line,
+                "postop bloom <threshold> <soft_knee> <intensity> <octaves>",
+            )?;
+            Ok(PostOpV2::Bloom {
+                threshold: parse_f64(tokens[2], line, "bloom threshold")?,
+                soft_knee: parse_f64(tokens[3], line, "bloom soft_knee")?,
+                intensity: parse_f64(tokens[4], line, "bloom intensity")?,
+                octaves: parse_u32(tokens[5], line, "bloom octaves")?,
+            })
+        }
+        "exposure" => {
+            expect_token_count(tokens, 3, line, "postop exposure <ev>")?;
+            Ok(PostOpV2::Exposure {
+                ev: parse_f64(tokens[2], line, "exposure ev")?,
+            })
+        }
+        "tone_map" => {
+            expect_token_count(
+                tokens,
+                3,
+                line,
+                "postop tone_map <none|reinhard|aces_filmic|agx>",
+            )?;
+            let mode = ToneMapMode::parse_token(tokens[2]).ok_or_else(|| {
+                text_error(line, format!("unknown tone_map mode `{}`", tokens[2]))
+            })?;
+            Ok(PostOpV2::ToneMap { mode })
+        }
+        other => Err(text_error(line, format!("unknown postop kind `{other}`"))),
     }
 }
 
@@ -2381,6 +3259,7 @@ mod tests {
                     blend: BlendMode::SrcOver,
                     mask: None,
                     mask_mode: MaskMode::Alpha,
+                    depth_test: true,
                 }),
                 OpV2::PushTarget,
                 OpV2::PopTarget,
@@ -2610,6 +3489,7 @@ mod tests {
                     blend: BlendMode::SrcOver,
                     mask: None,
                     mask_mode: MaskMode::Alpha,
+                    depth_test: true,
                 }),
             ],
         };
@@ -2640,6 +3520,94 @@ mod tests {
         ] {
             assert!(asm_v2(text).is_err(), "expected error for:\n{text}");
         }
+    }
+
+    #[test]
+    fn post_ops_and_shutter_round_trip_binary_and_text() -> Result<(), IrError> {
+        let program = ProgramV2 {
+            header: header(16, 16),
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 4,
+                    background: [12, 34, 56],
+                },
+                OpV2::SetCamera(camera()),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-1.0, 1.0, 0.0],
+                        [1.0, 1.0, 0.0],
+                        [1.0, -1.0, 0.0],
+                        [-1.0, -1.0, 0.0],
+                    ],
+                    texture: None,
+                    tint: [10, 20, 30, 255],
+                    opacity: 200,
+                    blend: BlendMode::Difference,
+                    mask: None,
+                    mask_mode: MaskMode::AlphaInverted,
+                    depth_test: false,
+                }),
+                OpV2::EndShutterSample,
+                OpV2::PostOp(PostOpV2::Dof {
+                    focal_length_mm: 35.0,
+                    sensor_width_mm: 36.0,
+                    f_stop: 5.6,
+                    max_coc_px: 4.0,
+                    focus_distance: None,
+                }),
+                OpV2::PostOp(PostOpV2::Exposure { ev: -0.2 }),
+                OpV2::PostOp(PostOpV2::Bloom {
+                    threshold: 0.65,
+                    soft_knee: 0.3,
+                    intensity: 0.035,
+                    octaves: 4,
+                }),
+                OpV2::PostOp(PostOpV2::ToneMap {
+                    mode: ToneMapMode::AcesFilmic,
+                }),
+                OpV2::PostOp(PostOpV2::Invert { amount: 0.5 }),
+                OpV2::PostOp(PostOpV2::GaussianBlur { radius: 2.0 }),
+                OpV2::PostOp(PostOpV2::Glow {
+                    threshold: 0.5,
+                    softness: 0.4,
+                    radius: 8.0,
+                    intensity: 0.7,
+                    tint: Some([200, 210, 220]),
+                }),
+                OpV2::PostOp(PostOpV2::HazeFlare {
+                    strength: 0.8,
+                    reflection: true,
+                    tint_r: 0.98,
+                    tint_g: 0.97,
+                    tint_b: 0.96,
+                    spillage: 0.95,
+                    softness: 0.65,
+                    reach: 0.5,
+                    exposure: -0.2,
+                    reflection_exposure: -0.2,
+                }),
+                OpV2::PostOp(PostOpV2::HueSaturation {
+                    hue: 13.0,
+                    saturation: 1.15,
+                    lightness: -0.1,
+                }),
+                OpV2::PostOp(PostOpV2::Sharpen { amount: 50.0 }),
+                OpV2::PostOp(PostOpV2::UnsharpMask {
+                    amount: 100.0,
+                    radius: 3.0,
+                    threshold: 0.1,
+                }),
+                OpV2::PostOp(PostOpV2::GaussianBlur { radius: 1.5 }),
+            ],
+        };
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = disasm_v2(&decoded);
+        let assembled = asm_v2(&text)?;
+        assert_eq!(assembled, program);
+        assert_eq!(encode_rbc_v2(&assembled)?, bytes);
+        Ok(())
     }
 
     #[test]

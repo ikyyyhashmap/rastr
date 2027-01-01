@@ -47,6 +47,7 @@ fn solid_quad(corners: [[f64; 3]; 4], tint: [u8; 4], opacity: u8) -> DrawQuad3DV
         blend: BlendMode::SrcOver,
         mask: None,
         mask_mode: MaskMode::Alpha,
+        depth_test: true,
     }
 }
 
@@ -225,6 +226,7 @@ fn textured_quad_uses_uv_orientation_and_sampling() -> Result<(), Box<dyn std::e
                 blend: BlendMode::SrcOver,
                 mask: None,
                 mask_mode: MaskMode::Alpha,
+                depth_test: true,
             }),
         ],
     };
@@ -274,23 +276,19 @@ fn executor_reports_explicit_errors_for_invalid_use() -> Result<(), Box<dyn std:
         })
     );
 
-    let unsupported_blend = ProgramV2 {
+    let difference = ProgramV2 {
         header: header(8, 8),
         ops: vec![
+            OpV2::Clear { rgb: [10, 20, 30] },
             OpV2::SetCamera(camera(10.0, 60.0)),
             OpV2::DrawQuad3D(DrawQuad3DV2 {
-                blend: BlendMode::Multiply,
-                ..solid_quad(corners, [255, 255, 255, 255], 255)
+                blend: BlendMode::Difference,
+                ..solid_quad(corners, [10, 20, 30, 255], 255)
             }),
         ],
     };
-    assert_eq!(
-        execute_frame_v2(&unsupported_blend, &pool),
-        Err(BackendError::UnsupportedBlendMode {
-            op_index: 1,
-            mode: "multiply"
-        })
-    );
+    let difference_buffer = execute_frame_v2(&difference, &pool)?;
+    assert_eq!(rgba_at(&difference_buffer, 8, 3, 3), [0, 0, 0, 255]);
 
     let missing_texture = ProgramV2 {
         header: header(8, 8),

@@ -17,10 +17,12 @@ use thiserror::Error;
 mod v2;
 #[cfg(feature = "gpu")]
 mod v2_gpu;
-
-pub use v2::{execute_frame_v2, execute_rbc_v2};
 #[cfg(feature = "gpu")]
-pub use v2_gpu::{execute_frame_v2_gpu, probe_gpu_adapter};
+mod v2_gpu_wgsl;
+
+pub use v2::{execute_frame_v2, execute_frame_v2_with_validated_pool, execute_rbc_v2};
+#[cfg(feature = "gpu")]
+pub use v2_gpu::{GpuExecutorV2, execute_frame_v2_gpu, probe_gpu_adapter};
 
 /// Errors produced by the pixel executor.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -62,6 +64,14 @@ pub enum BackendError {
         op_index: usize,
         /// Human-readable operation name.
         op: &'static str,
+    },
+    /// A v0.2 instruction is invalid in the current execution state.
+    #[error("op {op_index}: invalid v0.2 execution state: {message}")]
+    V2State {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Actionable description of the state violation.
+        message: String,
     },
     /// A v0.2 draw references a texture id absent from the resource pool.
     #[error("op {op_index}: unknown texture id {texture_id}")]

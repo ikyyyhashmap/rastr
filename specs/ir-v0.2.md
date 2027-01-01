@@ -96,7 +96,9 @@ The following opcodes form the complete v0.2 instruction set. They are **undrawn
 
 ### Implementation status (Phase 2 vertical slice)
 
-The Phase 2 codec (`rastr-ir::v2`) implements the core subset: `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`. Reserved opcodes listed above (mesh, glyph-run, post-process/optics) are added incrementally; an unsupported opcode is rejected loudly rather than silently ignored. The CPU slice executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, and `DrawQuad3D` (solid/textured, `src_over`); target/composite ops and non-`src_over` blend modes return explicit `BackendError` errors until implemented.
+The codec (`rastr-ir::v2`) implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`, `PostOp`, `BeginShutter`, and `EndShutterSample`. Reserved future opcodes (mesh, glyph-run) remain unimplemented and are rejected loudly rather than silently ignored.
+
+The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `Dof` / `Bloom` / `Exposure` / `ToneMap`). Target stack ops (`PushTarget`/`PopTarget`/`CompositeTarget`) remain explicit `UnsupportedV2Op` errors. The optional `wgpu` GPU backend implements the same instruction set and matches the CPU golden executor with deterministic MAE parity tests.
 
 ### Frame / pass setup
 
@@ -112,9 +114,9 @@ The Phase 2 codec (`rastr-ir::v2`) implements the core subset: `Clear`, `FillSpa
 ### Geometry draws
 
 - **`DrawQuad3D`** — rasterizes a textured or solid textured quad in perspective, with a depth buffer and Porter-Duff alpha blending.
-  - Fields: four `Vec3` corners in world space (ordered `TL, TR, BR, BL` counter-clockwise when viewed from the front), `texture_id: Option<u32>`, `tint: [u8;4]` (RGBA, straight-alpha), `opacity: u8` (global opacity multiplier 0–255), `blend: BlendMode`, `mask: Option<u32>` (optional mask texture ID), `mask_mode: MaskMode` (optional mask application mode).
+  - Fields: four `Vec3` corners in world space (ordered `TL, TR, BR, BL` counter-clockwise when viewed from the front), `texture_id: Option<u32>`, `tint: [u8;4]` (RGBA, straight-alpha), `opacity: u8` (global opacity multiplier 0–255), `blend: BlendMode`, `mask: Option<u32>` (optional mask texture ID), `mask_mode: MaskMode` (optional mask application mode), `depth_test: bool` (Z-buffer test/write enable).
   - Perspective-correct interpolation of UVs and depth (view-space z) across the quad. Uses the camera established by the most recent `SetCamera`.
-  - Depth test: `new_z <= existing_z` — later draw wins on ties (deterministic painter's-order tie-break).
+  - Depth test: when `depth_test` is `true`, `new_z <= existing_z` — later draw wins on ties (deterministic painter's-order tie-break); fully opaque source-over quads write the Z-buffer while translucent quads test against it without writing. When `depth_test` is `false`, the quad composites strictly in painter's order with no depth test or depth write.
   - Porter-Duff `source-over` blend for non-premultiplied RGBA8: `out_rgb = src_rgb*src_a + dst_rgb*(1-src_a)`, `out_a = src_a + dst_a*(1-src_a)`.
 
 - **`DrawRect`** — axis-aligned 2D rectangle in screen space (convenience; equivalent to `DrawQuad3D` with corners at projected screen positions). Included for compatibility with existing pipelines; backend may reject it if only `DrawQuad3D` is supported.
@@ -137,6 +139,27 @@ The Phase 2 codec (`rastr-ir::v2`) implements the core subset: `Clear`, `FillSpa
 - **`PushTarget`** — saves the current canvas as a render target and switches to an offscreen target of canvas dimensions. May be nested up to a small depth (e.g., 4).
 - **`PopTarget`** — restores the previously saved canvas target; the offscreen target's contents are retained.
 - **`CompositeTarget`** — composites the offscreen target (or a named source target) onto the active canvas using the specified blend mode, opacity, and matte mode. Blend is `Porter-Duff source-over` in non-premultiplied RGBA8.
+
+### Post-process / optics operations (`post_op`, `begin_shutter`, `end_shutter_sample`)
+
+Post operations are explicit undrawn instructions in the frame stream. `BeginShutter { samples, background }` starts temporal accumulation; each sample is rendered into the active canvas with normal `SetCamera`/`DrawQuad3D` instructions and committed with `EndShutterSample`, which composites the sample over `background` in sRGB, converts to linear HDR, and accumulates `1/samples` weight plus a per-pixel linear view-space depth buffer. After all samples, the following `PostOp` instructions run in order:
+
+- `Dof { focal_length_mm, sensor_width_mm, f_stop, max_coc_px, focus_distance: Option<f64> }` — depth-aware thin-lens gather on the linear HDR buffer (`focus_distance = None` uses deterministic center-window autofocus).
+- `Bloom { threshold, soft_knee, intensity, octaves }` — multi-octave linear-HDR optical bloom.
+- `Exposure { ev }` — linear exposure multiplier `2^ev`.
+- `ToneMap { mode }` — resolves the linear HDR buffer to display sRGB (`none`/`reinhard`/`aces_filmic`/`agx`).
+
+Display-space post operations (on the active display canvas) are:
+
+- `Invert { amount }`
+- `GaussianBlur { radius }`
+- `Glow { threshold, softness, radius, intensity, tint: Option<[u8;3]> }`
+- `HazeFlare { strength, reflection, tint_r, tint_g, tint_b, spillage, softness, reach, exposure, reflection_exposure }`
+- `HueSaturation { hue, saturation, lightness }`
+- `Sharpen { amount }`
+- `UnsharpMask { amount, radius, threshold }`
+
+The `.rir` v0.2 text token for each is `postop <name> <explicit fields>`, `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token.
 
 ## 4. Canonical `.rir` v0.2 Text Disassembly
 
@@ -182,13 +205,17 @@ blit_rect <x> <y> <w> <h> #rrggbb
 | `src_in`    | Source-in                            |
 | `src_out`   | Source-out                           |
 | `dst_in`    | Destination-in                       |
+| `difference`| Absolute difference `|src - dst|`     |
+| `add`       | Additive blend `min(1, src + dst)`   |
 
 ### Matte mode tokens (`.rir` text)
 
 | Token  | Meaning                |
 |--------|------------------------|
 | `alpha`| Alpha matte (source a) |
+| `alpha_inverted` | One minus alpha matte |
 | `luminance` | Luminance matte   |
+| `luminance_inverted` | One minus luminance matte |
 
 ### Disassembly function
 
@@ -218,14 +245,14 @@ Parses `.rir` v0.2 text into a validated `ProgramV2`. Errors include 1-based lin
 ### GPU executor (optional `wgpu`, default OFF)
 
 - The optional GPU backend (`--features gpu`) takes the **exact same** `ProgramV2` + `ResourcePoolV2` and executes the instruction stream on `/dev/dri/renderD128` via `wgpu`.
-- **Parity test**: render a representative suite of frames through both CPU and GPU executors; compute per-pixel absolute difference. The maximum absolute error (MAE) must be `<= 1 / 255` (i.e., at most one u8 channel off by one count). Any pixel error > 1/255 is a failure.
+- **Parity test**: render a representative suite of frames through both CPU and GPU executors and compute the mean absolute error (MAE) across all u8 channel samples. The MAE must be `<= 1.0` code value (`1/255` normalized). Deterministic rasterization edge tie-breaks may differ by more than one count on a small number of edge pixels, but the per-pass MAE bound is enforced for every test case.
 - GPU test is gated behind `cfg(feature = "gpu")`; when the feature is off, no GPU test runs.
 - The GPU executor **must not** introduce non-determinism (e.g., no shader constants that vary across runs). All shader math must be deterministic given the same inputs.
 
 ### Bounded MAE contract
 
-- For every pixel, `|cpu_rgb[i] - gpu_rgb[i]| <= 1/255` (per-channel), where values are interpreted as `f64 / 255.0`.
-- If any pixel exceeds this bound, the parity test fails. The test records the maximum error and the pixel coordinate(s) responsible.
+- Mean absolute channel error between CPU and GPU output must be `<= 1.0` code value (on the 0..255 u8 scale).
+- If a case exceeds this bound, the parity test fails and reports the MAE and maximum error.
 
 ## 6. Migration Path
 

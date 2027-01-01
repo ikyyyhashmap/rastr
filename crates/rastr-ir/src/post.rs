@@ -1,0 +1,1458 @@
+//! Pure, deterministic post-processing and physical-camera optics math for
+//! IR v0.2.
+//!
+//! These functions are shared by the CPU golden executor and mirrored by the
+//! optional `wgpu` executor. All transcendental math routes through
+//! fixed-iteration IEEE-754 helpers so results are deterministic across
+//! machines.
+
+use crate::v2::{PostOpV2, ToneMapMode};
+
+const PI: f64 = std::f64::consts::PI;
+const HALF_PI: f64 = PI / 2.0;
+const QUARTER_PI: f64 = PI / 4.0;
+const LN2: f64 = std::f64::consts::LN_2;
+const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
+const AF_CENTER_WINDOW_DIVISOR: usize = 5;
+
+fn deg_to_rad(degrees: f64) -> f64 {
+    degrees * (PI / 180.0)
+}
+
+fn reduce_rad(mut x: f64) -> f64 {
+    let two_pi = PI * 2.0;
+    x %= two_pi;
+    if x > PI {
+        x -= two_pi;
+    } else if x < -PI {
+        x += two_pi;
+    }
+    x
+}
+
+fn taylor_sin(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut term = x;
+    let mut sum = x;
+    for n in 1..=9_u32 {
+        let denom = f64::from((2 * n) * (2 * n + 1));
+        term = -term * x2 / denom;
+        sum += term;
+    }
+    sum
+}
+
+fn taylor_cos(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for n in 1..=10_u32 {
+        let denom = f64::from((2 * n - 1) * (2 * n));
+        term = -term * x2 / denom;
+        sum += term;
+    }
+    sum
+}
+
+/// Deterministic `(sin(x), cos(x))` for radians.
+#[must_use]
+pub fn sin_cos_rad(radians: f64) -> (f64, f64) {
+    let reduced = reduce_rad(radians);
+    let quadrant_f = (reduced / HALF_PI).round();
+    let quadrant = (quadrant_f.rem_euclid(4.0)) as i32;
+    let r = reduced - quadrant_f * HALF_PI;
+    let (sin_r, cos_r) = if r.abs() <= QUARTER_PI {
+        (taylor_sin(r), taylor_cos(r))
+    } else {
+        let (s, c) = sin_cos_rad(r - r.signum() * HALF_PI);
+        if r > 0.0 { (c, -s) } else { (-c, s) }
+    };
+    match quadrant {
+        0 => (sin_r, cos_r),
+        1 => (cos_r, -sin_r),
+        2 => (-sin_r, -cos_r),
+        _ => (-cos_r, sin_r),
+    }
+}
+
+/// Deterministic `(sin(deg), cos(deg))` for degrees.
+#[must_use]
+pub fn sin_cos_deg(degrees: f64) -> (f64, f64) {
+    sin_cos_rad(deg_to_rad(degrees))
+}
+
+/// Deterministic `e^x` via range reduction and a fixed Taylor series.
+#[must_use]
+pub fn exp_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x > 700.0 {
+        return f64::INFINITY;
+    }
+    if x < -745.0 {
+        return 0.0;
+    }
+    let k = (x / LN2).round();
+    let r = x - k * LN2;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for n in 1..=18_u32 {
+        term *= r / f64::from(n);
+        sum += term;
+    }
+    let exponent = k as i32;
+    let mut scale = 1.0;
+    if exponent >= 0 {
+        for _ in 0..exponent {
+            scale *= 2.0;
+        }
+    } else {
+        for _ in 0..(-exponent) {
+            scale *= 0.5;
+        }
+    }
+    sum * scale
+}
+
+/// Deterministic natural logarithm for positive `x`.
+#[must_use]
+pub fn ln_f64(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return f64::NAN;
+    }
+    let mut mantissa = x;
+    let mut exponent = 0_i32;
+    while mantissa >= 2.0 {
+        mantissa *= 0.5;
+        exponent += 1;
+    }
+    while mantissa < 1.0 {
+        mantissa *= 2.0;
+        exponent -= 1;
+    }
+    let y = (mantissa - 1.0) / (mantissa + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = y;
+    for n in 1..=12_u32 {
+        term *= y2;
+        sum += term / f64::from(2 * n + 1);
+    }
+    let ln_m = 2.0 * sum;
+    ln_m + f64::from(exponent) * LN2
+}
+
+/// Deterministic square root via fixed-iteration Newton-Raphson.
+#[must_use]
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return x;
+    }
+    let mut guess = if x > 1.0 { x } else { 1.0 };
+    for _ in 0..64 {
+        let next = 0.5 * (guess + x / guess);
+        if next == guess {
+            break;
+        }
+        guess = next;
+    }
+    guess
+}
+
+/// Deterministic `base^exp` for non-negative `base`.
+#[must_use]
+pub fn pow_f64(base: f64, exp: f64) -> f64 {
+    if base < 0.0 || base.is_nan() || exp.is_nan() {
+        return f64::NAN;
+    }
+    if base == 0.0 {
+        return if exp > 0.0 { 0.0 } else { 1.0 };
+    }
+    if base == 1.0 || exp == 0.0 {
+        return 1.0;
+    }
+    exp_f64(exp * ln_f64(base))
+}
+
+/// Converts one sRGB-encoded channel in `[0, 1]` to linear Rec.709 light.
+#[must_use]
+pub fn srgb_to_linear(channel: f64) -> f64 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        pow_f64((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Converts one linear Rec.709 channel to sRGB in `[0, 1]`.
+#[must_use]
+pub fn linear_to_srgb(channel: f64) -> f64 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        (1.055 * pow_f64(c, 1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
+/// Converts linear RGB to sRGB-encoded RGB.
+#[must_use]
+pub fn linear_rgb_to_srgb(rgb: [f64; 3]) -> [f64; 3] {
+    [
+        linear_to_srgb(rgb[0]),
+        linear_to_srgb(rgb[1]),
+        linear_to_srgb(rgb[2]),
+    ]
+}
+
+/// Converts sRGB-encoded RGB to linear Rec.709 RGB.
+#[must_use]
+pub fn srgb_rgb_to_linear(rgb: [f64; 3]) -> [f64; 3] {
+    [
+        srgb_to_linear(rgb[0]),
+        srgb_to_linear(rgb[1]),
+        srgb_to_linear(rgb[2]),
+    ]
+}
+
+fn smoothstep01(edge0: f64, edge1: f64, value: f64) -> f64 {
+    let denom = edge1 - edge0;
+    if denom.abs() <= 1e-15 {
+        return if value >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((value - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn gaussian_kernel(radius: f64) -> Vec<f64> {
+    let sigma = radius * 0.5;
+    if sigma <= 1e-9 {
+        return vec![1.0];
+    }
+    let half = ((3.0 * sigma).ceil() as usize).min(192);
+    let mut kernel = Vec::with_capacity(half * 2 + 1);
+    let mut sum = 0.0;
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    for i in -(half as i64)..=(half as i64) {
+        let x = i as f64;
+        let w = exp_f64(-(x * x) * inv2s2);
+        kernel.push(w);
+        sum += w;
+    }
+    if sum > 0.0 {
+        for w in &mut kernel {
+            *w /= sum;
+        }
+    }
+    kernel
+}
+
+/// Separable Gaussian blur over premultiplied RGBA pixels (clamped edges).
+pub fn gaussian_blur_premultiplied(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    radius: f64,
+) {
+    if radius <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let kernel = gaussian_kernel(radius);
+    let half = (kernel.len() / 2) as i64;
+    let mut temp = vec![[0.0_f64; 4]; pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sx = (x as i64 + k as i64 - half).clamp(0, width as i64 - 1) as usize;
+                let pixel = pixels[y * width + sx];
+                for c in 0..4 {
+                    acc[c] += pixel[c] * weight;
+                }
+            }
+            temp[y * width + x] = acc;
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sy = (y as i64 + k as i64 - half).clamp(0, height as i64 - 1) as usize;
+                let pixel = temp[sy * width + x];
+                for c in 0..4 {
+                    acc[c] += pixel[c] * weight;
+                }
+            }
+            pixels[y * width + x] = acc;
+        }
+    }
+}
+
+fn clamped_box_sum(
+    prefix: &[[f64; 4]],
+    first: [f64; 4],
+    last: [f64; 4],
+    len: usize,
+    center: usize,
+    half: i64,
+) -> [f64; 4] {
+    let left = center as i64 - half;
+    let right = center as i64 + half;
+    let start = left.max(0) as usize;
+    let end = right.min((len - 1) as i64) as usize;
+    let a = prefix[start];
+    let b = prefix[end + 1];
+    let mut sum = [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]];
+    if left < 0 {
+        let count = (-left) as f64;
+        for channel in 0..4 {
+            sum[channel] += first[channel] * count;
+        }
+    }
+    if right >= len as i64 {
+        let count = (right - (len as i64) + 1) as f64;
+        for channel in 0..4 {
+            sum[channel] += last[channel] * count;
+        }
+    }
+    sum
+}
+
+fn fast_gaussian_blur_premultiplied(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    radius: f64,
+) {
+    if width == 0 || height == 0 || radius <= 0.0 || !radius.is_finite() {
+        return;
+    }
+    let half = ((radius * 0.5).round().max(1.0)) as i64;
+    let window = (2 * half + 1) as f64;
+    for _ in 0..3 {
+        let mut temp = vec![[0.0_f64; 4]; pixels.len()];
+        let mut prefix = vec![[0.0_f64; 4]; width + 1];
+        for y in 0..height {
+            let row = &pixels[y * width..(y + 1) * width];
+            prefix[0] = [0.0; 4];
+            for x in 0..width {
+                let p = row[x];
+                let prev = prefix[x];
+                prefix[x + 1] = [
+                    prev[0] + p[0],
+                    prev[1] + p[1],
+                    prev[2] + p[2],
+                    prev[3] + p[3],
+                ];
+            }
+            for x in 0..width {
+                let sum = clamped_box_sum(&prefix, row[0], row[width - 1], width, x, half);
+                temp[y * width + x] = [
+                    sum[0] / window,
+                    sum[1] / window,
+                    sum[2] / window,
+                    sum[3] / window,
+                ];
+            }
+        }
+        let mut col_prefix = vec![[0.0_f64; 4]; height + 1];
+        for x in 0..width {
+            col_prefix[0] = [0.0; 4];
+            for y in 0..height {
+                let p = temp[y * width + x];
+                let prev = col_prefix[y];
+                col_prefix[y + 1] = [
+                    prev[0] + p[0],
+                    prev[1] + p[1],
+                    prev[2] + p[2],
+                    prev[3] + p[3],
+                ];
+            }
+            let first = temp[x];
+            let last = temp[(height - 1) * width + x];
+            for y in 0..height {
+                let sum = clamped_box_sum(&col_prefix, first, last, height, y, half);
+                pixels[y * width + x] = [
+                    sum[0] / window,
+                    sum[1] / window,
+                    sum[2] / window,
+                    sum[3] / window,
+                ];
+            }
+        }
+    }
+}
+
+fn fast_gaussian_blur_anisotropic_premultiplied(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let half_x = ((sigma_x + 0.5).round().max(1.0)) as i64;
+    let half_y = ((sigma_y + 0.5).round().max(1.0)) as i64;
+    let window_x = (2 * half_x + 1) as f64;
+    let window_y = (2 * half_y + 1) as f64;
+    for _ in 0..3 {
+        if sigma_x > 0.25 {
+            let mut temp = vec![[0.0_f64; 4]; pixels.len()];
+            let mut prefix = vec![[0.0_f64; 4]; width + 1];
+            for y in 0..height {
+                let row = &pixels[y * width..(y + 1) * width];
+                prefix[0] = [0.0; 4];
+                for x in 0..width {
+                    let p = row[x];
+                    let prev = prefix[x];
+                    prefix[x + 1] = [
+                        prev[0] + p[0],
+                        prev[1] + p[1],
+                        prev[2] + p[2],
+                        prev[3] + p[3],
+                    ];
+                }
+                for x in 0..width {
+                    let sum = clamped_box_sum(&prefix, row[0], row[width - 1], width, x, half_x);
+                    temp[y * width + x] = [
+                        sum[0] / window_x,
+                        sum[1] / window_x,
+                        sum[2] / window_x,
+                        sum[3] / window_x,
+                    ];
+                }
+            }
+            pixels.copy_from_slice(&temp);
+        }
+        if sigma_y > 0.25 {
+            let mut col_prefix = vec![[0.0_f64; 4]; height + 1];
+            for x in 0..width {
+                col_prefix[0] = [0.0; 4];
+                for y in 0..height {
+                    let p = pixels[y * width + x];
+                    let prev = col_prefix[y];
+                    col_prefix[y + 1] = [
+                        prev[0] + p[0],
+                        prev[1] + p[1],
+                        prev[2] + p[2],
+                        prev[3] + p[3],
+                    ];
+                }
+                let first = pixels[x];
+                let last = pixels[(height - 1) * width + x];
+                for y in 0..height {
+                    let sum = clamped_box_sum(&col_prefix, first, last, height, y, half_y);
+                    pixels[y * width + x] = [
+                        sum[0] / window_y,
+                        sum[1] / window_y,
+                        sum[2] / window_y,
+                        sum[3] / window_y,
+                    ];
+                }
+            }
+        }
+    }
+}
+
+fn exp2_approx(value: f64) -> f64 {
+    exp_f64(value * LN2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_haze_flare(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    strength: f64,
+    reflection: bool,
+    tint: [f64; 3],
+    spillage: f64,
+    softness: f64,
+    reach: f64,
+    exposure: f64,
+    reflection_exposure: f64,
+) {
+    if width == 0 || height == 0 || strength <= 0.0 {
+        return;
+    }
+    let spill = spillage.clamp(0.0, 1.0);
+    let band = 0.015 + 0.65 * spill;
+    let spill4 = spill * spill * spill * spill;
+    let mut emission = vec![[0.0_f64; 4]; pixels.len()];
+    for y in 0..height {
+        let py = (y as f64 + 0.5) / height as f64;
+        for x in 0..width {
+            let idx = y * width + x;
+            let pixel = pixels[idx];
+            let alpha = pixel[3].clamp(0.0, 1.0);
+            if alpha <= 1e-12 {
+                continue;
+            }
+            let straight = [
+                (pixel[0] / alpha).clamp(0.0, 1.0),
+                (pixel[1] / alpha).clamp(0.0, 1.0),
+                (pixel[2] / alpha).clamp(0.0, 1.0),
+            ];
+            let brightness = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+            let px = (x as f64 + 0.5) / width as f64;
+            let edge_distance = px.min(1.0 - px).min(py.min(1.0 - py)).max(0.0);
+            let edge_light = 1.0 - smoothstep01(0.0, band, edge_distance);
+            let admission = edge_light + (1.0 - edge_light) * spill4;
+            let weight = brightness * admission;
+            emission[idx] = [pixel[0] * weight, pixel[1] * weight, pixel[2] * weight, 0.0];
+        }
+    }
+    let soft = softness.clamp(0.0, 1.0);
+    let soft_sq = soft * soft;
+    let combined_axis = 0.408_248_29 * 1.030_776_56;
+    let axis_x = 0.5 * reach + 0.12 * soft_sq;
+    let axis_y = 0.24 * soft_sq;
+    let sigma_x = axis_x * width as f64 * combined_axis;
+    let sigma_y = axis_y * height as f64 * combined_axis;
+    fast_gaussian_blur_anisotropic_premultiplied(&mut emission, width, height, sigma_x, sigma_y);
+    let direct_gain = exp2_approx(exposure);
+    let reflected_gain = exp2_approx(reflection_exposure);
+    let source = pixels.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let base = source[idx];
+            let alpha = base[3].clamp(0.0, 1.0);
+            let direct = [
+                emission[idx][0] * direct_gain,
+                emission[idx][1] * direct_gain,
+                emission[idx][2] * direct_gain,
+            ];
+            let reflected = if reflection {
+                let mirror_y = height - 1 - y;
+                let mirrored = emission[mirror_y * width + x];
+                [
+                    mirrored[0] * reflected_gain * tint[0],
+                    mirrored[1] * reflected_gain * tint[1],
+                    mirrored[2] * reflected_gain * tint[2],
+                ]
+            } else {
+                [0.0; 3]
+            };
+            if alpha <= 1e-12 {
+                continue;
+            }
+            let straight_base = [
+                (base[0] / alpha).clamp(0.0, 1.0),
+                (base[1] / alpha).clamp(0.0, 1.0),
+                (base[2] / alpha).clamp(0.0, 1.0),
+            ];
+            let mut out = [0.0; 4];
+            for channel in 0..3 {
+                let energy = ((direct[channel] + reflected[channel]) * strength).max(0.0);
+                let light = 1.0 - exp_f64(-energy);
+                let value = straight_base[channel] + (1.0 - straight_base[channel]) * light;
+                out[channel] = value.clamp(0.0, 1.0) * alpha;
+            }
+            out[3] = alpha;
+            pixels[idx] = out;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_glow(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    threshold: f64,
+    softness: f64,
+    radius: f64,
+    intensity: f64,
+    tint: Option<[u8; 3]>,
+) {
+    if width == 0 || height == 0 || intensity <= 0.0 {
+        return;
+    }
+    let tint = tint.map(|rgb| {
+        [
+            f64::from(rgb[0]) / 255.0,
+            f64::from(rgb[1]) / 255.0,
+            f64::from(rgb[2]) / 255.0,
+        ]
+    });
+    let mut glow = vec![[0.0_f64; 4]; pixels.len()];
+    let lo = (threshold * (1.0 - softness)).clamp(0.0, 1.0);
+    let denom = (threshold - lo).max(1e-9);
+    for (dst, pixel) in glow.iter_mut().zip(pixels.iter()) {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        if alpha <= 1e-12 {
+            continue;
+        }
+        let color = [
+            (pixel[0] / alpha).clamp(0.0, 1.0),
+            (pixel[1] / alpha).clamp(0.0, 1.0),
+            (pixel[2] / alpha).clamp(0.0, 1.0),
+        ];
+        let luma = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+        let t = ((luma - lo) / denom).clamp(0.0, 1.0);
+        let bright = t * t * (3.0 - 2.0 * t);
+        if bright <= 0.0 {
+            continue;
+        }
+        let source = tint.unwrap_or(color);
+        let weight = bright * alpha;
+        *dst = [
+            source[0] * weight,
+            source[1] * weight,
+            source[2] * weight,
+            weight,
+        ];
+    }
+    if radius > 0.0 {
+        fast_gaussian_blur_premultiplied(&mut glow, width, height, radius);
+    }
+    for (pixel, halo) in pixels.iter_mut().zip(glow.iter()) {
+        let added_alpha = (halo[3] * intensity).clamp(0.0, 1.0);
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        pixel[0] = (pixel[0] + halo[0] * intensity).clamp(0.0, 1.0);
+        pixel[1] = (pixel[1] + halo[1] * intensity).clamp(0.0, 1.0);
+        pixel[2] = (pixel[2] + halo[2] * intensity).clamp(0.0, 1.0);
+        pixel[3] = (alpha + added_alpha * (1.0 - alpha)).clamp(0.0, 1.0);
+    }
+}
+
+fn apply_hue_saturation(pixels: &mut [[f64; 4]], hue: f64, saturation: f64, lightness: f64) {
+    let (sin_h, cos_h) = sin_cos_deg(hue);
+    let hue_matrix = [
+        [
+            0.299 + 0.701 * cos_h + 0.168 * sin_h,
+            0.587 - 0.587 * cos_h + 0.330 * sin_h,
+            0.114 - 0.114 * cos_h - 0.497 * sin_h,
+        ],
+        [
+            0.299 - 0.299 * cos_h - 0.328 * sin_h,
+            0.587 + 0.413 * cos_h + 0.035 * sin_h,
+            0.114 - 0.114 * cos_h + 0.292 * sin_h,
+        ],
+        [
+            0.299 - 0.300 * cos_h + 1.250 * sin_h,
+            0.587 - 0.588 * cos_h - 1.050 * sin_h,
+            0.114 + 0.886 * cos_h - 0.203 * sin_h,
+        ],
+    ];
+    for pixel in pixels.iter_mut() {
+        let alpha = pixel[3];
+        if alpha <= 0.0 {
+            continue;
+        }
+        let color = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha];
+        let mut rotated = [0.0_f64; 3];
+        for row in 0..3 {
+            rotated[row] = hue_matrix[row][0] * color[0]
+                + hue_matrix[row][1] * color[1]
+                + hue_matrix[row][2] * color[2];
+        }
+        let luma = 0.2126 * rotated[0] + 0.7152 * rotated[1] + 0.0722 * rotated[2];
+        for channel in 0..3 {
+            let saturated = luma + (rotated[channel] - luma) * saturation;
+            let value = if lightness >= 0.0 {
+                saturated + (1.0 - saturated) * lightness
+            } else {
+                saturated * (1.0 + lightness)
+            };
+            pixel[channel] = value.clamp(0.0, 1.0) * alpha;
+        }
+    }
+}
+
+fn apply_invert(pixels: &mut [[f64; 4]], amount: f64) {
+    for pixel in pixels.iter_mut() {
+        let alpha = pixel[3];
+        if alpha <= 0.0 {
+            continue;
+        }
+        let color = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha];
+        for channel in 0..3 {
+            let inverted = color[channel] + amount * (1.0 - 2.0 * color[channel]);
+            pixel[channel] = inverted.clamp(0.0, 1.0) * alpha;
+        }
+    }
+}
+
+fn apply_sharpen(pixels: &mut [[f64; 4]], width: usize, height: usize, amount: f64) {
+    if amount <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let factor = amount / 100.0;
+    let source = pixels.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let center = source[y * width + x];
+            let left = source[y * width + x.saturating_sub(1)];
+            let right = source[y * width + (x + 1).min(width - 1)];
+            let up = source[y.saturating_sub(1) * width + x];
+            let down = source[(y + 1).min(height - 1) * width + x];
+            let mut out = [0.0_f64; 4];
+            for c in 0..4 {
+                let neighbor_avg = 0.25 * (left[c] + right[c] + up[c] + down[c]);
+                out[c] = (center[c] + factor * (center[c] - neighbor_avg)).clamp(0.0, 1.0);
+            }
+            pixels[y * width + x] = out;
+        }
+    }
+}
+
+fn apply_unsharp_mask(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    amount: f64,
+    radius: f64,
+    threshold: f64,
+) {
+    if amount <= 0.0 || radius <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut blurred = pixels.to_vec();
+    gaussian_blur_premultiplied(&mut blurred, width, height, radius);
+    let factor = amount / 100.0;
+    for (pixel, blur) in pixels.iter_mut().zip(blurred.iter()) {
+        for c in 0..4 {
+            let diff = pixel[c] - blur[c];
+            if diff.abs() >= threshold {
+                pixel[c] = (pixel[c] + factor * diff).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Applies a display-space post operation in place to premultiplied RGBA pixels.
+///
+/// Returns an explicit error when handed an HDR-only accumulation operation.
+pub fn apply_display_post_op(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    post: &PostOpV2,
+) -> Result<(), String> {
+    if pixels.len() != width.saturating_mul(height) {
+        return Err(format!(
+            "post op buffer length {} does not match {width}x{height}",
+            pixels.len()
+        ));
+    }
+    match post {
+        PostOpV2::Invert { amount } => apply_invert(pixels, *amount),
+        PostOpV2::GaussianBlur { radius } => {
+            gaussian_blur_premultiplied(pixels, width, height, *radius);
+        }
+        PostOpV2::Glow {
+            threshold,
+            softness,
+            radius,
+            intensity,
+            tint,
+        } => apply_glow(
+            pixels, width, height, *threshold, *softness, *radius, *intensity, *tint,
+        ),
+        PostOpV2::HazeFlare {
+            strength,
+            reflection,
+            tint_r,
+            tint_g,
+            tint_b,
+            spillage,
+            softness,
+            reach,
+            exposure,
+            reflection_exposure,
+        } => apply_haze_flare(
+            pixels,
+            width,
+            height,
+            *strength,
+            *reflection,
+            [*tint_r, *tint_g, *tint_b],
+            *spillage,
+            *softness,
+            *reach,
+            *exposure,
+            *reflection_exposure,
+        ),
+        PostOpV2::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+        } => apply_hue_saturation(pixels, *hue, *saturation, *lightness),
+        PostOpV2::Sharpen { amount } => apply_sharpen(pixels, width, height, *amount),
+        PostOpV2::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => apply_unsharp_mask(pixels, width, height, *amount, *radius, *threshold),
+        PostOpV2::Dof { .. }
+        | PostOpV2::Bloom { .. }
+        | PostOpV2::Exposure { .. }
+        | PostOpV2::ToneMap { .. } => {
+            return Err(format!(
+                "post operation `{}` requires the linear-HDR accumulation buffer",
+                display_post_name(post)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn display_post_name(post: &PostOpV2) -> &'static str {
+    match post {
+        PostOpV2::Invert { .. } => "invert",
+        PostOpV2::GaussianBlur { .. } => "gaussian_blur",
+        PostOpV2::Glow { .. } => "glow",
+        PostOpV2::HazeFlare { .. } => "haze_flare",
+        PostOpV2::HueSaturation { .. } => "hue_saturation",
+        PostOpV2::Sharpen { .. } => "sharpen",
+        PostOpV2::UnsharpMask { .. } => "unsharp_mask",
+        PostOpV2::Dof { .. } => "dof",
+        PostOpV2::Bloom { .. } => "bloom",
+        PostOpV2::Exposure { .. } => "exposure",
+        PostOpV2::ToneMap { .. } => "tone_map",
+    }
+}
+
+/// Linear-HDR framebuffer with per-pixel linear view-space depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HdrBuffer {
+    /// Buffer width in pixels.
+    pub width: usize,
+    /// Buffer height in pixels.
+    pub height: usize,
+    /// Row-major linear premultiplied RGBA pixels.
+    pub rgba: Vec<[f64; 4]>,
+    /// Row-major linear view-space depth.
+    pub depth: Vec<f64>,
+}
+
+impl HdrBuffer {
+    /// Creates a transparent black HDR buffer with infinite depth.
+    #[must_use]
+    pub fn new(width: usize, height: usize) -> Self {
+        let len = width.saturating_mul(height);
+        Self {
+            width,
+            height,
+            rgba: vec![[0.0; 4]; len],
+            depth: vec![f64::INFINITY; len],
+        }
+    }
+}
+
+/// Converts premultiplied display-space sRGB RGBA plus depth into linear HDR
+/// composited over `background_srgb`.
+#[must_use]
+pub fn display_rgba_to_hdr(
+    width: usize,
+    height: usize,
+    premultiplied_srgb: &[[f64; 4]],
+    depth: &[f64],
+    background_srgb: [f64; 3],
+) -> HdrBuffer {
+    let background = srgb_rgb_to_linear(background_srgb);
+    let mut rgba = Vec::with_capacity(width.saturating_mul(height));
+    for pixel in premultiplied_srgb {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        let mut out = [0.0_f64; 4];
+        if alpha > 1.0e-12 {
+            for channel in 0..3 {
+                let straight = (pixel[channel] / alpha).clamp(0.0, 1.0);
+                let linear_premul = srgb_to_linear(straight) * alpha;
+                out[channel] = linear_premul + background[channel] * (1.0 - alpha);
+            }
+        } else {
+            out[..3].copy_from_slice(&background);
+        }
+        out[3] = 1.0;
+        rgba.push(out);
+    }
+    HdrBuffer {
+        width,
+        height,
+        rgba,
+        depth: depth.to_vec(),
+    }
+}
+
+/// Nearest-neighbor-center autofocus on a deterministic center window.
+#[must_use]
+pub fn autofocus_center_depth(width: usize, height: usize, depth: &[f64]) -> Option<f64> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = width.checked_mul(height)?;
+    if depth.len() != expected {
+        return None;
+    }
+    let window_width = width.div_ceil(AF_CENTER_WINDOW_DIVISOR).max(1).min(width);
+    let window_height = height.div_ceil(AF_CENTER_WINDOW_DIVISOR).max(1).min(height);
+    let x0 = width.saturating_sub(window_width) / 2;
+    let y0 = height.saturating_sub(window_height) / 2;
+    let mut best: Option<f64> = None;
+    for y in y0..y0 + window_height {
+        for x in x0..x0 + window_width {
+            let z = depth[y * width + x];
+            if z.is_finite() && z > 0.0 {
+                best = Some(best.map_or(z, |current| current.min(z)));
+            }
+        }
+    }
+    best
+}
+
+fn thin_lens_coc_mm(focal_length_mm: f64, f_stop: f64, focus_distance: f64, z: f64) -> f64 {
+    let denominator = f_stop * (focus_distance - focal_length_mm);
+    if denominator.abs() <= 1.0e-15 || focal_length_mm <= 0.0 || z <= 0.0 {
+        return 0.0;
+    }
+    let lens_term = (focal_length_mm * focal_length_mm) / denominator;
+    let depth_term = if z.is_finite() {
+        (z - focus_distance).abs() / z
+    } else {
+        1.0
+    };
+    (depth_term * lens_term).abs()
+}
+
+fn coc_mm_to_pixels(coc_mm: f64, image_width: usize, sensor_width_mm: f64) -> f64 {
+    if sensor_width_mm <= 0.0 || image_width == 0 {
+        return 0.0;
+    }
+    coc_mm * image_width as f64 / sensor_width_mm
+}
+
+fn bilinear_rgba(source: &[[f64; 4]], width: usize, height: usize, sx: f64, sy: f64) -> [f64; 4] {
+    let fx = (sx - 0.5).clamp(0.0, width.saturating_sub(1) as f64);
+    let fy = (sy - 0.5).clamp(0.0, height.saturating_sub(1) as f64);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+    let p00 = source[y0 * width + x0];
+    let p10 = source[y0 * width + x1];
+    let p01 = source[y1 * width + x0];
+    let p11 = source[y1 * width + x1];
+    let mut out = [0.0_f64; 4];
+    for channel in 0..4 {
+        let top = p00[channel] * (1.0 - tx) + p10[channel] * tx;
+        let bottom = p01[channel] * (1.0 - tx) + p11[channel] * tx;
+        out[channel] = top * (1.0 - ty) + bottom * ty;
+    }
+    out
+}
+
+/// Applies depth-aware thin-lens gather bokeh to a linear-HDR buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dof_hdr(
+    buffer: &mut HdrBuffer,
+    focal_length_mm: f64,
+    sensor_width_mm: f64,
+    f_stop: f64,
+    max_coc_px: f64,
+    focus_distance: Option<f64>,
+) -> Result<(), String> {
+    if buffer.width == 0 || buffer.height == 0 || max_coc_px <= 0.0 {
+        return Ok(());
+    }
+    let focus_distance = match focus_distance {
+        Some(value) => value,
+        None => match autofocus_center_depth(buffer.width, buffer.height, &buffer.depth) {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+    };
+    if !focus_distance.is_finite() || focus_distance <= focal_length_mm {
+        return Err(format!(
+            "dof focus_distance must be finite and > focal_length_mm ({focal_length_mm}), found {focus_distance}"
+        ));
+    }
+    let width = buffer.width;
+    let height = buffer.height;
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| "dof buffer dimensions overflow".to_string())?;
+    if buffer.rgba.len() != expected || buffer.depth.len() != expected {
+        return Err("dof buffer length does not match width*height".to_string());
+    }
+    let coc_px = |z: f64| -> f64 {
+        if z.is_finite() && z > 0.0 {
+            let mm = thin_lens_coc_mm(focal_length_mm, f_stop, focus_distance, z);
+            coc_mm_to_pixels(mm, width, sensor_width_mm)
+                .abs()
+                .min(max_coc_px)
+        } else {
+            let infinite = thin_lens_coc_mm(focal_length_mm, f_stop, focus_distance, f64::INFINITY);
+            coc_mm_to_pixels(infinite, width, sensor_width_mm)
+                .abs()
+                .min(max_coc_px)
+        }
+    };
+    let mut coc = Vec::with_capacity(expected);
+    let mut any_blur = false;
+    for &depth in &buffer.depth {
+        let radius = coc_px(depth);
+        if radius >= 0.5 {
+            any_blur = true;
+        }
+        coc.push(radius);
+    }
+    if !any_blur {
+        return Ok(());
+    }
+    let source = buffer.rgba.clone();
+    let mut output = source.clone();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            let center_radius = coc[index];
+            if center_radius < 0.5 {
+                continue;
+            }
+            let taps: usize = if center_radius < 2.0 {
+                8
+            } else if center_radius < 6.0 {
+                16
+            } else {
+                32
+            };
+            let center_depth = buffer.depth[index];
+            let mut acc = [0.0_f64; 4];
+            let mut weight_sum = 0.0;
+            for channel in 0..4 {
+                acc[channel] += source[index][channel];
+            }
+            weight_sum += 1.0;
+            for k in 0..taps {
+                let fraction = (k as f64 + 0.5) / taps as f64;
+                let radius = center_radius * sqrt_f64(fraction);
+                let (sin_t, cos_t) = sin_cos_rad(k as f64 * GOLDEN_ANGLE);
+                let sx = x as f64 + radius * cos_t;
+                let sy = y as f64 + radius * sin_t;
+                let neighbor_x = sx.floor().clamp(0.0, (width - 1) as f64) as usize;
+                let neighbor_y = sy.floor().clamp(0.0, (height - 1) as f64) as usize;
+                let neighbor_index = neighbor_y * width + neighbor_x;
+                let neighbor_radius = coc[neighbor_index];
+                let neighbor_depth = buffer.depth[neighbor_index];
+                let weight = if neighbor_depth.is_finite()
+                    && center_depth.is_finite()
+                    && neighbor_depth > center_depth + 1.0e-3
+                {
+                    (neighbor_radius / radius.max(1.0e-6)).clamp(0.0, 1.0)
+                } else {
+                    (neighbor_radius / radius.max(1.0e-6)).clamp(0.05, 1.0)
+                };
+                if weight > 0.0 {
+                    let sample = bilinear_rgba(&source, width, height, sx, sy);
+                    for channel in 0..4 {
+                        acc[channel] += sample[channel] * weight;
+                    }
+                    weight_sum += weight;
+                }
+            }
+            if weight_sum > 0.0 {
+                for channel in 0..4 {
+                    output[index][channel] = acc[channel] / weight_sum;
+                }
+            }
+        }
+    }
+    buffer.rgba = output;
+    Ok(())
+}
+
+struct OpticalPlane {
+    width: usize,
+    height: usize,
+    pixels: Vec<[f64; 4]>,
+}
+
+fn linear_gaussian_kernel(sigma: f64) -> Vec<f64> {
+    if !sigma.is_finite() || sigma <= 1.0e-9 {
+        return vec![1.0];
+    }
+    let half = ((3.0 * sigma).ceil()).clamp(1.0, 128.0) as i64;
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    let mut kernel = Vec::with_capacity((half * 2 + 1) as usize);
+    let mut sum = 0.0;
+    for i in -half..=half {
+        let x = i as f64;
+        let weight = exp_f64(-(x * x) * inv2s2);
+        kernel.push(weight);
+        sum += weight;
+    }
+    if sum > 0.0 {
+        for weight in &mut kernel {
+            *weight /= sum;
+        }
+    }
+    kernel
+}
+
+fn plane_from_bright_pass(buffer: &HdrBuffer, threshold: f64, soft_knee: f64) -> OpticalPlane {
+    let mut pixels = Vec::with_capacity(buffer.rgba.len());
+    let knee = soft_knee;
+    for pixel in &buffer.rgba {
+        let rgb = [pixel[0], pixel[1], pixel[2]];
+        let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let factor = if knee > 1.0e-12 {
+            if luma <= threshold - knee {
+                0.0
+            } else if luma < threshold + knee {
+                let soft = luma - threshold + knee;
+                let contribution = soft * soft / (4.0 * knee);
+                contribution / luma.max(1.0e-12)
+            } else {
+                (luma - threshold) / luma.max(1.0e-12)
+            }
+        } else if luma > threshold {
+            (luma - threshold) / luma.max(1.0e-12)
+        } else {
+            0.0
+        };
+        pixels.push([rgb[0] * factor, rgb[1] * factor, rgb[2] * factor, 1.0]);
+    }
+    OpticalPlane {
+        width: buffer.width,
+        height: buffer.height,
+        pixels,
+    }
+}
+
+fn blur_plane(plane: &OpticalPlane, sigma: f64) -> OpticalPlane {
+    let kernel = linear_gaussian_kernel(sigma);
+    let half = (kernel.len() / 2) as i64;
+    let width = plane.width;
+    let height = plane.height;
+    let mut temp = vec![[0.0_f64; 4]; plane.pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sx = (x as i64 + k as i64 - half).clamp(0, width as i64 - 1) as usize;
+                let pixel = plane.pixels[y * width + sx];
+                for channel in 0..4 {
+                    acc[channel] += pixel[channel] * weight;
+                }
+            }
+            temp[y * width + x] = acc;
+        }
+    }
+    let mut out = vec![[0.0_f64; 4]; plane.pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sy = (y as i64 + k as i64 - half).clamp(0, height as i64 - 1) as usize;
+                let pixel = temp[sy * width + x];
+                for channel in 0..4 {
+                    acc[channel] += pixel[channel] * weight;
+                }
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    OpticalPlane {
+        width,
+        height,
+        pixels: out,
+    }
+}
+
+fn resample_axis_box(
+    source: &[[f64; 4]],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    horizontal: bool,
+) -> Vec<[f64; 4]> {
+    if horizontal {
+        let mut out = vec![[0.0_f64; 4]; dst_w * src_h];
+        let scale = src_w as f64 / dst_w.max(1) as f64;
+        for y in 0..src_h {
+            for x in 0..dst_w {
+                let start = x as f64 * scale;
+                let end = (x + 1) as f64 * scale;
+                let mut acc = [0.0_f64; 4];
+                let mut weight_sum = 0.0;
+                let first = start.floor() as usize;
+                let last = end.ceil().min(src_w as f64) as usize;
+                for sx in first..last.min(src_w) {
+                    let overlap = (end.min(sx as f64 + 1.0) - start.max(sx as f64)).max(0.0);
+                    if overlap <= 0.0 {
+                        continue;
+                    }
+                    let pixel = source[y * src_w + sx];
+                    for channel in 0..4 {
+                        acc[channel] += pixel[channel] * overlap;
+                    }
+                    weight_sum += overlap;
+                }
+                if weight_sum > 0.0 {
+                    for channel in &mut acc {
+                        *channel /= weight_sum;
+                    }
+                }
+                out[y * dst_w + x] = acc;
+            }
+        }
+        out
+    } else {
+        let mut out = vec![[0.0_f64; 4]; src_w * dst_w];
+        let scale = src_h as f64 / dst_w.max(1) as f64;
+        for y in 0..dst_w {
+            let start = y as f64 * scale;
+            let end = (y + 1) as f64 * scale;
+            let first = start.floor() as usize;
+            let last = end.ceil().min(src_h as f64) as usize;
+            for x in 0..src_w {
+                let mut acc = [0.0_f64; 4];
+                let mut weight_sum = 0.0;
+                for sy in first..last.min(src_h) {
+                    let overlap = (end.min(sy as f64 + 1.0) - start.max(sy as f64)).max(0.0);
+                    if overlap <= 0.0 {
+                        continue;
+                    }
+                    let pixel = source[sy * src_w + x];
+                    for channel in 0..4 {
+                        acc[channel] += pixel[channel] * overlap;
+                    }
+                    weight_sum += overlap;
+                }
+                if weight_sum > 0.0 {
+                    for channel in &mut acc {
+                        *channel /= weight_sum;
+                    }
+                }
+                out[y * src_w + x] = acc;
+            }
+        }
+        out
+    }
+}
+
+fn downsample_plane(plane: &OpticalPlane) -> OpticalPlane {
+    let out_w = plane.width.max(1).div_ceil(2);
+    let out_h = plane.height.max(1).div_ceil(2);
+    let horizontal = resample_axis_box(&plane.pixels, plane.width, plane.height, out_w, true);
+    let pixels = resample_axis_box(&horizontal, out_w, plane.height, out_h, false);
+    OpticalPlane {
+        width: out_w,
+        height: out_h,
+        pixels,
+    }
+}
+
+fn upsample_plane(plane: &OpticalPlane, out_w: usize, out_h: usize) -> Vec<[f64; 4]> {
+    let mut out = vec![[0.0_f64; 4]; out_w * out_h];
+    let src_w = plane.width;
+    let src_h = plane.height;
+    for y in 0..out_h {
+        let src_y = ((y as f64 + 0.5) * src_h as f64 / out_h as f64) - 0.5;
+        for x in 0..out_w {
+            let src_x = ((x as f64 + 0.5) * src_w as f64 / out_w as f64) - 0.5;
+            let fx = src_x.clamp(0.0, src_w.saturating_sub(1) as f64);
+            let fy = src_y.clamp(0.0, src_h.saturating_sub(1) as f64);
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+            let tx = fx - x0 as f64;
+            let ty = fy - y0 as f64;
+            let p00 = plane.pixels[y0 * src_w + x0];
+            let p10 = plane.pixels[y0 * src_w + x1];
+            let p01 = plane.pixels[y1 * src_w + x0];
+            let p11 = plane.pixels[y1 * src_w + x1];
+            let mut pixel = [0.0_f64; 4];
+            for channel in 0..4 {
+                let top = p00[channel] * (1.0 - tx) + p10[channel] * tx;
+                let bottom = p01[channel] * (1.0 - tx) + p11[channel] * tx;
+                pixel[channel] = top * (1.0 - ty) + bottom * ty;
+            }
+            out[y * out_w + x] = pixel;
+        }
+    }
+    out
+}
+
+/// Applies energy-conserving optical bloom/glare in linear HDR.
+pub fn apply_bloom_hdr(
+    buffer: &mut HdrBuffer,
+    threshold: f64,
+    soft_knee: f64,
+    intensity: f64,
+    octaves: u32,
+) {
+    if buffer.width == 0 || buffer.height == 0 || intensity <= 0.0 {
+        return;
+    }
+    let full_w = buffer.width;
+    let full_h = buffer.height;
+    let mut levels = Vec::with_capacity(octaves as usize + 1);
+    let mut current = blur_plane(&plane_from_bright_pass(buffer, threshold, soft_knee), 1.0);
+    levels.push(OpticalPlane {
+        width: current.width,
+        height: current.height,
+        pixels: current.pixels.clone(),
+    });
+    for _ in 0..octaves {
+        let down = downsample_plane(&current);
+        let blurred = blur_plane(&down, 1.0);
+        current = blurred;
+        levels.push(OpticalPlane {
+            width: current.width,
+            height: current.height,
+            pixels: current.pixels.clone(),
+        });
+    }
+    let mut weights = Vec::with_capacity(levels.len());
+    let mut weight = 1.0_f64;
+    let mut weight_total = 0.0_f64;
+    for _ in 0..levels.len() {
+        weights.push(weight);
+        weight_total += weight;
+        weight *= 0.5;
+    }
+    let expected = full_w * full_h;
+    let mut bloom_full = vec![[0.0_f64; 4]; expected];
+    for (level, raw_weight) in levels.iter().zip(weights.iter()) {
+        let weight = raw_weight / weight_total;
+        let upsampled = upsample_plane(level, full_w, full_h);
+        for (acc, sample) in bloom_full.iter_mut().zip(upsampled.iter()) {
+            for channel in 0..4 {
+                acc[channel] += sample[channel] * weight;
+            }
+        }
+    }
+    for (dst, halo) in buffer.rgba.iter_mut().zip(bloom_full.iter()) {
+        for channel in 0..3 {
+            dst[channel] += halo[channel] * intensity;
+        }
+    }
+}
+
+/// Multiplies RGB channels of a linear-HDR buffer by `2^ev`.
+pub fn apply_exposure(buffer: &mut HdrBuffer, ev: f64) {
+    let scale = pow_f64(2.0, ev);
+    for pixel in &mut buffer.rgba {
+        for channel in &mut pixel[..3] {
+            *channel *= scale;
+        }
+    }
+}
+
+fn reinhard_channel(x: f64) -> f64 {
+    let x = x.max(0.0);
+    if !x.is_finite() {
+        return 1.0;
+    }
+    x / (1.0 + x)
+}
+
+fn aces_filmic_channel(x: f64) -> f64 {
+    const A: f64 = 2.51;
+    const B: f64 = 0.03;
+    const C: f64 = 2.43;
+    const D: f64 = 0.59;
+    const E: f64 = 0.14;
+    let x = x.max(0.0);
+    if !x.is_finite() {
+        return 1.0;
+    }
+    let mapped = (x * (A * x + B)) / (x * (C * x + D) + E);
+    mapped.clamp(0.0, 1.0)
+}
+
+const AGX_INSET: [[f64; 3]; 3] = [
+    [0.842_479_062_253_094, 0.078_433_6, 0.079_223_745_147_764_3],
+    [
+        0.042_328_242_261_012_3,
+        0.878_468_636_469_772,
+        0.079_166_127_460_543_4,
+    ],
+    [0.042_375_654_905_705_1, 0.078_433_6, 0.879_142_973_793_104],
+];
+
+const AGX_OUTSET: [[f64; 3]; 3] = [
+    [
+        1.196_879_005_120_17,
+        -0.098_020_881_140_136_8,
+        -0.099_029_744_079_720_5,
+    ],
+    [
+        -0.052_896_851_757_456_2,
+        1.151_903_129_904_17,
+        -0.098_961_176_844_843_3,
+    ],
+    [
+        -0.052_971_635_514_443_8,
+        -0.098_043_450_117_124_1,
+        1.151_073_672_641_16,
+    ],
+];
+
+const AGX_MIN_EV: f64 = -12.473_93;
+const AGX_MAX_EV: f64 = 4.026_069;
+
+fn mat3_mul_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn agx_rgb(rgb: [f64; 3]) -> [f64; 3] {
+    let inset = mat3_mul_vec(AGX_INSET, rgb.map(|v| v.max(0.0)));
+    let mut encoded = [0.0_f64; 3];
+    for channel in 0..3 {
+        let safe = inset[channel].max(1.0e-10);
+        let log_c = ln_f64(safe) / LN2;
+        let normalized = ((log_c - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV)).clamp(0.0, 1.0);
+        encoded[channel] = normalized * normalized * (3.0 - 2.0 * normalized);
+    }
+    let outset = mat3_mul_vec(AGX_OUTSET, encoded);
+    [
+        outset[0].clamp(0.0, 1.0),
+        outset[1].clamp(0.0, 1.0),
+        outset[2].clamp(0.0, 1.0),
+    ]
+}
+
+fn tone_map_rgb(mode: ToneMapMode, rgb: [f64; 3]) -> [f64; 3] {
+    match mode {
+        ToneMapMode::None => rgb.map(|value| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else if value.is_sign_positive() {
+                1.0
+            } else {
+                0.0
+            }
+        }),
+        ToneMapMode::Reinhard => rgb.map(reinhard_channel),
+        ToneMapMode::AcesFilmic => rgb.map(aces_filmic_channel),
+        ToneMapMode::Agx => agx_rgb(rgb),
+    }
+}
+
+/// Tone-maps a linear-HDR buffer to sRGB-encoded normalized RGB.
+#[must_use]
+pub fn tonemap_hdr_to_srgb(buffer: &HdrBuffer, mode: ToneMapMode) -> Vec<[f64; 3]> {
+    buffer
+        .rgba
+        .iter()
+        .map(|pixel| linear_rgb_to_srgb(tone_map_rgb(mode, [pixel[0], pixel[1], pixel[2]])))
+        .collect()
+}

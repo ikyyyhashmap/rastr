@@ -5,20 +5,25 @@
 //! applies undrawn instructions in order to a freshly allocated RGBA8
 //! framebuffer with a `f64` depth buffer.
 //!
-//! Supported instructions in the v0.2 vertical slice:
+//! Supported instructions:
 //! - `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`
 //! - `SetCamera` (true pinhole `focal = cos_half / sin_half`)
-//! - `DrawQuad3D` (perspective-correct solid/textured quad, depth test,
-//!   Porter-Duff source-over blending)
-//!
-//! Composite/target instructions return an explicit
-//! [`BackendError::UnsupportedV2Op`] error instead of silently doing nothing.
+//! - `DrawQuad3D` (perspective-correct solid/textured quad, optional Z-buffer
+//!   participation, Porter-Duff and separable blend modes, mask sampling)
+//! - `PostOp` display effects and linear-HDR physical camera operations
+//! - `BeginShutter` / `EndShutterSample` temporal accumulation
 
 use crate::BackendError;
+use rastr_ir::post::{
+    HdrBuffer, apply_bloom_hdr, apply_display_post_op, apply_dof_hdr, apply_exposure,
+    display_rgba_to_hdr, tonemap_hdr_to_srgb,
+};
 use rastr_ir::v2::{
-    CameraV2, DrawQuad3DV2, MaskMode, OpV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2,
+    BlendMode, CameraV2, DrawQuad3DV2, MaskMode, OpV2, PixelFormat, PostOpV2, ProgramV2,
+    ResourcePoolV2, TextureV2,
 };
 use rastr_ir::{FrameHeader, IrError};
+use std::collections::BTreeMap;
 
 const QUAD_UVS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
@@ -32,6 +37,25 @@ pub fn execute_frame_v2(
     pool: &ResourcePoolV2,
 ) -> Result<Vec<u8>, BackendError> {
     program.validate_with_pool(pool)?;
+    execute_frame_v2_inner(program, pool)
+}
+
+/// Executes a v0.2 program whose pool has already been content-validated once.
+///
+/// Performs structural validation plus texture/mask reference checks without
+/// re-hashing the entire shared resource pool on every frame.
+pub fn execute_frame_v2_with_validated_pool(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+) -> Result<Vec<u8>, BackendError> {
+    program.validate_references(pool)?;
+    execute_frame_v2_inner(program, pool)
+}
+
+fn execute_frame_v2_inner(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+) -> Result<Vec<u8>, BackendError> {
     let header = &program.header;
     let width = usize::try_from(header.width).map_err(|_| BackendError::FramebufferOverflow {
         width: header.width,
@@ -49,13 +73,10 @@ pub fn execute_frame_v2(
             height: header.height,
         })?;
 
-    let mut canvas = Canvas {
-        framebuffer: vec![0_u8; total_bytes],
-        depth: vec![f64::INFINITY; pixels],
-        width,
-        height,
-    };
+    let mut canvas = Canvas::new(width, height, total_bytes, pixels);
     let mut camera: Option<CameraFrame> = None;
+    let mut accum: Option<Accum> = None;
+    let mut texture_opaque: BTreeMap<u32, bool> = BTreeMap::new();
 
     for (op_index, op) in program.ops.iter().enumerate() {
         match op {
@@ -151,47 +172,197 @@ pub fn execute_frame_v2(
                 let Some(active_camera) = camera.as_ref() else {
                     return Err(BackendError::MissingCamera { op_index });
                 };
-                if quad.blend != rastr_ir::v2::BlendMode::SrcOver {
-                    return Err(BackendError::UnsupportedBlendMode {
+                let texture = resolve_texture(op_index, pool, quad.texture)?;
+                let mask = resolve_texture(op_index, pool, quad.mask)?;
+                let texture_is_opaque = match texture {
+                    Some(tex) => *texture_opaque
+                        .entry(tex.id)
+                        .or_insert_with(|| tex.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255)),
+                    None => true,
+                };
+                let opaque = quad.depth_test
+                    && quad.opacity == 255
+                    && quad.tint[3] == 255
+                    && quad.blend == BlendMode::SrcOver
+                    && quad.mask.is_none()
+                    && texture_is_opaque;
+                draw_quad(
+                    op_index,
+                    active_camera,
+                    quad,
+                    texture,
+                    mask,
+                    opaque,
+                    op_index,
+                    &mut canvas,
+                )?;
+            }
+            OpV2::PostOp(post) => match post {
+                PostOpV2::Dof {
+                    focal_length_mm,
+                    sensor_width_mm,
+                    f_stop,
+                    max_coc_px,
+                    focus_distance,
+                } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "dof requires an active shutter accumulation".to_string(),
+                        });
+                    };
+                    if state.count == 0 {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "dof requires at least one shutter sample".to_string(),
+                        });
+                    }
+                    apply_dof_hdr(
+                        &mut state.hdr,
+                        *focal_length_mm,
+                        *sensor_width_mm,
+                        *f_stop,
+                        *max_coc_px,
+                        *focus_distance,
+                    )
+                    .map_err(|message| BackendError::V2State { op_index, message })?;
+                }
+                PostOpV2::Bloom {
+                    threshold,
+                    soft_knee,
+                    intensity,
+                    octaves,
+                } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "bloom requires an active shutter accumulation".to_string(),
+                        });
+                    };
+                    if state.count == 0 {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "bloom requires at least one shutter sample".to_string(),
+                        });
+                    }
+                    apply_bloom_hdr(&mut state.hdr, *threshold, *soft_knee, *intensity, *octaves);
+                }
+                PostOpV2::Exposure { ev } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "exposure requires an active shutter accumulation".to_string(),
+                        });
+                    };
+                    apply_exposure(&mut state.hdr, *ev);
+                }
+                PostOpV2::ToneMap { mode } => {
+                    let Some(state) = accum.take() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "tone_map requires an active shutter accumulation".to_string(),
+                        });
+                    };
+                    if state.count < state.samples {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "tone_map received {} of {} shutter samples",
+                                state.count, state.samples
+                            ),
+                        });
+                    }
+                    let srgb = tonemap_hdr_to_srgb(&state.hdr, *mode);
+                    for (dst, pixel) in canvas.framebuffer.chunks_exact_mut(4).zip(srgb.iter()) {
+                        dst.copy_from_slice(&[
+                            to_u8(pixel[0]),
+                            to_u8(pixel[1]),
+                            to_u8(pixel[2]),
+                            255,
+                        ]);
+                    }
+                    canvas.reset_depth();
+                }
+                _ => {
+                    if accum.is_some() {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "display post op cannot run inside shutter accumulation"
+                                .to_string(),
+                        });
+                    }
+                    let mut rgba = canvas_to_premultiplied(&canvas);
+                    apply_display_post_op(&mut rgba, width, height, post)
+                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                    write_premultiplied_to_canvas(&mut canvas, &rgba);
+                }
+            },
+            OpV2::BeginShutter {
+                samples,
+                background,
+            } => {
+                if accum.is_some() {
+                    return Err(BackendError::V2State {
                         op_index,
-                        mode: quad.blend.token(),
+                        message: "nested begin_shutter is not allowed".to_string(),
                     });
                 }
-                let texture = match quad.texture {
-                    Some(texture_id) => {
-                        let texture =
-                            pool.texture(texture_id)
-                                .ok_or(BackendError::UnknownTexture {
-                                    op_index,
-                                    texture_id,
-                                })?;
-                        if texture.format != PixelFormat::Rgba8Unorm {
-                            return Err(BackendError::UnsupportedTextureFormat {
-                                op_index,
-                                texture_id,
-                            });
-                        }
-                        Some(texture)
-                    }
-                    None => None,
+                canvas.clear_transparent();
+                accum = Some(Accum {
+                    samples: *samples,
+                    count: 0,
+                    background_srgb: [
+                        f64::from(background[0]) / 255.0,
+                        f64::from(background[1]) / 255.0,
+                        f64::from(background[2]) / 255.0,
+                    ],
+                    hdr: HdrBuffer::new(width, height),
+                    depth_sum: vec![0.0; pixels],
+                    depth_weight: vec![0.0; pixels],
+                });
+            }
+            OpV2::EndShutterSample => {
+                let Some(state) = accum.as_mut() else {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: "end_shutter_sample without begin_shutter".to_string(),
+                    });
                 };
-                let mask = match quad.mask {
-                    Some(mask_id) => {
-                        let mask = pool.texture(mask_id).ok_or(BackendError::UnknownTexture {
-                            op_index,
-                            texture_id: mask_id,
-                        })?;
-                        if mask.format != PixelFormat::Rgba8Unorm {
-                            return Err(BackendError::UnsupportedTextureFormat {
-                                op_index,
-                                texture_id: mask_id,
-                            });
-                        }
-                        Some(mask)
+                if state.count >= state.samples {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "end_shutter_sample exceeds configured {} samples",
+                            state.samples
+                        ),
+                    });
+                }
+                let premul = canvas_to_premultiplied(&canvas);
+                let sample = display_rgba_to_hdr(
+                    width,
+                    height,
+                    &premul,
+                    &canvas.depth_out,
+                    state.background_srgb,
+                );
+                let weight = 1.0 / f64::from(state.samples);
+                for (index, src) in sample.rgba.iter().enumerate() {
+                    for channel in 0..4 {
+                        state.hdr.rgba[index][channel] += src[channel] * weight;
                     }
-                    None => None,
-                };
-                draw_quad(op_index, active_camera, quad, texture, mask, &mut canvas)?;
+                    let depth = canvas.depth_out[index];
+                    if depth.is_finite() {
+                        state.depth_sum[index] += depth * weight;
+                        state.depth_weight[index] += weight;
+                    }
+                    state.hdr.depth[index] = if state.depth_weight[index] > 0.0 {
+                        state.depth_sum[index] / state.depth_weight[index]
+                    } else {
+                        f64::INFINITY
+                    };
+                }
+                state.count += 1;
+                canvas.clear_transparent();
             }
             OpV2::CompositeTarget { .. } => {
                 return Err(BackendError::UnsupportedV2Op {
@@ -230,11 +401,100 @@ pub fn execute_rbc_v2(
     Ok((program.header, framebuffer))
 }
 
+struct Accum {
+    samples: u32,
+    count: u32,
+    background_srgb: [f64; 3],
+    hdr: HdrBuffer,
+    depth_sum: Vec<f64>,
+    depth_weight: Vec<f64>,
+}
+
 struct Canvas {
     framebuffer: Vec<u8>,
-    depth: Vec<f64>,
+    z_buffer: Vec<f64>,
+    depth_out: Vec<f64>,
+    order_out: Vec<usize>,
     width: usize,
     height: usize,
+}
+
+impl Canvas {
+    fn new(width: usize, height: usize, total_bytes: usize, pixels: usize) -> Self {
+        Self {
+            framebuffer: vec![0_u8; total_bytes],
+            z_buffer: vec![f64::INFINITY; pixels],
+            depth_out: vec![f64::INFINITY; pixels],
+            order_out: vec![0; pixels],
+            width,
+            height,
+        }
+    }
+
+    fn clear_transparent(&mut self) {
+        self.framebuffer.fill(0);
+        self.reset_depth();
+    }
+
+    fn reset_depth(&mut self) {
+        self.z_buffer.fill(f64::INFINITY);
+        self.depth_out.fill(f64::INFINITY);
+        self.order_out.fill(0);
+    }
+}
+
+fn resolve_texture(
+    op_index: usize,
+    pool: &ResourcePoolV2,
+    texture_id: Option<u32>,
+) -> Result<Option<&TextureV2>, BackendError> {
+    match texture_id {
+        Some(id) => {
+            let texture = pool.texture(id).ok_or(BackendError::UnknownTexture {
+                op_index,
+                texture_id: id,
+            })?;
+            if texture.format != PixelFormat::Rgba8Unorm {
+                return Err(BackendError::UnsupportedTextureFormat {
+                    op_index,
+                    texture_id: id,
+                });
+            }
+            Ok(Some(texture))
+        }
+        None => Ok(None),
+    }
+}
+
+fn canvas_to_premultiplied(canvas: &Canvas) -> Vec<[f64; 4]> {
+    canvas
+        .framebuffer
+        .chunks_exact(4)
+        .map(|pixel| {
+            let alpha = f64::from(pixel[3]) / 255.0;
+            [
+                f64::from(pixel[0]) / 255.0 * alpha,
+                f64::from(pixel[1]) / 255.0 * alpha,
+                f64::from(pixel[2]) / 255.0 * alpha,
+                alpha,
+            ]
+        })
+        .collect()
+}
+
+fn write_premultiplied_to_canvas(canvas: &mut Canvas, pixels: &[[f64; 4]]) {
+    for (dst, src) in canvas.framebuffer.chunks_exact_mut(4).zip(pixels.iter()) {
+        let alpha = src[3].clamp(0.0, 1.0);
+        if alpha <= 1e-12 {
+            dst.fill(0);
+            continue;
+        }
+        let inv = 1.0 / alpha;
+        dst[0] = to_u8(src[0] * inv);
+        dst[1] = to_u8(src[1] * inv);
+        dst[2] = to_u8(src[2] * inv);
+        dst[3] = to_u8(alpha);
+    }
 }
 
 pub(crate) struct CameraFrame {
@@ -423,12 +683,15 @@ struct QuadDraw<'a> {
     mask: Option<&'a TextureV2>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_quad(
     op_index: usize,
     camera: &CameraFrame,
     quad: &DrawQuad3DV2,
     texture: Option<&TextureV2>,
     mask: Option<&TextureV2>,
+    opaque: bool,
+    order: usize,
     canvas: &mut Canvas,
 ) -> Result<(), BackendError> {
     let mut polygon: Vec<QuadVertex> = quad
@@ -469,7 +732,15 @@ fn draw_quad(
         mask,
     };
     for index in 1..screen.len() - 1 {
-        rasterize_triangle(screen[0], screen[index], screen[index + 1], &draw, canvas);
+        rasterize_triangle(
+            screen[0],
+            screen[index],
+            screen[index + 1],
+            &draw,
+            opaque,
+            order,
+            canvas,
+        );
     }
     Ok(())
 }
@@ -526,6 +797,8 @@ fn rasterize_triangle(
     v1: ScreenVertex,
     v2: ScreenVertex,
     draw: &QuadDraw<'_>,
+    opaque: bool,
+    order: usize,
     canvas: &mut Canvas,
 ) {
     let a = v0;
@@ -576,10 +849,10 @@ fn rasterize_triangle(
             let v =
                 (w0 * a.inv_z * a.uv[1] + w1 * b.inv_z * b.uv[1] + w2 * c.inv_z * c.uv[1]) / denom;
             let index = y * canvas.width + x;
-            let Some(existing_depth) = canvas.depth.get(index).copied() else {
+            let Some(existing_depth) = canvas.z_buffer.get(index).copied() else {
                 continue;
             };
-            if z > existing_depth {
+            if draw.quad.depth_test && z > existing_depth + 1e-9 {
                 continue;
             }
             let color = shade(draw, [u, v]);
@@ -588,22 +861,72 @@ fn rasterize_triangle(
                 continue;
             }
             let base = index * 4;
+            if opaque {
+                if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[
+                        to_u8(color[0]),
+                        to_u8(color[1]),
+                        to_u8(color[2]),
+                        to_u8(source_alpha),
+                    ]);
+                }
+                if let Some(slot) = canvas.z_buffer.get_mut(index) {
+                    *slot = z;
+                }
+                if let Some(slot) = canvas.depth_out.get_mut(index) {
+                    *slot = z;
+                }
+                if let Some(slot) = canvas.order_out.get_mut(index) {
+                    *slot = order;
+                }
+                continue;
+            }
             let Some(dst) = canvas.framebuffer.get(base..base + 4) else {
                 continue;
             };
-            let dst_r = f64::from(dst[0]) / 255.0;
-            let dst_g = f64::from(dst[1]) / 255.0;
-            let dst_b = f64::from(dst[2]) / 255.0;
             let dst_a = f64::from(dst[3]) / 255.0;
-            let out_a = source_alpha + dst_a * (1.0 - source_alpha);
+            let dst_straight = [
+                f64::from(dst[0]) / 255.0,
+                f64::from(dst[1]) / 255.0,
+                f64::from(dst[2]) / 255.0,
+            ];
+            let (out_premul, out_a) = if opaque_like(draw.quad.blend) {
+                let mut out = [0.0_f64; 3];
+                for channel in 0..3 {
+                    let blended =
+                        blend_channel(draw.quad.blend, color[channel], dst_straight[channel]);
+                    let dst_premul = dst_straight[channel] * dst_a;
+                    out[channel] = source_alpha * (1.0 - dst_a) * color[channel]
+                        + source_alpha * dst_a * blended
+                        + (1.0 - source_alpha) * dst_premul;
+                }
+                let out_a = (source_alpha + dst_a * (1.0 - source_alpha)).clamp(0.0, 1.0);
+                (out, out_a)
+            } else {
+                coalesce_porter_duff(
+                    draw.quad.blend,
+                    [
+                        color[0] * source_alpha,
+                        color[1] * source_alpha,
+                        color[2] * source_alpha,
+                    ],
+                    source_alpha,
+                    [
+                        dst_straight[0] * dst_a,
+                        dst_straight[1] * dst_a,
+                        dst_straight[2] * dst_a,
+                    ],
+                    dst_a,
+                )
+            };
             let (out_r, out_g, out_b, out_a) = if out_a <= 0.0 {
                 (0.0, 0.0, 0.0, 0.0)
             } else {
-                let inv_out_a = 1.0 / out_a;
+                let inv = 1.0 / out_a;
                 (
-                    (color[0] * source_alpha + dst_r * dst_a * (1.0 - source_alpha)) * inv_out_a,
-                    (color[1] * source_alpha + dst_g * dst_a * (1.0 - source_alpha)) * inv_out_a,
-                    (color[2] * source_alpha + dst_b * dst_a * (1.0 - source_alpha)) * inv_out_a,
+                    (out_premul[0] * inv).clamp(0.0, 1.0),
+                    (out_premul[1] * inv).clamp(0.0, 1.0),
+                    (out_premul[2] * inv).clamp(0.0, 1.0),
                     out_a,
                 )
             };
@@ -611,10 +934,90 @@ fn rasterize_triangle(
             if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
                 slot.copy_from_slice(&pixel);
             }
-            if let Some(depth_slot) = canvas.depth.get_mut(index) {
-                *depth_slot = z;
+            let current_depth_out = canvas
+                .depth_out
+                .get(index)
+                .copied()
+                .unwrap_or(f64::INFINITY);
+            let current_order = canvas.order_out.get(index).copied().unwrap_or(0);
+            if current_depth_out.is_infinite()
+                || z < current_depth_out - 1e-6
+                || ((z - current_depth_out).abs() <= 1e-6 && order >= current_order)
+            {
+                if let Some(slot) = canvas.depth_out.get_mut(index) {
+                    *slot = z;
+                }
+                if let Some(slot) = canvas.order_out.get_mut(index) {
+                    *slot = order;
+                }
             }
         }
+    }
+}
+
+fn opaque_like(blend: BlendMode) -> bool {
+    matches!(
+        blend,
+        BlendMode::SrcOver
+            | BlendMode::Multiply
+            | BlendMode::Screen
+            | BlendMode::Overlay
+            | BlendMode::Difference
+            | BlendMode::Add
+    )
+}
+
+fn blend_channel(mode: BlendMode, src: f64, dst: f64) -> f64 {
+    match mode {
+        BlendMode::SrcOver => src,
+        BlendMode::Multiply => src * dst,
+        BlendMode::Screen => 1.0 - (1.0 - src) * (1.0 - dst),
+        BlendMode::Add => (src + dst).min(1.0),
+        BlendMode::Overlay => {
+            if dst < 0.5 {
+                2.0 * src * dst
+            } else {
+                1.0 - 2.0 * (1.0 - src) * (1.0 - dst)
+            }
+        }
+        BlendMode::Difference => (src - dst).abs(),
+        BlendMode::SrcIn | BlendMode::SrcOut | BlendMode::DstIn => src,
+    }
+}
+
+fn coalesce_porter_duff(
+    mode: BlendMode,
+    src_premul: [f64; 3],
+    src_a: f64,
+    dst_premul: [f64; 3],
+    dst_a: f64,
+) -> ([f64; 3], f64) {
+    match mode {
+        BlendMode::SrcIn => (
+            [
+                src_premul[0] * dst_a,
+                src_premul[1] * dst_a,
+                src_premul[2] * dst_a,
+            ],
+            src_a * dst_a,
+        ),
+        BlendMode::SrcOut => (
+            [
+                src_premul[0] * (1.0 - dst_a),
+                src_premul[1] * (1.0 - dst_a),
+                src_premul[2] * (1.0 - dst_a),
+            ],
+            src_a * (1.0 - dst_a),
+        ),
+        BlendMode::DstIn => (
+            [
+                dst_premul[0] * src_a,
+                dst_premul[1] * src_a,
+                dst_premul[2] * src_a,
+            ],
+            dst_a * src_a,
+        ),
+        _ => (src_premul, src_a),
     }
 }
 
@@ -654,9 +1057,12 @@ fn shade(draw: &QuadDraw<'_>, uv: [f64; 2]) -> [f64; 4] {
     let masked_alpha = match draw.mask {
         Some(mask_texture) => {
             let sample = sample_texture(mask_texture, uv);
+            let luma = 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2];
             let factor = match quad.mask_mode {
                 MaskMode::Alpha => sample[3],
-                MaskMode::Luminance => 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2],
+                MaskMode::Luminance => luma,
+                MaskMode::AlphaInverted => 1.0 - sample[3],
+                MaskMode::LuminanceInverted => 1.0 - luma,
             };
             alpha * factor
         }

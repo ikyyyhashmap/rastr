@@ -23,10 +23,13 @@
 
 use clap::{Parser, Subcommand};
 use rastr_cache::{FrameCache, ImageFormat, encode_image};
+use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
     CompileError, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
 };
+use rastr_ir::v2::encode_rbc_v2;
 use rastr_ir::{RseqWriter, asm, decode_rbc, decode_rseq, disasm, encode_rbc, read_rseq_file};
+use rastr_ir::{decode_rseq_v2, encode_rseq_v2};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -125,6 +128,29 @@ enum Command {
         /// Worker threads for parallel frame compilation (default: available parallelism; >= 1).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Compile the scene through the undrawn IR v0.2 emitter.
+        #[arg(long)]
+        emit_v2: bool,
+        /// Execute IR v0.2 frames on the optional `wgpu` GPU backend (requires the `gpu` feature).
+        #[arg(long)]
+        gpu: bool,
+    },
+    /// Render a `.rseq` v2 container to an MP4 using the CPU golden or GPU executor.
+    StitchV2 {
+        /// Path to the input `.rseq` v2 container.
+        input: PathBuf,
+        /// Path to the output `.mp4` file.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Execute frames on the optional `wgpu` GPU backend (requires the `gpu` feature).
+        #[arg(long)]
+        gpu: bool,
+        /// Optional H.264 Constant Rate Factor (`0..=51`) passed to `ffmpeg`.
+        #[arg(long)]
+        crf: Option<u8>,
+        /// Optional H.264 encoding preset passed to `ffmpeg`.
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Pack ordered `frame_*.rbc` files (and optional WAV audio) into a `.rseq` container.
     Pack {
@@ -204,6 +230,8 @@ fn run(command: Command) -> Result<(), String> {
             stitch,
             emit_rseq,
             jobs,
+            emit_v2,
+            gpu,
         } => cmd_compile(CompileOptions {
             input: &input,
             out_dir: out_dir.as_deref(),
@@ -213,7 +241,16 @@ fn run(command: Command) -> Result<(), String> {
             stitch: stitch.as_deref(),
             emit_rseq: emit_rseq.as_deref(),
             jobs,
+            emit_v2,
+            gpu,
         }),
+        Command::StitchV2 {
+            input,
+            output,
+            gpu,
+            crf,
+            preset,
+        } => cmd_stitch_v2(&input, &output, gpu, crf, preset.as_deref()),
         Command::Pack {
             input_dir,
             audio,
@@ -452,9 +489,17 @@ struct CompileOptions<'a> {
     stitch: Option<&'a Path>,
     emit_rseq: Option<&'a Path>,
     jobs: Option<usize>,
+    emit_v2: bool,
+    gpu: bool,
 }
 
 fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
+    if options.emit_v2 {
+        return cmd_compile_v2(options);
+    }
+    if options.gpu {
+        return Err("`--gpu` requires `--emit-v2`".to_string());
+    }
     let CompileOptions {
         input,
         out_dir,
@@ -464,6 +509,8 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
         stitch,
         emit_rseq,
         jobs,
+        emit_v2: _,
+        gpu: _,
     } = options;
     let jobs = resolve_jobs(jobs)?;
     let yaml = read_text(input)?;
@@ -638,6 +685,282 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn ensure_v2_backend(gpu: bool) -> Result<(), String> {
+    if gpu && !cfg!(feature = "gpu") {
+        return Err(
+            "`--gpu` requires the `gpu` Cargo feature; rebuild with `cargo build --features gpu`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
+    let CompileOptions {
+        input,
+        out_dir,
+        plan,
+        render,
+        cache_dir,
+        stitch,
+        emit_rseq,
+        jobs,
+        emit_v2: _,
+        gpu,
+    } = options;
+    ensure_v2_backend(gpu)?;
+    if let Some(jobs) = jobs {
+        if jobs != 1 {
+            return Err(format!(
+                "`--emit-v2` compiles frames sequentially; pass `--jobs 1` or omit `--jobs` (got {jobs})"
+            ));
+        }
+    }
+    if cache_dir.is_some() {
+        return Err(
+            "`--cache-dir` is only supported for the v0.1 frame cache; omit it with `--emit-v2`"
+                .to_string(),
+        );
+    }
+    let yaml = read_text(input)?;
+    let scene_dir = input
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let scene = compile_scene_with_base_dir(&yaml, scene_dir)
+        .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
+
+    if plan {
+        if render || stitch.is_some() || out_dir.is_some() || emit_rseq.is_some() || gpu {
+            return Err(
+                "`--plan` prints the plan summary and exits; do not combine it with `--out-dir`, \
+                 --render, --cache-dir, --stitch, `--emit-rseq`, or `--gpu`"
+                    .to_string(),
+            );
+        }
+        let mut compiler = V2SceneCompiler::new(&scene)
+            .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
+        let program = compiler
+            .compile_frame(0)
+            .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
+        let summary = format!(
+            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\npost_effects {}\n",
+            scene.width,
+            scene.height,
+            scene.fps.num,
+            scene.fps.den,
+            scene.frames,
+            scene.background.0[0],
+            scene.background.0[1],
+            scene.background.0[2],
+            rastr_compiler::expand(&scene)
+                .map_err(|error| format!("failed to expand `{}`: {error}", input.display()))?
+                .len(),
+            program.ops.len(),
+            compiler.pool().textures.len(),
+            scene.post_effects.len()
+        );
+        return write_stdout(&summary);
+    }
+
+    if out_dir.is_none() && emit_rseq.is_none() {
+        return Err(
+            "`rastr compile --emit-v2` requires `--out-dir <dir>` or `--emit-rseq <file>` unless `--plan` is given"
+                .to_string(),
+        );
+    }
+    if stitch.is_some() && !render {
+        return Err(
+            "`--stitch` requires `--render` so that PPM frames exist to stitch".to_string(),
+        );
+    }
+    if render && out_dir.is_none() {
+        return Err("`--render` requires `--out-dir <dir>`".to_string());
+    }
+
+    let needs_audio = (render && !scene.audio.is_empty()) || emit_rseq.is_some();
+    let audio_wav = if needs_audio && !scene.audio.is_empty() {
+        let format = rastr_audio::AudioFormat::default();
+        let clips = resolve_audio_clips(&scene.audio, input);
+        let pcm = rastr_audio::mix_tracks_with_fx(
+            &clips,
+            &scene.audio_fx,
+            scene.frames,
+            scene.fps,
+            format,
+        )
+        .map_err(|error| format!("failed to compile audio for `{}`: {error}", input.display()))?;
+        Some(
+            rastr_audio::encode_wav_pcm16(&pcm, format).map_err(|error| {
+                format!("failed to encode audio for `{}`: {error}", input.display())
+            })?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(out_dir) = out_dir {
+        fs::create_dir_all(out_dir)
+            .map_err(|error| format!("failed to create `{}`: {error}", out_dir.display()))?;
+    }
+    let mut compiler = V2SceneCompiler::new(&scene)
+        .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
+    #[cfg(feature = "gpu")]
+    let mut gpu_executor = if gpu {
+        Some(
+            rastr_backend::GpuExecutorV2::new()
+                .map_err(|error| format!("failed to initialize GPU backend: {error}"))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let mut gpu_executor = ();
+    let width_digits = frame_number_width(scene.frames);
+    let mut programs_for_rseq: Option<Vec<rastr_ir::v2::ProgramV2>> = if emit_rseq.is_some() {
+        Some(Vec::with_capacity(
+            usize::try_from(scene.frames).unwrap_or(0),
+        ))
+    } else {
+        None
+    };
+    let started = std::time::Instant::now();
+    for frame_index in 0..scene.frames {
+        let program = compiler
+            .compile_frame(frame_index)
+            .map_err(|error| format!("failed to compile frame {frame_index}: {error}"))?;
+        if let Some(out_dir) = out_dir {
+            let rbc = encode_rbc_v2(&program)
+                .map_err(|error| format!("failed to encode frame {frame_index}: {error}"))?;
+            let rbc_path = out_dir.join(format!("frame_{frame_index:0width_digits$}.rbc"));
+            write_file(&rbc_path, &rbc)?;
+            if render {
+                #[cfg(feature = "gpu")]
+                let rgba = match gpu_executor.as_mut() {
+                    Some(executor) => {
+                        executor
+                            .execute(&program, compiler.pool())
+                            .map_err(|error| {
+                                format!("failed to render frame {frame_index}: {error}")
+                            })?
+                    }
+                    None => rastr_backend::execute_frame_v2(&program, compiler.pool()).map_err(
+                        |error| format!("failed to render frame {frame_index}: {error}"),
+                    )?,
+                };
+                #[cfg(not(feature = "gpu"))]
+                let rgba = {
+                    let _ = &mut gpu_executor;
+                    rastr_backend::execute_frame_v2_with_validated_pool(&program, compiler.pool())
+                        .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?
+                };
+                let mut ppm = format!("P6\n{} {}\n255\n", scene.width, scene.height).into_bytes();
+                for pixel in rgba.chunks_exact(4) {
+                    ppm.extend_from_slice(&pixel[..3]);
+                }
+                let ppm_path = out_dir.join(format!("frame_{frame_index:0width_digits$}.ppm"));
+                write_file(&ppm_path, &ppm)?;
+            }
+        }
+        if let Some(list) = programs_for_rseq.as_mut() {
+            list.push(program);
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let backend_name = if gpu { "wgpu-gpu" } else { "cpu-v2" };
+    println!(
+        "compiled {} IR v0.2 frames via {} in {:.2}s ({} textures)",
+        scene.frames,
+        backend_name,
+        elapsed,
+        compiler.pool().textures.len()
+    );
+
+    if let Some(rseq_path) = emit_rseq {
+        let programs = programs_for_rseq.as_deref().unwrap_or(&[]);
+        let t_pack = std::time::Instant::now();
+        let bytes = encode_rseq_v2(programs, compiler.pool(), audio_wav.as_deref())
+            .map_err(|error| format!("failed to pack `{}`: {error}", rseq_path.display()))?;
+        write_file(rseq_path, &bytes)?;
+        println!(
+            "packed {} ({} bytes) in {:.2}s",
+            rseq_path.display(),
+            bytes.len(),
+            t_pack.elapsed().as_secs_f64()
+        );
+    }
+    if let Some(out_dir) = out_dir {
+        if render {
+            if let Some(wav) = &audio_wav {
+                write_file(&out_dir.join("audio.wav"), wav)?;
+            }
+            if let Some(output) = stitch {
+                let fps = format!("{}/{}", scene.fps.num, scene.fps.den);
+                cmd_stitch(None, Some(out_dir), Some(&fps), output, None, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_stitch_v2(
+    input: &Path,
+    output: &Path,
+    gpu: bool,
+    crf: Option<u8>,
+    preset: Option<&str>,
+) -> Result<(), String> {
+    ensure_v2_backend(gpu)?;
+    let crf = crf.map(validate_crf).transpose()?;
+    let preset = preset.map(validate_preset).transpose()?;
+    let bytes = read_bytes(input)?;
+    let container = decode_rseq_v2(&bytes)
+        .map_err(|error| format!("failed to decode `{}`: {error}", input.display()))?;
+    let guard = TempDirGuard::new("rseqv2")?;
+    let frames_dir = guard.path.join("frames");
+    fs::create_dir_all(&frames_dir)
+        .map_err(|error| format!("failed to create `{}`: {error}", frames_dir.display()))?;
+    #[cfg(feature = "gpu")]
+    let mut gpu_executor = if gpu {
+        Some(
+            rastr_backend::GpuExecutorV2::new()
+                .map_err(|error| format!("failed to initialize GPU backend: {error}"))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let mut gpu_executor = ();
+    let width = frame_number_width(u64::try_from(container.frames.len()).unwrap_or(0));
+    for (frame_index, program) in container.frames.iter().enumerate() {
+        #[cfg(feature = "gpu")]
+        let rgba = match gpu_executor.as_mut() {
+            Some(executor) => executor
+                .execute_with_validated_pool(program, &container.pool)
+                .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?,
+            None => rastr_backend::execute_frame_v2_with_validated_pool(program, &container.pool)
+                .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let rgba = {
+            let _ = &mut gpu_executor;
+            rastr_backend::execute_frame_v2_with_validated_pool(program, &container.pool)
+                .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?
+        };
+        let mut ppm = format!("P6\n{} {}\n255\n", container.width, container.height).into_bytes();
+        for pixel in rgba.chunks_exact(4) {
+            ppm.extend_from_slice(&pixel[..3]);
+        }
+        let ppm_path = frames_dir.join(format!("frame_{frame_index:0width$}.ppm"));
+        write_file(&ppm_path, &ppm)?;
+    }
+    if let Some(audio) = container.audio_wav.as_deref() {
+        write_file(&frames_dir.join("audio.wav"), audio)?;
+    }
+    let fps = format!("{}/{}", container.fps_num, container.fps_den);
+    cmd_stitch_dir(&frames_dir, &fps, output, crf, preset)
 }
 
 fn cmd_pack(input_dir: &Path, audio: Option<&Path>, output: &Path) -> Result<(), String> {
@@ -1164,6 +1487,55 @@ mod tests {
 
         let _ = fs::remove_file(&rbc_path);
         let _ = fs::remove_file(&out_path);
+        Ok(())
+    }
+    #[test]
+    fn gpu_flag_requires_feature() {
+        assert!(ensure_v2_backend(false).is_ok());
+        if cfg!(feature = "gpu") {
+            assert!(ensure_v2_backend(true).is_ok());
+        } else {
+            assert!(ensure_v2_backend(true).is_err());
+        }
+    }
+
+    #[test]
+    fn v2_compile_emits_frames_and_rseq_v2() -> Result<(), String> {
+        let dir = temp_path("v2compile");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let scene_path = dir.join("scene.yaml");
+        let yaml = r##"canvas: {width: 8, height: 8, fps: 24/1, frames: 2, background: "#000000"}
+elements:
+  - id: box
+    range: [0, 2]
+    pos: [0, 0]
+    dim: [8, 8]
+    fill: "#ff0000"
+"##;
+        fs::write(&scene_path, yaml).map_err(|error| error.to_string())?;
+        let out_dir = dir.join("out");
+        let rseq_path = dir.join("out.rseq");
+        cmd_compile(CompileOptions {
+            input: &scene_path,
+            out_dir: Some(&out_dir),
+            plan: false,
+            render: true,
+            cache_dir: None,
+            stitch: None,
+            emit_rseq: Some(&rseq_path),
+            jobs: Some(1),
+            emit_v2: true,
+            gpu: false,
+        })?;
+        assert!(out_dir.join("frame_000000.ppm").is_file());
+        assert!(out_dir.join("frame_000001.rbc").is_file());
+        let bytes = fs::read(&rseq_path).map_err(|error| error.to_string())?;
+        let container = decode_rseq_v2(&bytes).map_err(|error| error.to_string())?;
+        assert_eq!(container.frames.len(), 2);
+        assert_eq!(container.width, 8);
+        assert_eq!(container.height, 8);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

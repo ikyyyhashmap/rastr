@@ -54,6 +54,7 @@ fn test_program() -> Result<(ProgramV2, ResourcePoolV2), Box<dyn std::error::Err
                 blend: BlendMode::SrcOver,
                 mask: None,
                 mask_mode: MaskMode::Alpha,
+                depth_test: true,
             }),
         ],
     };
@@ -139,6 +140,7 @@ fn gpu_v2_1080p_speed_and_parity_benchmark() -> Result<(), Box<dyn std::error::E
             blend: BlendMode::SrcOver,
             mask: None,
             mask_mode: MaskMode::Alpha,
+            depth_test: true,
         }));
     }
     let program = ProgramV2 {
@@ -173,5 +175,289 @@ fn gpu_v2_1080p_speed_and_parity_benchmark() -> Result<(), Box<dyn std::error::E
         mae <= 1.0,
         "expected 1080p GPU parity MAE <= 1.0, got {mae}"
     );
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_physical_and_post_ops_match_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    use rastr_ir::v2::{PostOpV2, ToneMapMode};
+    let texture = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..8 * 8)
+            .flat_map(|i| {
+                let x = (i % 8) as u8;
+                let y = (i / 8) as u8;
+                [x * 30, y * 30, 200 - x * 10, 255]
+            })
+            .collect(),
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let quad = |z: f64, x: f64| DrawQuad3DV2 {
+        corners: [
+            [x - 4.0, 4.0, z],
+            [x + 4.0, 4.0, z],
+            [x + 4.0, -4.0, z],
+            [x - 4.0, -4.0, z],
+        ],
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 100.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 1000.0,
+    };
+    let make_program = |post: Vec<PostOpV2>| ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::BeginShutter {
+                    samples: 2,
+                    background: [20, 30, 40],
+                },
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(quad(0.0, 0.0)),
+                OpV2::EndShutterSample,
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(quad(0.0, 1.5)),
+                OpV2::EndShutterSample,
+                OpV2::PostOp(PostOpV2::Dof {
+                    focal_length_mm: 35.0,
+                    sensor_width_mm: 36.0,
+                    f_stop: 5.6,
+                    max_coc_px: 4.0,
+                    focus_distance: None,
+                }),
+                OpV2::PostOp(PostOpV2::Exposure { ev: 0.0 }),
+                OpV2::PostOp(PostOpV2::Bloom {
+                    threshold: 0.65,
+                    soft_knee: 0.3,
+                    intensity: 0.035,
+                    octaves: 4,
+                }),
+                OpV2::PostOp(PostOpV2::ToneMap {
+                    mode: ToneMapMode::None,
+                }),
+            ];
+            ops.extend(post.into_iter().map(OpV2::PostOp));
+            ops
+        },
+    };
+    let post_sets = [
+        vec![],
+        vec![PostOpV2::Invert { amount: 0.5 }],
+        vec![PostOpV2::HueSaturation {
+            hue: 13.0,
+            saturation: 1.15,
+            lightness: 0.0,
+        }],
+        vec![PostOpV2::Sharpen { amount: 50.0 }],
+        vec![PostOpV2::UnsharpMask {
+            amount: 100.0,
+            radius: 3.0,
+            threshold: 0.0,
+        }],
+        vec![PostOpV2::Glow {
+            threshold: 0.5,
+            softness: 0.5,
+            radius: 4.0,
+            intensity: 0.5,
+            tint: None,
+        }],
+        vec![PostOpV2::HazeFlare {
+            strength: 0.8,
+            reflection: true,
+            tint_r: 0.98,
+            tint_g: 0.98,
+            tint_b: 0.98,
+            spillage: 0.95,
+            softness: 0.65,
+            reach: 0.5,
+            exposure: -0.2,
+            reflection_exposure: -0.2,
+        }],
+        vec![PostOpV2::GaussianBlur { radius: 3.0 }],
+    ];
+    for (index, post) in post_sets.iter().enumerate() {
+        let program = make_program(post.clone());
+        let cpu = execute_frame_v2(&program, &pool)?;
+        let gpu = execute_frame_v2_gpu(&program, &pool)?;
+        let mae = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| f64::from(a.abs_diff(*b)))
+            .sum::<f64>()
+            / cpu.len() as f64;
+        let maxd = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        let mut max_idx = 0usize;
+        let mut max_seen = 0u8;
+        for (i, (a, b)) in cpu.iter().zip(gpu.iter()).enumerate() {
+            let d = a.abs_diff(*b);
+            if d > max_seen {
+                max_seen = d;
+                max_idx = i;
+            }
+        }
+        println!(
+            "post case {index}: MAE={mae:.4} max={maxd} at px ({},{}) ch {} cpu={} gpu={}",
+            max_idx / 4 % 64,
+            max_idx / 4 / 64,
+            max_idx % 4,
+            cpu[max_idx],
+            gpu[max_idx]
+        );
+        assert!(mae <= 1.0, "post case {index} MAE {mae} > 1.0");
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_blend_mask_depth_and_persistent_cache_match_cpu() -> Result<(), Box<dyn std::error::Error>>
+{
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    use rastr_backend::GpuExecutorV2;
+    let color = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        [200, 100, 50, 255].repeat(16),
+    )?;
+    let mask = TextureV2::new(
+        1,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..16)
+            .flat_map(|i| {
+                let v = (i * 16) as u8;
+                [v, v, v, if i % 2 == 0 { 255 } else { 64 }]
+            })
+            .collect(),
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![color, mask],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 20.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let corner = [
+        [-2.0, 2.0, 0.0],
+        [2.0, 2.0, 0.0],
+        [2.0, -2.0, 0.0],
+        [-2.0, -2.0, 0.0],
+    ];
+    let mut ops = vec![OpV2::Clear { rgb: [40, 60, 80] }, OpV2::SetCamera(camera)];
+    for blend in [
+        BlendMode::SrcOver,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Difference,
+        BlendMode::Add,
+    ] {
+        ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
+            corners: corner,
+            texture: Some(0),
+            tint: [255, 255, 255, 255],
+            opacity: 200,
+            blend,
+            mask: Some(1),
+            mask_mode: MaskMode::Alpha,
+            depth_test: false,
+        }));
+    }
+    for mask_mode in [
+        MaskMode::Alpha,
+        MaskMode::AlphaInverted,
+        MaskMode::Luminance,
+        MaskMode::LuminanceInverted,
+    ] {
+        ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
+            corners: corner,
+            texture: Some(0),
+            tint: [200, 220, 255, 255],
+            opacity: 180,
+            blend: BlendMode::SrcOver,
+            mask: Some(1),
+            mask_mode,
+            depth_test: false,
+        }));
+    }
+    ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
+        corners: corner,
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    }));
+    let header = FrameHeader {
+        width: 32,
+        height: 32,
+        frame_index: 0,
+        rate: Rational { num: 24, den: 1 },
+    };
+    let program_a = ProgramV2 {
+        header,
+        ops: ops.clone(),
+    };
+    let mut program_b = program_a.clone();
+    program_b.header.frame_index = 1;
+    program_b.ops.insert(0, OpV2::Clear { rgb: [90, 10, 30] });
+    let mut executor = GpuExecutorV2::new()?;
+    for program in [&program_a, &program_b, &program_a] {
+        let cpu = execute_frame_v2(program, &pool)?;
+        let gpu = executor.execute(program, &pool)?;
+        let mae = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| f64::from(a.abs_diff(*b)))
+            .sum::<f64>()
+            / cpu.len() as f64;
+        assert!(mae <= 1.0, "MAE {mae} > 1.0");
+    }
     Ok(())
 }

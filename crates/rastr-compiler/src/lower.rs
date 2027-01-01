@@ -1069,7 +1069,12 @@ fn scene_uses_3d(scene: &NormalizedScene, expanded: &[ExpandedElement]) -> bool 
     })
 }
 
-fn render_linear_gradient_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: f64) -> RgbaBuffer {
+pub(crate) fn render_linear_gradient_rgba(
+    dim: [f64; 2],
+    start: Rgb,
+    end: Rgb,
+    angle_deg: f64,
+) -> RgbaBuffer {
     let out_w = dim[0].round().max(1.0) as usize;
     let out_h = dim[1].round().max(1.0) as usize;
     let mut buffer = RgbaBuffer::new(out_w, out_h);
@@ -1110,7 +1115,12 @@ fn render_linear_gradient_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: f
     buffer
 }
 
-fn render_gradient_ellipse_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: f64) -> RgbaBuffer {
+pub(crate) fn render_gradient_ellipse_rgba(
+    dim: [f64; 2],
+    start: Rgb,
+    end: Rgb,
+    angle_deg: f64,
+) -> RgbaBuffer {
     let out_w = dim[0].round().max(1.0) as usize;
     let out_h = dim[1].round().max(1.0) as usize;
     let mut buffer = RgbaBuffer::new(out_w, out_h);
@@ -1168,7 +1178,7 @@ fn render_gradient_ellipse_rgba(dim: [f64; 2], start: Rgb, end: Rgb, angle_deg: 
     buffer
 }
 
-fn build_local_rgba_source(
+pub(crate) fn build_local_rgba_source(
     scene: &NormalizedScene,
     assets: &mut CompileAssets,
     meta: &ExpandedElement,
@@ -1299,22 +1309,22 @@ fn build_local_rgba_source(
     }
 }
 
-struct MaskApply3d<'a> {
-    source: &'a mut RgbaBuffer,
-    local_min: [f64; 2],
-    local_size: [f64; 2],
-    element_world_3d: &'a crate::scene3d::Mat4,
-    worlds: &'a BTreeMap<String, crate::scene3d::Mat4>,
-    meta: &'a ExpandedElement,
-    meta_by_id: &'a BTreeMap<&'a str, &'a ExpandedElement>,
-    state_by_id: &'a BTreeMap<&'a str, &'a crate::eval::SimulatedElement>,
-    scene: &'a NormalizedScene,
-    assets: &'a mut CompileAssets,
-    time: f64,
-    id: &'a str,
+pub(crate) struct MaskApply3d<'a> {
+    pub(crate) source: &'a mut RgbaBuffer,
+    pub(crate) local_min: [f64; 2],
+    pub(crate) local_size: [f64; 2],
+    pub(crate) element_world_3d: &'a crate::scene3d::Mat4,
+    pub(crate) worlds: &'a BTreeMap<String, crate::scene3d::Mat4>,
+    pub(crate) meta: &'a ExpandedElement,
+    pub(crate) meta_by_id: &'a BTreeMap<&'a str, &'a ExpandedElement>,
+    pub(crate) state_by_id: &'a BTreeMap<&'a str, &'a crate::eval::SimulatedElement>,
+    pub(crate) scene: &'a NormalizedScene,
+    pub(crate) assets: &'a mut CompileAssets,
+    pub(crate) time: f64,
+    pub(crate) id: &'a str,
 }
 
-fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
+pub(crate) fn apply_mask_to_source_3d(ctx: MaskApply3d<'_>) -> Result<(), CompileError> {
     let MaskApply3d {
         source,
         local_min,
