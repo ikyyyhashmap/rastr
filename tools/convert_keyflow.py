@@ -1181,22 +1181,9 @@ def main():
             "phase_deg": -90.0,
             "samples": 8,
         }
-    # Subtle linear-HDR bloom when Keyflow glow effects are active (global
-    # adjustment layers or per-layer effect stacks).
-    has_glow = any(fx.get("type") == "glow" for fx in post_effects) or any(
-        entry.get("enabled", True)
-        and entry.get("specId") == "glow"
-        and fx_map(entry) is not None
-        for entries in fx_map_data.values()
-        for entry in (entries or [])
-    )
-    if has_glow:
-        camera_block["bloom"] = {
-            "threshold": 0.65,
-            "soft_knee": 0.3,
-            "intensity": 0.035,
-            "octaves": 4,
-        }
+    # Do NOT stack a synthetic screen-space camera bloom on top of Keyflow's
+    # authored per-element `glow` and adjustment-layer `glow` / `haze_flare`:
+    # doing so adds an unauthored camera-glare wash across non-glowing UI/text.
     # Stateless continuous autofocus on the center patch keeps UI/text cards
     # sharp regardless of where the 3D NULL/GROUP rig moves along Z.
     camera_block["lens"] = {
