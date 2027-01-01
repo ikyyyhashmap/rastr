@@ -154,6 +154,16 @@ pub enum EffectSpec {
         /// Stroke opacity in `[0, 1]`.
         opacity: f64,
     },
+    /// Deterministic display-space film grain.
+    FilmGrain {
+        /// Grain strength in `[0, 1]` (0 = identity, 1 = +/- 0.5 full scale).
+        amount: f64,
+    },
+    /// Deterministic radial (lateral) chromatic aberration.
+    ChromaticAberration {
+        /// Lateral channel shift strength in `[0, 1]` (0 = identity).
+        strength: f64,
+    },
 }
 
 impl EffectSpec {
@@ -476,6 +486,22 @@ impl EffectSpec {
                 }
                 Ok(())
             }
+            Self::FilmGrain { amount } => {
+                if !amount.is_finite() || !(0.0..=1.0).contains(&amount) {
+                    return Err(err(format!(
+                        "film_grain amount must be finite and within [0, 1], found {amount}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::ChromaticAberration { strength } => {
+                if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+                    return Err(err(format!(
+                        "chromatic_aberration strength must be finite and within [0, 1], found {strength}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -497,7 +523,9 @@ impl EffectSpec {
             | Self::Sharpen { .. }
             | Self::UnsharpMask { .. }
             | Self::DropShadow { .. }
-            | Self::Stroke { .. } => true,
+            | Self::Stroke { .. }
+            | Self::FilmGrain { .. }
+            | Self::ChromaticAberration { .. } => true,
         }
     }
 }
@@ -744,6 +772,20 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
                 amount: optional_f64(map, "amount")?.unwrap_or(1.0),
             })
         }
+        "film_grain" | "grain" => {
+            reject_unknown(map, &["amount"])?;
+            Ok(EffectSpec::FilmGrain {
+                amount: optional_f64(map, "amount")?.unwrap_or(0.08),
+            })
+        }
+        "chromatic_aberration" | "chromatic" => {
+            reject_unknown(map, &["strength", "amount"])?;
+            let strength = match optional_f64(map, "strength")? {
+                Some(value) => value,
+                None => optional_f64(map, "amount")?.unwrap_or(0.012),
+            };
+            Ok(EffectSpec::ChromaticAberration { strength })
+        }
         "sharpen" => {
             reject_unknown(map, &["amount"])?;
             Ok(EffectSpec::Sharpen {
@@ -819,7 +861,7 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             })
         }
         other => Err(format!(
-            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, or motion_blur"
+            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, or chromatic_aberration"
         )),
     }
 }
@@ -1027,6 +1069,8 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
         EffectSpec::UnsharpMask { amount, .. } => *amount <= 0.0,
         EffectSpec::DropShadow { opacity, .. } => *opacity <= 0.0,
         EffectSpec::Stroke { width, opacity, .. } => *width <= 0.0 || *opacity <= 0.0,
+        EffectSpec::FilmGrain { amount } => *amount <= 0.0,
+        EffectSpec::ChromaticAberration { strength } => *strength <= 0.0,
     })
 }
 
@@ -1444,6 +1488,12 @@ pub fn apply_rgba_effect(
             id: "<buffer>".to_string(),
             message: "linear-light grading effects (primary_grade, lut3d, curves) require the IR v0.2 linear-HDR pipeline; use `--emit-v2` and place them in global `post_effects`".to_string(),
         }),
+        EffectSpec::FilmGrain { .. } | EffectSpec::ChromaticAberration { .. } => {
+            Err(CompileError::InvalidEffect {
+                id: "<buffer>".to_string(),
+                message: "film_grain and chromatic_aberration require the IR v0.2 display post pipeline; use `--emit-v2` and place them in global `post_effects`".to_string(),
+            })
+        }
         EffectSpec::MotionBlur { .. } => Err(CompileError::InvalidEffect {
             id: "<buffer>".to_string(),
             message: "motion_blur requires the compositor motion-blur pass".to_string(),

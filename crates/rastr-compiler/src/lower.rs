@@ -30,7 +30,7 @@ use crate::layers3d::{
     Mesh3d, Quad3d, render_3d_scene, render_3d_scene_raw, resolve_world_matrices,
 };
 use crate::math::pow_f64;
-use crate::scene3d::render_model3d;
+use crate::scene3d::{NormalizedLight, render_model3d};
 use crate::sim::{BakedSimulation, NormalizedSimulation, bake_simulations};
 use crate::spec::{AnimScalar, AnimVec2, CompileError, NormalizedScene, SceneSpec};
 use crate::text::{TextRasterParams, rasterize_text};
@@ -934,6 +934,7 @@ fn render_base(
                 ShapeSpec::Text {
                     content,
                     font_path,
+                    fallback_fonts,
                     font_size,
                     color,
                     letter_spacing,
@@ -952,6 +953,7 @@ fn render_base(
                         id: &resolved.id,
                         content,
                         font_path: font_path.as_deref(),
+                        fallback_fonts,
                         font_size: *font_size,
                         color: *color,
                         letter_spacing: *letter_spacing,
@@ -1191,6 +1193,7 @@ pub(crate) fn build_local_rgba_source(
         ShapeSpec::Text {
             content,
             font_path,
+            fallback_fonts,
             font_size,
             color,
             letter_spacing,
@@ -1208,6 +1211,7 @@ pub(crate) fn build_local_rgba_source(
                 id: &resolved.id,
                 content,
                 font_path: font_path.as_deref(),
+                fallback_fonts,
                 font_size: *font_size,
                 color: *color,
                 letter_spacing: *letter_spacing,
@@ -2231,6 +2235,61 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
     out.push_str(&format!("fps {}/{}\n", scene.fps.num, scene.fps.den));
     out.push_str(&format!("frames {}\n", scene.frames));
     out.push_str(&format!("background {}\n", format_rgb(scene.background)));
+    if !scene.lights.is_empty() {
+        out.push_str(&format!("lights {}\n", scene.lights.len()));
+        for light in &scene.lights {
+            match light {
+                NormalizedLight::Directional {
+                    dir,
+                    color,
+                    intensity,
+                    cast_shadow,
+                    shadow_map_size,
+                } => out.push_str(&format!(
+                    "  light directional dir [{:.4}, {:.4}, {:.4}] color [{:.4}, {:.4}, {:.4}] intensity {:.4} cast_shadow {} shadow_map_size {}\n",
+                    dir[0],
+                    dir[1],
+                    dir[2],
+                    color[0],
+                    color[1],
+                    color[2],
+                    intensity,
+                    cast_shadow,
+                    shadow_map_size
+                )),
+                NormalizedLight::Ambient { color, intensity } => out.push_str(&format!(
+                    "  light ambient color [{:.4}, {:.4}, {:.4}] intensity {:.4}\n",
+                    color[0], color[1], color[2], intensity
+                )),
+                NormalizedLight::Point {
+                    pos,
+                    color,
+                    intensity,
+                } => out.push_str(&format!(
+                    "  light point pos [{:.4}, {:.4}, {:.4}] color [{:.4}, {:.4}, {:.4}] intensity {:.4}\n",
+                    pos[0],
+                    pos[1],
+                    pos[2],
+                    color[0],
+                    color[1],
+                    color[2],
+                    intensity
+                )),
+            }
+        }
+    }
+    if scene
+        .elements
+        .iter()
+        .any(|element| matches!(element.shape, crate::composite::ShapeSpec::Model3d { .. }))
+    {
+        out.push_str(
+            "pbr shading=ggx_metallic_roughness normals=per_vertex_interpolated_renormalized shadows=3x3_pcf hdr=linear_unclamped_before_grade_and_tonemap\n",
+        );
+        out.push_str(
+            "  pbr ibl=studio_gradient horizon_gain=0.9 sky_gradient_gain=0.5 diffuse_irradiance=horizon+gradient*(2/3)*n.y specular_reflection=horizon+gradient*mix(reflect_y,(2/3)*n.y,roughness^2) fresnel=f0+(max(1-roughness,f0)-f0)*(1-n.v)^5\n",
+        );
+    }
     if let Some(camera) = &scene.camera3d {
         if camera.uses_physical_optics() {
             out.push_str(&format!(
@@ -2367,6 +2426,12 @@ pub fn post_effect_plan_lines(effects: &[EffectSpec]) -> String {
             EffectSpec::BoxBlur { radius } => {
                 out.push_str(&format!("  post_effect box_blur radius {radius}\n"));
             }
+            EffectSpec::FilmGrain { amount } => out.push_str(&format!(
+                "  post_effect film_grain display amount {amount} hash=splitmix32(frame_index,x,y) out=clamp(c+((unit*2-1)*amount),0,1) identity_at_zero=true\n"
+            )),
+            EffectSpec::ChromaticAberration { strength } => out.push_str(&format!(
+                "  post_effect chromatic_aberration display strength {strength} radial_scale_r=1+strength*(r/max_r) radial_scale_b=1-strength*(r/max_r) filter=bilinear identity_at_zero=true\n"
+            )),
             other => out.push_str(&format!("  post_effect {other:?}\n")),
         }
     }

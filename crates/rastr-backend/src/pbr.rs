@@ -16,6 +16,86 @@ pub const SHADOW_BIAS: f64 = 0.0025;
 /// to suppress receiver self-shadowing on sloped surfaces.
 pub const SHADOW_NORMAL_OFFSET: f64 = 0.02;
 
+/// Studio environment horizon gain: the environment radiance at `ω.y = 0` is
+/// `ENV_HORIZON_GAIN * ambient.color * ambient.intensity`.
+pub const ENV_HORIZON_GAIN: f64 = 0.9;
+/// Studio environment vertical gradient gain: the environment radiance at
+/// `ω.y = +1` is `(ENV_HORIZON_GAIN + ENV_SKY_GRADIENT_GAIN) * base` and at
+/// `ω.y = -1` it is `(ENV_HORIZON_GAIN - ENV_SKY_GRADIENT_GAIN) * base`.
+pub const ENV_SKY_GRADIENT_GAIN: f64 = 0.5;
+
+/// Analytic hemispheric studio environment.
+///
+/// The environment radiance field is the deterministic linear-in-`ω.y`
+/// gradient `L(ω) = horizon + gradient * ω.y` where
+/// `horizon = ENV_HORIZON_GAIN * base` and
+/// `gradient = ENV_SKY_GRADIENT_GAIN * base` for
+/// `base = ambient.color * ambient.intensity`. That yields sky radiance
+/// `1.4 * base` straight up, `0.9 * base` at the horizon and `0.4 * base`
+/// straight down. The gradient shape is closed-form integrable, so both the
+/// diffuse irradiance and the roughness-weighted GGX specular reflection stay
+/// analytic (no cubemap, no sampling noise, bit-identical CPU/GPU).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StudioEnvironment {
+    /// Radiance at the horizon (`ω.y = 0`) per linear RGB channel.
+    pub horizon: [f64; 3],
+    /// Vertical radiance gradient per linear RGB channel.
+    pub gradient: [f64; 3],
+}
+
+impl StudioEnvironment {
+    /// Builds the studio environment for an ambient light declaration.
+    #[must_use]
+    pub fn from_ambient(ambient: &AmbientLightV2) -> Self {
+        let base = environment_radiance(ambient);
+        Self {
+            horizon: [
+                base[0] * ENV_HORIZON_GAIN,
+                base[1] * ENV_HORIZON_GAIN,
+                base[2] * ENV_HORIZON_GAIN,
+            ],
+            gradient: [
+                base[0] * ENV_SKY_GRADIENT_GAIN,
+                base[1] * ENV_SKY_GRADIENT_GAIN,
+                base[2] * ENV_SKY_GRADIENT_GAIN,
+            ],
+        }
+    }
+
+    /// Exact diffuse irradiance for a surface normal `n`:
+    /// `E(n) = horizon + gradient * (2/3) * n.y`.
+    ///
+    /// This is the closed-form solution of
+    /// `(1/pi) * integral(L(ω) * max(n.ω, 0) dω)` over the hemisphere for a
+    /// linear-in-`ω.y` environment.
+    #[must_use]
+    pub fn diffuse_irradiance(&self, normal: [f64; 3]) -> [f64; 3] {
+        let y = (2.0 / 3.0) * normal[1];
+        [
+            self.horizon[0] + self.gradient[0] * y,
+            self.horizon[1] + self.gradient[1] * y,
+            self.horizon[2] + self.gradient[2] * y,
+        ]
+    }
+
+    /// Roughness-weighted environment reflection along the up axis.
+    ///
+    /// `blur = roughness^2` blends the mirror reflection `reflect_y` toward
+    /// the cosine-weighted hemisphere average `(2/3) * n.y`, so a mirror
+    /// (`roughness -> 0`) reflects the environment sharply while a fully rough
+    /// surface converges to the diffuse irradiance.
+    #[must_use]
+    pub fn specular_reflection(&self, reflect_y: f64, n_dot_up: f64, roughness: f64) -> [f64; 3] {
+        let blur = roughness.clamp(0.0, 1.0).powi(2);
+        let y = reflect_y * (1.0 - blur) + (2.0 / 3.0) * n_dot_up * blur;
+        [
+            self.horizon[0] + self.gradient[0] * y,
+            self.horizon[1] + self.gradient[1] * y,
+            self.horizon[2] + self.gradient[2] * y,
+        ]
+    }
+}
+
 /// Decomposed GGX BRDF terms for a single light sample.
 ///
 /// Both `diffuse` and `specular` are BRDF values (not yet multiplied by
@@ -106,6 +186,15 @@ pub fn ggx_brdf(
 /// `world_normal` need not be normalized and is flipped toward the viewer for
 /// two-sided rasterization determinism. `shadow_factor` is in `[0, 1]` and is
 /// applied only to the directional light when `cast_shadow` is enabled.
+///
+/// The returned radiance is **unclamped linear HDR**: specular highlights may
+/// exceed `1.0` so a downstream tone mapper (ACES / Reinhard / AgX) can roll
+/// them off smoothly instead of clipping at display white.
+///
+/// Ambient lighting is a deterministic hemispheric studio gradient (see
+/// [`StudioEnvironment`]): diffuse uses the exact hemispheric irradiance and
+/// specular uses a GGX roughness-weighted environment reflection with
+/// roughness-aware Schlick Fresnel.
 #[must_use]
 pub fn shade_pbr(
     world_pos: [f64; 3],
@@ -167,18 +256,25 @@ pub fn shade_pbr(
         }
     }
 
-    let ambient = environment_radiance(&lighting.ambient);
+    // Hemispheric studio-gradient IBL (diffuse irradiance + GGX roughness-
+    // weighted specular environment reflection).
+    let studio = StudioEnvironment::from_ambient(&lighting.ambient);
+    let irradiance = studio.diffuse_irradiance(n);
+    let reflect_y = 2.0 * n_dot_v * n[1] - v[1];
+    let reflected = studio.specular_reflection(reflect_y, n[1], roughness);
+    let grazing = (1.0 - n_dot_v).powi(5);
     for channel in 0..3 {
         let f0 = 0.04 * (1.0 - metallic) + material.base_color[channel] * metallic;
-        let diffuse_ambient = material.base_color[channel] * (1.0 - metallic) * ambient[channel];
-        let specular_scale = (1.0 - roughness).powi(2) * (0.5 + 0.5 * n_dot_v);
-        let specular_ambient = f0 * ambient[channel] * specular_scale;
+        let fresnel = f0 + ((1.0 - roughness).max(f0) - f0) * grazing;
+        let diffuse_ambient =
+            material.base_color[channel] * (1.0 - metallic) * (1.0 - fresnel) * irradiance[channel];
+        let specular_ambient = fresnel * reflected[channel];
         out[channel] += diffuse_ambient + specular_ambient;
     }
     out
 }
 
-/// Returns the analytic constant-environment radiance `color * intensity`.
+/// Returns the ambient base radiance `color * intensity`.
 #[must_use]
 pub fn environment_radiance(ambient: &AmbientLightV2) -> [f64; 3] {
     [
@@ -743,6 +839,98 @@ mod tests {
         assert!(
             (dielectric.specular[0] - dielectric.specular[1]).abs() < 1.0e-9,
             "dielectric specular must stay neutral"
+        );
+    }
+
+    #[test]
+    fn studio_ibl_is_a_hemispheric_gradient_with_sky_horizon_and_ground() {
+        let ambient = AmbientLightV2 {
+            color: [0.2, 0.25, 0.3],
+            intensity: 1.5,
+        };
+        let studio = StudioEnvironment::from_ambient(&ambient);
+        let up = studio.diffuse_irradiance([0.0, 1.0, 0.0]);
+        let side = studio.diffuse_irradiance([1.0, 0.0, 0.0]);
+        let down = studio.diffuse_irradiance([0.0, -1.0, 0.0]);
+        for channel in 0..3 {
+            assert!(
+                up[channel] > side[channel],
+                "sky must be brighter than horizon"
+            );
+            assert!(
+                side[channel] > down[channel],
+                "horizon must be brighter than ground"
+            );
+            // Exact hemispheric integral: horizon + gradient * (2/3) * y.
+            let expected_side = ambient.color[channel] * ambient.intensity * ENV_HORIZON_GAIN;
+            assert!((side[channel] - expected_side).abs() < 1.0e-12);
+        }
+        // Zero ambient intensity produces zero irradiance.
+        let dark = StudioEnvironment::from_ambient(&AmbientLightV2 {
+            color: [0.5, 0.5, 0.5],
+            intensity: 0.0,
+        });
+        assert_eq!(dark.diffuse_irradiance([0.0, 1.0, 0.0]), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn studio_ibl_specular_is_roughness_weighted_toward_diffuse_irradiance() {
+        let ambient = AmbientLightV2 {
+            color: [0.3, 0.3, 0.3],
+            intensity: 1.0,
+        };
+        let studio = StudioEnvironment::from_ambient(&ambient);
+        // A reflection pointing at the sky (reflect_y = 1) with an upward normal.
+        let sharp = studio.specular_reflection(1.0, 1.0, 0.02);
+        let blurred = studio.specular_reflection(1.0, 1.0, 1.0);
+        let diffuse = studio.diffuse_irradiance([0.0, 1.0, 0.0]);
+        assert!(
+            sharp[0] > blurred[0],
+            "shadowed sharp reflection must be brighter than the rough blur"
+        );
+        // At roughness 1 the specular converges exactly to the diffuse
+        // hemisphere average (2/3 * n.y).
+        assert!((blurred[0] - diffuse[0]).abs() < 1.0e-12);
+        // Reflection pointing at the ground is darker than the sky reflection.
+        let ground_reflection = studio.specular_reflection(-1.0, 1.0, 0.02);
+        assert!(
+            ground_reflection[0] < sharp[0],
+            "ground reflection must be darker than the sky reflection"
+        );
+    }
+
+    #[test]
+    fn shade_pbr_preserves_unclamped_hdr_radiance_headroom() {
+        let material = PbrMaterialV2 {
+            base_color: [0.9, 0.8, 0.5],
+            metallic: 1.0,
+            roughness: 0.05,
+            emissive: [0.0; 3],
+        };
+        let lighting = LightingV2 {
+            directional: Some(rastr_ir::v2::DirectionalLightV2 {
+                dir: [0.0, 0.0, 1.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 12.0,
+                cast_shadow: false,
+            }),
+            ambient: AmbientLightV2 {
+                color: [0.0; 3],
+                intensity: 0.0,
+            },
+            shadow_map_size: 256,
+        };
+        let radiance = shade_pbr(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 5.0],
+            &material,
+            &lighting,
+            1.0,
+        );
+        assert!(
+            radiance.iter().any(|value| *value > 1.0),
+            "mirror metal under a strong light must exceed display white, got {radiance:?}"
         );
     }
 }

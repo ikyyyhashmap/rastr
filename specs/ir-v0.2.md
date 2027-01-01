@@ -171,7 +171,7 @@ The v0.2 camera shutter supports two explicit modes: `mode: velocity` (default) 
 
 - **`SetLighting(LightingV2)`** — establishes the deterministic lighting state for all subsequent `DrawMesh3D` instructions in the program:
   - `directional: Option<DirectionalLightV2>` — `dir` points **toward** the light, `color` is linear RGB, `intensity >= 0`, `cast_shadow` enables the deterministic directional shadow map.
-  - `ambient: AmbientLightV2` — constant linear environment radiance `color * intensity`.
+  - `ambient: AmbientLightV2` — studio-gradient HDR IBL base radiance `base = color * intensity` (hemispheric sky/horizon/ground gradient, see below).
   - `shadow_map_size: u32` — square shadow-map edge length in texels (`32..=2048`).
 - **`DrawMesh3D(DrawMesh3DV2)`** — rasterizes a content-addressed triangle mesh (`ResourcePoolV2.meshes`, `indices` must be a non-empty multiple of 3) with a metallic/roughness PBR material:
   - `mesh: u32` — mesh pool slot.
@@ -185,10 +185,15 @@ The CPU golden executor and the WGSL GPU executor implement the same clean-room 
 - Separable Smith GGX geometry masking/shadowing `G(N·V, N·L) = G1(N·V) * G1(N·L)`.
 - Schlick Fresnel `F(V·H) = F0 + (1 - F0) (1 - V·H)^5`, with `F0 = mix(0.04, base_color, metallic)`.
 - Energy-conserving diffuse `kD * base_color / pi` with `kD = (1 - F) * (1 - metallic)`.
-- Analytic ambient/environment term: `base_color * (1 - metallic) * env + F0 * env * (1 - roughness)^2 * (0.5 + 0.5 N·V)`.
+- Analytic hemispheric **studio-gradient IBL** derived from `base = ambient.color * ambient.intensity`:
+  - `horizon = 0.9 * base`, `gradient = 0.5 * base` (sky at `ω.y = +1` is `1.4 * base`, horizon `0.9 * base`, ground `0.4 * base`).
+  - Diffuse irradiance is the exact closed-form cosine-weighted hemisphere integral of the linear-gradient environment: `E(n) = horizon + gradient * (2/3) * n.y`.
+  - Specular environment reflection is GGX roughness-weighted along the up axis: `y = reflect_y * (1 - r^2) + (2/3) * n.y * r^2` with `reflect_y = 2*(N·V)*N.y - V.y`, sampled as `horizon + gradient * y`.
+  - Roughness-aware Schlick Fresnel `F = F0 + (max(1 - roughness, F0) - F0) * (1 - N·V)^5`; ambient contribution is `base_color*(1-metallic)*(1-F)*E(n) + F*reflected`.
 - Two-sided shading: the interpolated world normal is flipped toward the camera so back faces are lit consistently.
-
-Shading is computed in linear light, converted to sRGB via the canonical transfer function, and written to the active RGBA8 canvas with the shared Z-buffer (same depth semantics and painter's-order tie-break as `DrawQuad3D`).
+- **Per-vertex normals** are interpolated perspective-correct and renormalized per fragment (`MeshV2.normals`; OBJ `vn` entries or area-weighted smooth normals from the YAML/OBJ loader; `cube.obj` and `plane.obj` keep flat per-face normals via explicit `vn`).
+- **HDR float headroom:** shading returns **unclamped scene-linear radiance**. Inside a `BeginShutter` accumulation, `DrawMesh3D` writes this radiance into a linear-HDR layer (`f64` on CPU golden, `Rgba16Float` on GPU) and `EndShutterSample` composites it directly over the background instead of the 8-bit clamped sRGB chunk; display-space canvas writes (quads, blits, clear, display post ops) clear linear coverage where they draw. Bright GGX highlights therefore roll off smoothly through `Exposure` / `ColorGrade` / `Lut3D` / `Curves` / `ToneMap` (ACES / Reinhard / AgX) instead of clipping at `[0, 1]`. Outside shutter accumulation, meshes write the clamped sRGB display pixel as before.
+- Without a tone mapper (`ToneMap(None)`), accumulated HDR radiance clips at display white in the final sRGB transfer.
 
 **Deterministic soft shadows (3x3 PCF):** when `directional.cast_shadow` is true, the executor builds an orthographic light-space volume covering all `DrawMesh3D` meshes in the program (light basis from `dir`, padded bounds, normalized depth). The CPU golden executor rasterizes the shadow map deterministically; the GPU executor renders the identical volume with an orthographic depth pass. Shading samples the map with a 3x3 PCF kernel after offsetting the receiver position along the shading normal (`SHADOW_NORMAL_OFFSET = 0.02`) and applying normalized depth bias (`SHADOW_BIAS = 0.0025`). Out-of-frustum and in-front-of-map samples return `1.0` (fully lit).
 
@@ -241,6 +246,11 @@ Post operations are explicit undrawn instructions in the frame stream. `BeginShu
 - `Curves { lut_id, luma }` — linear-light 1D baked RGB curves from `ResourcePoolV2.curves`; when `luma` is true the resulting Rec.709 linear luminance is mapped through the luma curve and RGB is scaled by `mapped_luma / luma` (or set to neutral `mapped_luma` when `luma <= 1e-12`).
 - `ToneMap { mode }` — resolves the linear HDR buffer to display sRGB (`none`/`reinhard`/`aces_filmic`/`agx`).
 
+Display-space deterministic ops added in this phase:
+
+- `FilmGrain { amount }` — stateless monochrome additive grain on straight RGB: `delta = (unit * 2 - 1) * amount` where `unit = mix32(...) & 0x00FFFFFF / 16777215` is a 32-bit integer avalanche hash of `(frame_seed, x, y)` and `frame_seed = low32(frame_index) ^ high32(frame_index) * 0x9e3779b9`. `amount` in `[0, 1]`; `0` is a bit-identical identity.
+- `ChromaticAberration { strength }` — radial lateral chromatic aberration: for each pixel center offset `d` from the frame center, `shift = strength * clamp(|d| / half_diagonal, 0, 1)`, red is bilinearly resampled at `center + d * (1 + shift)` and blue at `center + d * (1 - shift)`, green and alpha come from the center pixel. `strength` in `[0, 1]`; `0` is a bit-identical identity.
+
 `ColorGrade`, `Lut3D`, and `Curves` are linear-HDR operations and require an active `BeginShutter` accumulation; using them on the display canvas fails loudly. In `.rir` text they disassemble to `postop color_grade <12 values>`, `postop lut3d <lut_id> <strength>`, and `postop curves <lut_id> <true|false>`.
 
 Global YAML `post_effects` map `primary_grade` (aliases `primary_color_grade`, `lift_gamma_gain`, `color_wheels`; `color_grade` also maps here when any of `lift`/`gamma`/`gain`/`offset` is supplied as a color-wheel field) to `ColorGrade`, `lut3d` (aliases `cube_lut`, `lut`; `path` resolved against the scene base dir) to `Lut3D`, and `curves` (`rgb` and/or `luma` monotonic control points) to `Curves`. They are emitted in the linear-HDR chain before `ToneMap`; remaining display effects are emitted after `ToneMap` in declared order. When a scene has no physical camera optics but uses linear grading, the emitter wraps rendering in a single-sample shutter accumulation. `--plan` prints the exact linear math for each global post effect.
@@ -259,7 +269,7 @@ Display-space post operations (on the active display canvas) are:
 - `Sharpen { amount }`
 - `UnsharpMask { amount, radius, threshold }`
 
-The `.rir` v0.2 text token for each is `postop <name> <explicit fields>`, `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass.
+The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass.
 
 ## 4. Canonical `.rir` v0.2 Text Disassembly
 

@@ -18,7 +18,7 @@ use crate::pbr::{self, SHADOW_BIAS, SHADOW_NORMAL_OFFSET, ShadowFrame};
 use rastr_ir::post::{
     HdrBuffer, apply_bloom_hdr, apply_color_grade_hdr, apply_curves_hdr, apply_display_post_op,
     apply_dof_hdr, apply_exposure, apply_lut3d_hdr, apply_velocity_motion_blur_hdr,
-    display_rgba_to_hdr, linear_to_srgb, tonemap_hdr_to_srgb,
+    display_rgba_to_hdr, linear_to_srgb, srgb_rgb_to_linear, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
     BlendMode, CameraV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, MAX_TARGET_DEPTH, MaskMode,
@@ -92,6 +92,7 @@ fn execute_frame_v2_inner(
                 for pixel in canvas.framebuffer.chunks_exact_mut(4) {
                     pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
+                canvas.clear_linear_hdr();
                 canvas.velocity.fill([0.0; 2]);
             }
             OpV2::FillSpan { offset, count, rgb } => {
@@ -122,6 +123,7 @@ fn execute_frame_v2_inner(
                 for pixel in slice.chunks_exact_mut(4) {
                     pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
+                canvas.clear_linear_hdr_span(*offset, *count);
             }
             OpV2::BlitRect { x, y, w, h, rgb } => {
                 let rect_x = *x as usize;
@@ -142,6 +144,7 @@ fn execute_frame_v2_inner(
                     for pixel in slice.chunks_exact_mut(4) {
                         pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                     }
+                    canvas.clear_linear_hdr_span(row_start_pixel, rect_w);
                 }
             }
             OpV2::BlitPixels {
@@ -171,6 +174,7 @@ fn execute_frame_v2_inner(
                             },
                         )?;
                         dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+                        canvas.clear_linear_hdr_pixel(dst_pixel);
                     }
                 }
             }
@@ -253,6 +257,7 @@ fn execute_frame_v2_inner(
                     mesh,
                     active_lighting,
                     shadow_frame.as_ref(),
+                    accum.is_some(),
                     &mut canvas,
                 )?;
             }
@@ -413,6 +418,7 @@ fn execute_frame_v2_inner(
                             255,
                         ]);
                     }
+                    canvas.clear_linear_hdr();
                     canvas.reset_depth();
                 }
                 _ => {
@@ -424,9 +430,16 @@ fn execute_frame_v2_inner(
                         });
                     }
                     let mut rgba = canvas_to_premultiplied(&canvas);
-                    apply_display_post_op(&mut rgba, width, height, post)
-                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                    apply_display_post_op(
+                        &mut rgba,
+                        width,
+                        height,
+                        post,
+                        program.header.frame_index,
+                    )
+                    .map_err(|message| BackendError::V2State { op_index, message })?;
                     write_premultiplied_to_canvas(&mut canvas, &rgba);
+                    canvas.clear_linear_hdr();
                 }
             },
             OpV2::BeginShutter {
@@ -471,13 +484,28 @@ fn execute_frame_v2_inner(
                     });
                 }
                 let premul = canvas_to_premultiplied(&canvas);
-                let sample = display_rgba_to_hdr(
+                let mut sample = display_rgba_to_hdr(
                     width,
                     height,
                     &premul,
                     &canvas.depth_out,
                     state.background_srgb,
                 );
+                if let Some(linear) = &canvas.linear_hdr {
+                    let background = srgb_rgb_to_linear(state.background_srgb);
+                    for (index, lin) in linear.iter().enumerate() {
+                        let coverage = lin[3].clamp(0.0, 1.0);
+                        if coverage > 0.0 {
+                            let inv = 1.0 - coverage;
+                            sample.rgba[index] = [
+                                lin[0] + background[0] * inv,
+                                lin[1] + background[1] * inv,
+                                lin[2] + background[2] * inv,
+                                1.0,
+                            ];
+                        }
+                    }
+                }
                 let weight = 1.0 / f64::from(state.samples);
                 for (index, src) in sample.rgba.iter().enumerate() {
                     for channel in 0..4 {
@@ -607,6 +635,11 @@ struct Canvas {
     depth_out: Vec<f64>,
     velocity: Vec<[f64; 2]>,
     order_out: Vec<usize>,
+    /// Optional scene-linear HDR radiance layer (`Rgba` premultiplied linear,
+    /// alpha = coverage) authored by PBR `DrawMesh3D` inside a shutter
+    /// accumulation. `None` until the first HDR mesh write; display-space
+    /// canvas writes clear coverage at the touched pixels.
+    linear_hdr: Option<Vec<[f64; 4]>>,
     width: usize,
     height: usize,
 }
@@ -619,6 +652,7 @@ impl Canvas {
             depth_out: vec![f64::INFINITY; pixels],
             velocity: vec![[0.0; 2]; pixels],
             order_out: vec![0; pixels],
+            linear_hdr: None,
             width,
             height,
         }
@@ -626,6 +660,7 @@ impl Canvas {
 
     fn clear_transparent(&mut self) {
         self.framebuffer.fill(0);
+        self.clear_linear_hdr();
         self.reset_depth();
     }
 
@@ -634,6 +669,35 @@ impl Canvas {
         self.depth_out.fill(f64::INFINITY);
         self.velocity.fill([0.0; 2]);
         self.order_out.fill(0);
+    }
+
+    fn ensure_linear_hdr(&mut self) -> &mut Vec<[f64; 4]> {
+        let pixels = self.width.saturating_mul(self.height);
+        self.linear_hdr
+            .get_or_insert_with(|| vec![[0.0; 4]; pixels])
+    }
+
+    fn clear_linear_hdr(&mut self) {
+        if let Some(layer) = &mut self.linear_hdr {
+            layer.fill([0.0; 4]);
+        }
+    }
+
+    fn clear_linear_hdr_pixel(&mut self, index: usize) {
+        if let Some(layer) = &mut self.linear_hdr {
+            if let Some(slot) = layer.get_mut(index) {
+                *slot = [0.0; 4];
+            }
+        }
+    }
+
+    fn clear_linear_hdr_span(&mut self, start_pixel: usize, count: usize) {
+        if let Some(layer) = &mut self.linear_hdr {
+            let end = start_pixel.saturating_add(count).min(layer.len());
+            if let Some(slice) = layer.get_mut(start_pixel.min(end)..end) {
+                slice.fill([0.0; 4]);
+            }
+        }
     }
 }
 
@@ -1192,6 +1256,7 @@ fn rasterize_triangle(
             if let Some(slot) = canvas.velocity.get_mut(index) {
                 *slot = vel;
             }
+            canvas.clear_linear_hdr_pixel(index);
             if opaque {
                 if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
                     slot.copy_from_slice(&[
@@ -1358,6 +1423,7 @@ fn draw_mesh(
     mesh: &MeshV2,
     lighting: &LightingV2,
     shadow_frame: Option<&ShadowFrame>,
+    hdr_active: bool,
     canvas: &mut Canvas,
 ) -> Result<(), BackendError> {
     let normal_matrix =
@@ -1442,6 +1508,7 @@ fn draw_mesh(
                 shadow_frame,
                 opacity,
                 opaque,
+                hdr_active,
                 canvas,
             );
         }
@@ -1460,6 +1527,7 @@ fn rasterize_mesh_triangle(
     shadow_frame: Option<&ShadowFrame>,
     opacity: f64,
     opaque: bool,
+    hdr_active: bool,
     canvas: &mut Canvas,
 ) {
     let a = v0;
@@ -1555,10 +1623,11 @@ fn rasterize_mesh_triangle(
                 lighting,
                 shadow_factor,
             );
+            let src_linear = [linear[0].max(0.0), linear[1].max(0.0), linear[2].max(0.0)];
             let srgb = [
-                linear_to_srgb(linear[0]),
-                linear_to_srgb(linear[1]),
-                linear_to_srgb(linear[2]),
+                linear_to_srgb(src_linear[0]),
+                linear_to_srgb(src_linear[1]),
+                linear_to_srgb(src_linear[2]),
             ];
             let base = index * 4;
             if let Some(slot) = canvas.velocity.get_mut(index) {
@@ -1567,6 +1636,12 @@ fn rasterize_mesh_triangle(
             if opaque {
                 if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
                     slot.copy_from_slice(&[to_u8(srgb[0]), to_u8(srgb[1]), to_u8(srgb[2]), 255]);
+                }
+                if hdr_active {
+                    let layer = canvas.ensure_linear_hdr();
+                    if let Some(slot) = layer.get_mut(index) {
+                        *slot = [src_linear[0], src_linear[1], src_linear[2], 1.0];
+                    }
                 }
                 if let Some(slot) = canvas.z_buffer.get_mut(index) {
                     *slot = z;
@@ -1603,6 +1678,19 @@ fn rasterize_mesh_triangle(
             if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
                 slot.copy_from_slice(&pixel);
             }
+            if hdr_active {
+                let layer = canvas.ensure_linear_hdr();
+                if let Some(slot) = layer.get_mut(index) {
+                    let dst_hdr = *slot;
+                    let inv = 1.0 - opacity;
+                    *slot = [
+                        src_linear[0] * opacity + dst_hdr[0] * inv,
+                        src_linear[1] * opacity + dst_hdr[1] * inv,
+                        src_linear[2] * opacity + dst_hdr[2] * inv,
+                        (opacity + dst_hdr[3] * inv).clamp(0.0, 1.0),
+                    ];
+                }
+            }
             let current_depth_out = canvas
                 .depth_out
                 .get(index)
@@ -1635,6 +1723,7 @@ fn composite_target_canvas(
     matte: MatteMode,
 ) {
     let opacity_f = f64::from(opacity) / 255.0;
+    dst_canvas.clear_linear_hdr();
     for (index, (dst_pixel, src_pixel)) in dst_canvas
         .framebuffer
         .chunks_exact_mut(4)

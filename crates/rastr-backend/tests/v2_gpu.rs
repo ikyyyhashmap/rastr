@@ -1253,3 +1253,230 @@ fn gpu_v2_pbr_shadow_map_matches_cpu() -> Result<(), Box<dyn std::error::Error>>
     );
     Ok(())
 }
+
+#[test]
+fn gpu_v2_hdr_mesh_ibl_tonemap_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2,
+        PostOpV2, ToneMapMode,
+    };
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let mesh = MeshV2::new(
+        0,
+        vec![
+            [-2.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 0.0, 1.0]; 4],
+        Vec::new(),
+    )?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![mesh],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [10, 12, 18],
+            },
+            OpV2::SetCamera(CameraV2 {
+                pos: [0.0, 0.5, 4.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 60.0,
+                near: 0.1,
+                far: 100.0,
+            }),
+            OpV2::SetLighting(LightingV2 {
+                directional: Some(DirectionalLightV2 {
+                    dir: [0.4, 0.8, 0.6],
+                    color: [1.0, 0.95, 0.88],
+                    intensity: 2.6,
+                    cast_shadow: false,
+                }),
+                ambient: AmbientLightV2 {
+                    color: [0.56, 0.66, 0.85],
+                    intensity: 0.3,
+                },
+                shadow_map_size: 256,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: PbrMaterialV2 {
+                    base_color: [0.9, 0.72, 0.3],
+                    metallic: 1.0,
+                    roughness: 0.2,
+                    emissive: [0.0, 0.0, 0.0],
+                },
+                opacity: 255,
+                depth_test: true,
+            }),
+            OpV2::EndShutterSample,
+            OpV2::PostOp(PostOpV2::ColorGrade {
+                lift: [0.01, 0.01, 0.02],
+                gamma: [1.04, 1.0, 0.98],
+                gain: [1.06, 1.02, 0.96],
+                offset: [0.0, 0.0, 0.0],
+            }),
+            OpV2::PostOp(PostOpV2::ToneMap {
+                mode: ToneMapMode::AcesFilmic,
+            }),
+        ],
+    };
+    let cpu = execute_frame_v2(&program, &pool)?;
+    let gpu = execute_frame_v2_gpu(&program, &pool)?;
+    let mae = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum::<f64>()
+        / cpu.len() as f64;
+    let max_diff = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    println!("HDR mesh IBL+grade+ACES GPU parity MAE={mae:.6} max_diff={max_diff}");
+    assert!(
+        mae <= 1.0,
+        "HDR mesh IBL GPU parity MAE must be <= 1.0, got {mae:.6} (max_diff={max_diff})"
+    );
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_film_grain_and_chromatic_aberration_match_cpu() -> Result<(), Box<dyn std::error::Error>>
+{
+    use rastr_ir::v2::PostOpV2;
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let texture = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        vec![
+            255, 32, 64, 255, 64, 255, 32, 255, 32, 64, 255, 255, 255, 255, 255, 255, //
+            96, 128, 160, 255, 20, 40, 60, 255, 200, 100, 50, 255, 10, 200, 10, 255, //
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, //
+            64, 64, 64, 255, 192, 192, 192, 255, 33, 66, 99, 255, 128, 128, 255, 255,
+        ],
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 10.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let build = |posts: Vec<PostOpV2>, frame_index: u64| ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::Clear { rgb: [20, 30, 40] },
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-8.0, 8.0, 0.0],
+                        [8.0, 8.0, 0.0],
+                        [8.0, -8.0, 0.0],
+                        [-8.0, -8.0, 0.0],
+                    ],
+                    texture: Some(0),
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+            ];
+            ops.extend(posts.into_iter().map(OpV2::PostOp));
+            ops
+        },
+    };
+    let check = |posts: Vec<PostOpV2>,
+                 frame_index: u64,
+                 label: &str|
+     -> Result<(), Box<dyn std::error::Error>> {
+        let program = build(posts, frame_index);
+        let cpu = execute_frame_v2(&program, &pool)?;
+        let gpu = execute_frame_v2_gpu(&program, &pool)?;
+        let mae = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| f64::from(a.abs_diff(*b)))
+            .sum::<f64>()
+            / cpu.len() as f64;
+        let max_diff = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        println!("{label} GPU parity MAE={mae:.6} max_diff={max_diff}");
+        assert!(
+            mae <= 1.0,
+            "{label} GPU parity MAE must be <= 1.0, got {mae:.6} (max_diff={max_diff})"
+        );
+        Ok(())
+    };
+    check(
+        vec![PostOpV2::FilmGrain { amount: 0.2 }],
+        0,
+        "film_grain frame 0",
+    )?;
+    check(
+        vec![PostOpV2::FilmGrain { amount: 0.2 }],
+        5,
+        "film_grain frame 5",
+    )?;
+    check(
+        vec![PostOpV2::ChromaticAberration { strength: 0.05 }],
+        0,
+        "chromatic_aberration",
+    )?;
+    check(
+        vec![
+            PostOpV2::ChromaticAberration { strength: 0.03 },
+            PostOpV2::FilmGrain { amount: 0.12 },
+        ],
+        3,
+        "chromatic_aberration + film_grain",
+    )?;
+    Ok(())
+}

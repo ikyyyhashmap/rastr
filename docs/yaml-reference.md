@@ -405,8 +405,11 @@ simulation:
 - If the element omits `fill`, the first `fill_over_life` stop is used as the
   element fill.
 - `soft` (bool, default `false`): render each particle as a deterministic
-  radial-falloff soft sprite (`alpha = (1 - r^2/R^2)^2`) instead of an opaque
-  hard rectangle, giving glowing bokeh-like orbs on the fast 2D particle path.
+  radial Gaussian-bokeh soft sprite (shared profile
+  `soft_sprite_alpha(r^2/R^2)`: peak 1.0 at the center, smooth Gaussian core,
+  soft shoulder, exactly 0 at the bounding circle) instead of an opaque hard
+  rectangle, giving glowing bokeh-like orbs on the fast 2D particle path
+  (`Canvas::blend_soft_sprite` in v0.1 and a 128x128 sprite texture in IR v0.2).
 - **Rendering constraint:** particle clouds currently require the fast path:
   plain rect shape (`corner_radius == 0`), normal blend, constant opacity 1,
   constant rotation 0, skew 0, scale `[1, 1]`, anchor `[0, 0]`, no mask, no-op
@@ -446,7 +449,7 @@ shape:
 - `circle`: circle with diameter `min(dim[0], dim[1])`, centered in the box.
 - `polygon`: requires `points` with at least 3 finite `[x, y]` vertices in local
   coordinates (origin at the element's top-left).
-- `text`: `{type: text, content, font_path?, font_size?, color?, letter_spacing?, line_height?, align?, typewriter?}`
+- `text`: `{type: text, content, font_path?, fallback_fonts?, font_size?, color?, letter_spacing?, line_height?, align?, typewriter?}`
   rasterizes crisp UTF-8 text into premultiplied RGBA inside the element `dim`
   box. Defaults: `font_size: 32`, `color: "#ffffff"` (or `fill` when omitted),
   `letter_spacing: 0`, `line_height: 1.2`, `align: left` (`left|center|right`).
@@ -454,6 +457,9 @@ shape:
   the nearest multiple of 8); `font_path` loads a TrueType/OpenType font
   (relative paths resolve from the scene YAML directory) via pure-safe
   `ttf-parser` and fills outlines with our deterministic rasterizer.
+  `fallback_fonts` is an optional ordered sequence of extra font paths tried
+  when the primary font lacks a glyph (emoji/symbols/CJK); `fallback_fonts`
+  requires `font_path` and each entry must be a non-empty path string.
   `typewriter` is an optional `Track<f64>` in `[0, 1]`; at `0.0` it emits zero
   pixels, at `1.0` the full string. `overflow` is `visible` (default: scale and
   pad text to fit `dim` so glyphs are never clipped) or `clip` (keep nominal
@@ -545,6 +551,8 @@ in per-element `effects` (alias `post_effects`). Each effect is a mapping with
 | `unsharp_mask` | `amount?`, `radius?`, `threshold?` | Gaussian-difference unsharp mask; amount `[0,500]` (default `100`), radius `[0,128]` (default `1.5`), threshold `[0,1]`. |
 | `drop_shadow` | `offset?`, `radius?`, `color?`, `opacity?` | Layer-style shadow behind the source: `offset` default `[0,4]`, radius default `4` (max 64), color default `#000000`, opacity default `0.6`. |
 | `stroke` | `width?`, `color?`, `opacity?` | Outer layer-style stroke via alpha dilation: width default `2` (max 32), color default `#ffffff`, opacity default `1`. |
+| `film_grain` | `amount?` | Display-space deterministic film grain seeded by `(frame_index, x, y)`; amount in `[0, 1]` (default `0.08`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
+| `chromatic_aberration` | `strength?` (alias `amount?`) | Display-space radial lateral chromatic aberration (red scaled out, blue scaled in, bilinear resample); strength in `[0, 1]` (default `0.012`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
 
 Compact forms work too:
 

@@ -911,3 +911,271 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
     assert_eq!(shadowed, render(true)?);
     Ok(())
 }
+
+#[test]
+fn hdr_mesh_radiance_rolls_off_through_tonemap_without_display_clipping()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2,
+        ResourcePoolV2, ToneMapMode,
+    };
+    let mesh = MeshV2::new(
+        0,
+        vec![
+            [-2.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 0.0, 1.0]; 4],
+        Vec::new(),
+    )?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![mesh],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let scene_ops = |grade: bool, tone_map: ToneMapMode| -> Vec<OpV2> {
+        let mut ops = vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [0, 0, 0],
+            },
+            OpV2::SetCamera(camera(4.0, 60.0)),
+            OpV2::SetLighting(LightingV2 {
+                directional: Some(DirectionalLightV2 {
+                    dir: [0.0, 0.0, 1.0],
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.6,
+                    cast_shadow: false,
+                }),
+                ambient: AmbientLightV2 {
+                    color: [0.0, 0.0, 0.0],
+                    intensity: 0.0,
+                },
+                shadow_map_size: 64,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: PbrMaterialV2 {
+                    base_color: [0.9, 0.8, 0.5],
+                    metallic: 1.0,
+                    roughness: 0.35,
+                    emissive: [0.0, 0.0, 0.0],
+                },
+                opacity: 255,
+                depth_test: true,
+            }),
+            OpV2::EndShutterSample,
+        ];
+        if grade {
+            ops.push(OpV2::PostOp(PostOpV2::ColorGrade {
+                lift: [0.0; 3],
+                gamma: [1.0; 3],
+                gain: [0.5; 3],
+                offset: [0.0; 3],
+            }));
+        }
+        ops.push(OpV2::PostOp(PostOpV2::ToneMap { mode: tone_map }));
+        ops
+    };
+    let render =
+        |grade: bool, tone_map: ToneMapMode| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let program = ProgramV2 {
+                header: header(32, 32),
+                ops: scene_ops(grade, tone_map),
+            };
+            Ok(execute_frame_v2(&program, &pool)?)
+        };
+    let center = |buffer: &[u8]| -> [u8; 3] {
+        let base = (16 * 32 + 16) * 4;
+        [buffer[base], buffer[base + 1], buffer[base + 2]]
+    };
+    let clamped = render(false, ToneMapMode::None)?;
+    let aces = render(false, ToneMapMode::AcesFilmic)?;
+    let reinhard = render(false, ToneMapMode::Reinhard)?;
+    let graded = render(true, ToneMapMode::AcesFilmic)?;
+    let none_px = center(&clamped);
+    let aces_px = center(&aces);
+    let reinhard_px = center(&reinhard);
+    assert!(
+        none_px.contains(&255),
+        "unclamped HDR radiance must clip at display white without a tone mapper: {none_px:?}"
+    );
+    assert!(
+        aces_px.iter().all(|value| *value < 255),
+        "ACES must roll off HDR highlights instead of clipping: {aces_px:?}"
+    );
+    assert!(
+        aces_px.iter().any(|value| *value > 20),
+        "ACES highlight must stay visible: {aces_px:?}"
+    );
+    assert!(reinhard_px.iter().all(|value| *value < 255));
+    assert_ne!(
+        aces_px,
+        center(&graded),
+        "linear grade must act on HDR radiance before tone mapping"
+    );
+    assert_eq!(
+        execute_frame_v2(
+            &ProgramV2 {
+                header: header(32, 32),
+                ops: scene_ops(false, ToneMapMode::AcesFilmic),
+            },
+            &pool
+        )?,
+        aces
+    );
+    Ok(())
+}
+
+#[test]
+fn film_grain_and_chromatic_aberration_display_post_ops() -> Result<(), Box<dyn std::error::Error>>
+{
+    let texture = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::Srgb,
+        vec![
+            255, 32, 64, 255, 64, 255, 32, 255, 32, 64, 255, 255, 255, 255, 255, 255, //
+            96, 128, 160, 255, 20, 40, 60, 255, 200, 100, 50, 255, 10, 200, 10, 255, //
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, //
+            64, 64, 64, 255, 192, 192, 192, 255, 33, 66, 99, 255, 128, 128, 255, 255,
+        ],
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 10.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let build = |posts: Vec<PostOpV2>, frame_index: u64| ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::Clear { rgb: [20, 30, 40] },
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-8.0, 8.0, 0.0],
+                        [8.0, 8.0, 0.0],
+                        [8.0, -8.0, 0.0],
+                        [-8.0, -8.0, 0.0],
+                    ],
+                    texture: Some(0),
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+            ];
+            ops.extend(posts.into_iter().map(OpV2::PostOp));
+            ops
+        },
+    };
+
+    // Zero amount is a bit-identical identity.
+    let base = execute_frame_v2(&build(vec![], 0), &pool)?;
+    for (frame_index, post) in [
+        (0, PostOpV2::FilmGrain { amount: 0.0 }),
+        (7, PostOpV2::FilmGrain { amount: 0.0 }),
+        (0, PostOpV2::ChromaticAberration { strength: 0.0 }),
+        (5, PostOpV2::ChromaticAberration { strength: 0.0 }),
+    ] {
+        let out = execute_frame_v2(&build(vec![post], frame_index), &pool)?;
+        assert_eq!(
+            out, base,
+            "zero-amount post op must be bit-identical identity"
+        );
+    }
+
+    // Film grain changes pixels, is monochrome-additive, deterministic and
+    // frame-seeded (different frames produce different grain patterns).
+    let grain_frame0 =
+        execute_frame_v2(&build(vec![PostOpV2::FilmGrain { amount: 0.2 }], 0), &pool)?;
+    let grain_frame0_again =
+        execute_frame_v2(&build(vec![PostOpV2::FilmGrain { amount: 0.2 }], 0), &pool)?;
+    assert_eq!(grain_frame0, grain_frame0_again);
+    assert_ne!(grain_frame0, base);
+    let grain_frame1 =
+        execute_frame_v2(&build(vec![PostOpV2::FilmGrain { amount: 0.2 }], 1), &pool)?;
+    assert_ne!(
+        grain_frame0, grain_frame1,
+        "grain must be seeded by frame_index"
+    );
+    // Monochrome additive grain: each channel delta equals the same signed value.
+    let mut compared = 0_usize;
+    for (before, after) in base.chunks_exact(4).zip(grain_frame0.chunks_exact(4)) {
+        if after[..3].iter().all(|v| *v > 0 && *v < 255) {
+            let d0 = i32::from(after[0]) - i32::from(before[0]);
+            let d1 = i32::from(after[1]) - i32::from(before[1]);
+            let d2 = i32::from(after[2]) - i32::from(before[2]);
+            assert_eq!(
+                d0, d1,
+                "monochrome grain delta at before={before:?} after={after:?}"
+            );
+            assert_eq!(
+                d0, d2,
+                "monochrome grain delta at before={before:?} after={after:?}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(
+        compared > 100,
+        "expected interior pixels to compare: {compared}"
+    );
+    // Grain amplitude is bounded by amount * 255.
+    for (before, after) in base.chunks_exact(4).zip(grain_frame0.chunks_exact(4)) {
+        for channel in 0..3 {
+            let delta = (f64::from(after[channel]) - f64::from(before[channel])).abs();
+            assert!(
+                delta <= 0.2 * 255.0 + 1.0,
+                "grain delta out of bounds: {delta}"
+            );
+        }
+    }
+
+    // Radial chromatic aberration: center pixels stay identical, edge pixels
+    // separate red/blue, and it is deterministic.
+    let chroma = execute_frame_v2(
+        &build(vec![PostOpV2::ChromaticAberration { strength: 0.05 }], 0),
+        &pool,
+    )?;
+    let chroma_again = execute_frame_v2(
+        &build(vec![PostOpV2::ChromaticAberration { strength: 0.05 }], 0),
+        &pool,
+    )?;
+    assert_eq!(chroma, chroma_again);
+    assert_ne!(chroma, base);
+    // Center of the canvas (24,24) sits at radius 0 => bit-identical at center.
+    let center_base = &base[(24 * 48 + 24) * 4..(24 * 48 + 24) * 4 + 4];
+    let center_chroma = &chroma[(24 * 48 + 24) * 4..(24 * 48 + 24) * 4 + 4];
+    assert_eq!(
+        center_base, center_chroma,
+        "chromatic aberration must be radial (zero at center)"
+    );
+    Ok(())
+}

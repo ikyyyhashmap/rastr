@@ -937,19 +937,13 @@ impl V2SceneCompiler {
     }
 
     fn intern_soft_sprite(&mut self) -> Result<u32, CompileError> {
-        const SIZE: usize = 64;
+        const SIZE: usize = 128;
         let mut pixels = Vec::with_capacity(SIZE * SIZE * 4);
         for py in 0..SIZE {
             for px in 0..SIZE {
                 let dx = (px as f64 + 0.5) / SIZE as f64 * 2.0 - 1.0;
                 let dy = (py as f64 + 0.5) / SIZE as f64 * 2.0 - 1.0;
-                let dist_sq = dx * dx + dy * dy;
-                let alpha = if dist_sq >= 1.0 {
-                    0.0
-                } else {
-                    let t = 1.0 - dist_sq;
-                    (t * t).clamp(0.0, 1.0)
-                };
+                let alpha = crate::composite::soft_sprite_alpha(dx * dx + dy * dy);
                 pixels.push(255);
                 pixels.push(255);
                 pixels.push(255);
@@ -1864,6 +1858,12 @@ fn map_post_effect(effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
             radius: *radius,
             threshold: *threshold,
         }),
+        EffectSpec::FilmGrain { amount } => Ok(PostOpV2::FilmGrain { amount: *amount }),
+        EffectSpec::ChromaticAberration { strength } => {
+            Ok(PostOpV2::ChromaticAberration {
+                strength: *strength,
+            })
+        }
         EffectSpec::PrimaryGrade { .. }
         | EffectSpec::Lut3D { .. }
         | EffectSpec::Curves { .. } => Err(CompileError::InvalidEffect {
@@ -1945,6 +1945,7 @@ fn shape_fingerprint(
         ShapeSpec::Text {
             content,
             font_path,
+            fallback_fonts,
             font_size,
             color,
             letter_spacing,
@@ -1964,7 +1965,7 @@ fn shape_fingerprint(
                 local_time
             };
             format!(
-                "text|{content:?}|{font_path:?}|{font_size:?}|{color:?}|{letter_spacing:?}|{line_height:?}|{align:?}|{progress:?}|{overflow:?}|{animators:?}|{:?}",
+                "text|{content:?}|{font_path:?}|{fallback_fonts:?}|{font_size:?}|{color:?}|{letter_spacing:?}|{line_height:?}|{align:?}|{progress:?}|{overflow:?}|{animators:?}|{:?}",
                 time_bits.to_bits()
             )
         }
@@ -2021,6 +2022,7 @@ fn build_unpadded_source(
         ShapeSpec::Text {
             content,
             font_path,
+            fallback_fonts,
             font_size,
             color,
             letter_spacing,
@@ -2038,6 +2040,7 @@ fn build_unpadded_source(
                 id: &resolved.id,
                 content,
                 font_path: font_path.as_deref(),
+                fallback_fonts,
                 font_size: *font_size,
                 color: *color,
                 letter_spacing: *letter_spacing,
@@ -3107,11 +3110,169 @@ post_effects:
         let text = rastr_ir::v2::disasm_v2(&program);
         assert!(text.contains("set_lighting 1 "));
         assert_eq!(rastr_ir::v2::asm_v2(&text)?, program);
+        // Sphere meshes must carry smooth per-vertex normals, cube stays flat.
+        let sphere_smooth = pool.meshes.iter().any(|mesh| {
+            mesh.normals.len() == mesh.vertices.len()
+                && mesh.indices.chunks_exact(3).any(|tri| {
+                    let n0 = mesh.normals[tri[0] as usize];
+                    let n1 = mesh.normals[tri[1] as usize];
+                    (n0[0] - n1[0]).abs() + (n0[1] - n1[1]).abs() + (n0[2] - n1[2]).abs() > 1.0e-4
+                })
+        });
+        assert!(
+            sphere_smooth,
+            "sphere mesh must have smooth per-vertex normals"
+        );
+        let cube_flat = pool.meshes.iter().any(|mesh| {
+            mesh.normals.len() == mesh.vertices.len()
+                && mesh.indices.chunks_exact(3).all(|tri| {
+                    let n0 = mesh.normals[tri[0] as usize];
+                    let n1 = mesh.normals[tri[1] as usize];
+                    let n2 = mesh.normals[tri[2] as usize];
+                    n0 == n1 && n1 == n2
+                })
+        });
+        assert!(cube_flat, "cube mesh must stay flat-shaded per face");
         // Deterministic compilation across repeated runs.
         let mut compiler2 = V2SceneCompiler::new(&scene)?;
         let program2 = compiler2.compile_frame(0)?;
         assert_eq!(program2, program);
         assert_eq!(compiler2.pool(), pool);
         Ok(())
+    }
+
+    #[test]
+    fn soft_particle_emitter_renders_radial_bokeh_orbs_not_hard_dots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+elements:
+  - id: orbs
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [64, 64]
+    fill: \"#ffffff\"
+    simulation:
+      type: particle_emitter
+      seed: 7
+      spawn_rate: 1
+      lifetime: 1
+      pos: [28, 28]
+      spread: 0
+      speed: 0
+      gravity: [0, 0]
+      dim: [20, 20]
+      soft: true
+";
+        let scene = crate::compile_scene(yaml)?;
+        let (program, pool) = compile_frame_to_v2(&scene, 0)?;
+        assert!(
+            !pool.textures.is_empty(),
+            "soft particle mode must intern a radial sprite texture"
+        );
+        let frame = rastr_backend::execute_frame_v2(&program, &pool)?;
+        let lum = |x: usize, y: usize| -> f64 {
+            let base = (y * 64 + x) * 4;
+            0.2126 * f64::from(frame[base])
+                + 0.7152 * f64::from(frame[base + 1])
+                + 0.0722 * f64::from(frame[base + 2])
+        };
+        // The particle center sits at (28 + 10, 28 + 10) = (38, 38).
+        let center = lum(38, 38);
+        assert!(center > 180.0, "soft orb center must be bright: {center}");
+        // Smooth radial gradient: bright core, dimmer mid radius, near-zero rim.
+        let mid = lum(45, 38);
+        let rim = lum(47, 38);
+        assert!(
+            center > mid && mid > rim,
+            "soft orb must fall off smoothly: center={center} mid={mid} rim={rim}"
+        );
+        assert!(
+            rim < 60.0,
+            "outer rim must fade softly instead of forming a hard dot: {rim}"
+        );
+        // Pixels outside the orb stay black: the sprite never paints a hard box.
+        assert_eq!(lum(24, 38), 0.0);
+        assert_eq!(lum(52, 38), 0.0);
+        // Deterministic across repeated compilation and execution.
+        let (program_again, pool_again) = compile_frame_to_v2(&scene, 0)?;
+        assert_eq!(program_again, program);
+        assert_eq!(pool_again.textures, pool.textures);
+        assert_eq!(
+            rastr_backend::execute_frame_v2(&program_again, &pool_again)?,
+            frame
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn film_grain_and_chromatic_aberration_emit_display_post_ops_and_plan_lines()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 32
+  height: 32
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+post_effects:
+  - type: film_grain
+    amount: 0.12
+  - type: chromatic_aberration
+    strength: 0.03
+elements:
+  - id: box
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [32, 32]
+    fill: \"#ff8000\"
+";
+        let scene = crate::compile_scene(yaml)?;
+        let plan = crate::plan_summary(&scene);
+        assert!(
+            plan.contains("post_effect film_grain display amount 0.12"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("post_effect chromatic_aberration display strength 0.03"),
+            "{plan}"
+        );
+        let (program, pool) = compile_frame_to_v2(&scene, 0)?;
+        let grain = program
+            .ops
+            .iter()
+            .filter(|op| matches!(op, OpV2::PostOp(PostOpV2::FilmGrain { .. })))
+            .count();
+        let chroma = program
+            .ops
+            .iter()
+            .filter(|op| matches!(op, OpV2::PostOp(PostOpV2::ChromaticAberration { .. })))
+            .count();
+        assert_eq!(grain, 1);
+        assert_eq!(chroma, 1);
+        let bytes = rastr_ir::v2::encode_rbc_v2(&program)?;
+        assert_eq!(rastr_ir::v2::decode_rbc_v2(&bytes)?, program);
+        let text = rastr_ir::v2::disasm_v2(&program);
+        assert!(text.contains("postop film_grain 0.12"), "{text}");
+        assert!(text.contains("postop chromatic_aberration 0.03"), "{text}");
+        assert_eq!(rastr_ir::v2::asm_v2(&text)?, program);
+        let frame = rastr_backend::execute_frame_v2(&program, &pool)?;
+        assert!(frame.chunks_exact(4).any(|px| px[0] > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn soft_sprite_alpha_profile_is_peak_centered_and_smooth() {
+        let center = crate::composite::soft_sprite_alpha(0.0);
+        assert!((center - 1.0).abs() < 1e-12);
+        assert_eq!(crate::composite::soft_sprite_alpha(1.0), 0.0);
+        let mid = crate::composite::soft_sprite_alpha(0.25);
+        let rim = crate::composite::soft_sprite_alpha(0.81);
+        assert!(center > mid && mid > rim && rim > 0.0);
     }
 }

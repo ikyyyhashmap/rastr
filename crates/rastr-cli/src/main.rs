@@ -842,6 +842,10 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             scene.post_effects.len()
         );
         summary.push_str(&rastr_compiler::post_effect_plan_lines(&scene.post_effects));
+        let has_pbr_mesh = program
+            .ops
+            .iter()
+            .any(|op| matches!(op, OpV2::DrawMesh3D(_)));
         for op in &program.ops {
             match op {
                 OpV2::SetLighting(lighting) => {
@@ -871,6 +875,14 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                 }
                 _ => {}
             }
+        }
+        if has_pbr_mesh {
+            summary.push_str(
+                "pbr shading=ggx_metallic_roughness normals=per_vertex_interpolated_renormalized shadows=3x3_pcf hdr=linear_unclamped_before_grade_and_tonemap\n",
+            );
+            summary.push_str(
+                "  pbr ibl=studio_gradient horizon_gain=0.9 sky_gradient_gain=0.5 diffuse_irradiance=horizon+gradient*(2/3)*n.y specular_reflection=horizon+gradient*mix(reflect_y,(2/3)*n.y,roughness^2) fresnel=f0+(max(1-roughness,f0)-f0)*(1-n.v)^5\n",
+            );
         }
         return write_stdout(&summary);
     }

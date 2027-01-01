@@ -669,6 +669,25 @@ pub enum PostOpV2 {
         /// When true, the luma curve is applied after the RGB curves.
         luma: bool,
     },
+    /// Deterministic display-space film grain.
+    ///
+    /// Each pixel adds a stateless hash-derived signed luminance offset
+    /// seeded by `(frame_index, x, y)` scaled by `amount`. `amount == 0` is a
+    /// bit-identical identity.
+    FilmGrain {
+        /// Grain strength in `[0, 1]` (0 = identity, 1 = +/- 0.5 full-scale).
+        amount: f64,
+    },
+    /// Deterministic radial (lateral) chromatic aberration.
+    ///
+    /// Red and blue channels are radially resampled by
+    /// `1 + strength` and `1 - strength` respectively around the image
+    /// center with bilinear filtering; green and alpha stay untouched.
+    /// `strength == 0` is a bit-identical identity.
+    ChromaticAberration {
+        /// Lateral aberration strength in `[0, 1]` (0 = identity).
+        strength: f64,
+    },
 }
 
 /// A perspective-projected textured or solid quad in world space.
@@ -1508,6 +1527,28 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
             vec![*strength]
         }
         PostOpV2::Curves { .. } => Vec::new(),
+        PostOpV2::FilmGrain { amount } => {
+            if !amount.is_finite() || !(0.0..=1.0).contains(amount) {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "film_grain amount must be finite and within [0, 1], found {amount}"
+                    ),
+                });
+            }
+            vec![*amount]
+        }
+        PostOpV2::ChromaticAberration { strength } => {
+            if !strength.is_finite() || !(0.0..=1.0).contains(strength) {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "chromatic_aberration strength must be finite and within [0, 1], found {strength}"
+                    ),
+                });
+            }
+            vec![*strength]
+        }
     };
     for value in values {
         if !value.is_finite() {
@@ -1671,6 +1712,14 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
             write_u32(out, *lut_id);
             out.push(u8::from(*luma));
         }
+        PostOpV2::FilmGrain { amount } => {
+            out.push(15);
+            write_f64(out, *amount);
+        }
+        PostOpV2::ChromaticAberration { strength } => {
+            out.push(16);
+            write_f64(out, *strength);
+        }
     }
 }
 
@@ -1832,6 +1881,12 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
                     });
                 }
             },
+        }),
+        15 => Ok(PostOpV2::FilmGrain {
+            amount: read_f(cursor, "film_grain amount")?,
+        }),
+        16 => Ok(PostOpV2::ChromaticAberration {
+            strength: read_f(cursor, "chromatic_aberration strength")?,
         }),
         other => Err(IrError::InvalidOpV2 {
             op_index,
@@ -3451,6 +3506,10 @@ fn format_post_op(post_op: &PostOpV2) -> String {
             format!("postop lut3d {lut_id} {strength:?}")
         }
         PostOpV2::Curves { lut_id, luma } => format!("postop curves {lut_id} {luma}"),
+        PostOpV2::FilmGrain { amount } => format!("postop film_grain {amount:?}"),
+        PostOpV2::ChromaticAberration { strength } => {
+            format!("postop chromatic_aberration {strength:?}")
+        }
     }
 }
 
@@ -4117,6 +4176,18 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
             Ok(PostOpV2::Lut3D {
                 lut_id: parse_u32(tokens[2], line, "lut3d lut_id")?,
                 strength: parse_f64(tokens[3], line, "lut3d strength")?,
+            })
+        }
+        "film_grain" => {
+            expect_token_count(tokens, 3, line, "postop film_grain <amount>")?;
+            Ok(PostOpV2::FilmGrain {
+                amount: parse_f64(tokens[2], line, "film_grain amount")?,
+            })
+        }
+        "chromatic_aberration" => {
+            expect_token_count(tokens, 3, line, "postop chromatic_aberration <strength>")?;
+            Ok(PostOpV2::ChromaticAberration {
+                strength: parse_f64(tokens[2], line, "chromatic_aberration strength")?,
             })
         }
         "curves" => {
@@ -4882,6 +4953,8 @@ mod tests {
                     lut_id: 2,
                     luma: true,
                 }),
+                OpV2::PostOp(PostOpV2::FilmGrain { amount: 0.08 }),
+                OpV2::PostOp(PostOpV2::ChromaticAberration { strength: 0.02 }),
             ],
         };
         let bytes = encode_rbc_v2(&program)?;

@@ -1236,3 +1236,76 @@ fn scopes_command_prints_deterministic_json_for_images_and_rbc()
     let _ = fs::remove_file(&rbc_path);
     Ok(())
 }
+
+#[test]
+fn pbr_showcase_v2_plan_reports_pbr_and_ibl_formula() -> Result<(), Box<dyn std::error::Error>> {
+    let examples = repo_root().join("examples");
+    let yaml = examples.join("pbr_showcase.yaml");
+    let output = rastr(&["compile", &yaml.to_string_lossy(), "--emit-v2", "--plan"])?;
+    assert!(
+        output.status.success(),
+        "pbr showcase v2 --plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    for expected in [
+        "ir v0.2",
+        "frame0_meshes 3",
+        "lighting directional=(",
+        "pbr_mesh slot=0",
+        "pbr shading=ggx_metallic_roughness",
+        "normals=per_vertex_interpolated_renormalized",
+        "hdr=linear_unclamped_before_grade_and_tonemap",
+        "pbr ibl=studio_gradient horizon_gain=0.9 sky_gradient_gain=0.5",
+        "diffuse_irradiance=horizon+gradient*(2/3)*n.y",
+        "post_effect primary_grade linear",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "pbr showcase v2 plan should contain `{expected}`; got:\n{stdout}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn pbr_showcase_v2_gpu_matches_cpu_and_meets_parity() -> Result<(), Box<dyn std::error::Error>> {
+    use rastr_backend::{execute_frame_v2, execute_frame_v2_gpu};
+    use rastr_compiler::{compile_scene_with_base_dir, emit_v2::compile_frame_to_v2};
+    use std::time::Instant;
+
+    let examples = repo_root().join("examples");
+    let yaml = fs::read_to_string(examples.join("pbr_showcase.yaml"))?;
+    let scene = compile_scene_with_base_dir(&yaml, &examples)?;
+    let (program, pool) = compile_frame_to_v2(&scene, 0)?;
+
+    let t0 = Instant::now();
+    let cpu = execute_frame_v2(&program, &pool)?;
+    let cpu_s = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let gpu = execute_frame_v2_gpu(&program, &pool)?;
+    let gpu_s = t1.elapsed().as_secs_f64();
+
+    let mae = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum::<f64>()
+        / cpu.len() as f64;
+    let max_diff = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    println!(
+        "pbr_showcase 512x512: CPU={cpu_s:.2}s GPU={gpu_s:.2}s MAE={mae:.6} max_diff={max_diff}"
+    );
+    assert!(
+        mae <= 1.0,
+        "pbr_showcase GPU parity MAE must be <= 1.0, got {mae:.6} (max_diff={max_diff})"
+    );
+    Ok(())
+}

@@ -80,6 +80,7 @@ struct FsOut {
     @location(0) color: vec4<f32>,
     @location(1) depth_z: vec4<f32>,
     @location(2) velocity: vec4<f32>,
+    @location(3) linear_hdr: vec4<f32>,
 };
 
 @fragment
@@ -112,6 +113,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let z = clamp(in.view_z, 0.0, 65504.0);
     out.depth_z = vec4<f32>(z, z, z, 1.0);
     out.velocity = vec4<f32>(in.velocity, 0.0, 1.0);
+    out.linear_hdr = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     return out;
 }
 "#;
@@ -157,6 +159,7 @@ struct FsOut {
     @location(0) color: vec4<f32>,
     @location(1) depth_z: vec4<f32>,
     @location(2) velocity: vec4<f32>,
+    @location(3) linear_hdr: vec4<f32>,
 };
 
 fn blend_channel(mode: i32, src: f32, dst: f32) -> f32 {
@@ -245,6 +248,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let z = clamp(in.view_z, 0.0, 65504.0);
     out.depth_z = vec4<f32>(z, z, z, 1.0);
     out.velocity = vec4<f32>(in.velocity, 0.0, 1.0);
+    out.linear_hdr = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     return out;
 }
 "#;
@@ -353,6 +357,7 @@ pub(crate) const ACCUM_HDR_SHADER: &str = r#"
 @group(0) @binding(0) var<uniform> p: vec4<f32>;
 @group(0) @binding(1) var t_prev: texture_2d<f32>;
 @group(0) @binding(2) var t_sample: texture_2d<f32>;
+@group(0) @binding(3) var t_linear: texture_2d<f32>;
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -360,20 +365,26 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c = pixel_coord(pos, dims);
     let prev = textureLoad(t_prev, c, 0);
     let s = textureLoad(t_sample, c, 0);
+    let lin = textureLoad(t_linear, c, 0);
     let bg = p.rgb;
     let w = p.a;
-    let a = clamp(s.a, 0.0, 1.0);
-    var lin = bg;
-    if (a > 1.0e-12) {
-        let straight = clamp(s.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
-        let lin_rgb = vec3<f32>(
-            srgb_to_linear_scalar(straight.r),
-            srgb_to_linear_scalar(straight.g),
-            srgb_to_linear_scalar(straight.b),
-        );
-        lin = lin_rgb * a + bg * (1.0 - a);
+    var lin_out = bg;
+    let coverage = clamp(lin.a, 0.0, 1.0);
+    if (coverage > 1.0e-12) {
+        lin_out = lin.rgb + bg * (1.0 - coverage);
+    } else {
+        let a = clamp(s.a, 0.0, 1.0);
+        if (a > 1.0e-12) {
+            let straight = clamp(s.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+            let lin_rgb = vec3<f32>(
+                srgb_to_linear_scalar(straight.r),
+                srgb_to_linear_scalar(straight.g),
+                srgb_to_linear_scalar(straight.b),
+            );
+            lin_out = lin_rgb * a + bg * (1.0 - a);
+        }
     }
-    return vec4<f32>(prev.rgb + lin * w, prev.a + w);
+    return vec4<f32>(prev.rgb + lin_out * w, prev.a + w);
 }
 "#;
 
@@ -1043,6 +1054,101 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(crate) const FILM_GRAIN_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // amount, bitcast frame seed, 0, 0
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+fn grain_mix32(value: u32) -> u32 {
+    var v = value;
+    v = v ^ (v >> 16u);
+    v = v * 0x7feb352du;
+    v = v ^ (v >> 15u);
+    v = v * 0x846ca68bu;
+    v = v ^ (v >> 16u);
+    return v;
+}
+
+fn grain_unit(seed: u32, x: u32, y: u32) -> f32 {
+    var h = grain_mix32(x ^ 0x9e3779b9u);
+    h = grain_mix32(h ^ y);
+    h = grain_mix32(h ^ seed);
+    return f32(h & 0x00ffffffu) / 16777215.0;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let pixel = textureLoad(t0, c, 0);
+    let alpha = pixel.a;
+    if (alpha <= 0.0) {
+        return pixel;
+    }
+    let amount = p.x;
+    let seed = bitcast<u32>(p.y);
+    let color = pixel.rgb / alpha;
+    let unit = grain_unit(seed, u32(c.x), u32(c.y));
+    let delta = (unit * 2.0 - 1.0) * amount;
+    var out_rgb = vec3<f32>(0.0);
+    for (var ch = 0; ch < 3; ch = ch + 1) {
+        out_rgb[ch] = clamp(color[ch] + delta, 0.0, 1.0) * alpha;
+    }
+    return vec4<f32>(out_rgb, alpha);
+}
+"#;
+
+pub(crate) const CHROMATIC_ABERRATION_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // strength, 0, 0, 0
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+fn sample_bilinear(t: texture_2d<f32>, px: f32, py: f32, dims: vec2<i32>) -> vec4<f32> {
+    let ix = px - 0.5;
+    let iy = py - 0.5;
+    let x0 = floor(ix);
+    let y0 = floor(iy);
+    let fx = ix - x0;
+    let fy = iy - y0;
+    let max_x = max(dims.x - 1, 0);
+    let max_y = max(dims.y - 1, 0);
+    let x0i = i32(x0);
+    let y0i = i32(y0);
+    let c00 = textureLoad(t0, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c10 = textureLoad(t0, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c01 = textureLoad(t0, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let c11 = textureLoad(t0, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let top = c00 + (c10 - c00) * fx;
+    let bottom = c01 + (c11 - c01) * fx;
+    return top + (bottom - top) * fy;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let center = textureLoad(t0, c, 0);
+    let alpha = clamp(center.a, 0.0, 1.0);
+    let strength = p.x;
+    let cx = f32(dims.x) * 0.5;
+    let cy = f32(dims.y) * 0.5;
+    let max_r = max(sqrt(cx * cx + cy * cy), 1.0e-9);
+    let dx = pos.x - cx;
+    let dy = pos.y - cy;
+    let radius = sqrt(dx * dx + dy * dy);
+    let shift = strength * clamp(radius / max_r, 0.0, 1.0);
+    let red = sample_bilinear(t0, cx + dx * (1.0 + shift), cy + dy * (1.0 + shift), dims);
+    let blue = sample_bilinear(t0, cx + dx * (1.0 - shift), cy + dy * (1.0 - shift), dims);
+    var red_straight = 0.0;
+    if (red.a > 1.0e-12) {
+        red_straight = clamp(red.r / red.a, 0.0, 1.0);
+    }
+    var blue_straight = 0.0;
+    if (blue.a > 1.0e-12) {
+        blue_straight = clamp(blue.b / blue.a, 0.0, 1.0);
+    }
+    return vec4<f32>(red_straight * alpha, center.g, blue_straight * alpha, alpha);
+}
+"#;
+
 pub(crate) const SHARPEN_SHADER: &str = r#"
 @group(0) @binding(0) var<uniform> p: vec4<f32>; // amount, 0, 0, 0
 @group(0) @binding(1) var t0: texture_2d<f32>;
@@ -1428,6 +1534,7 @@ struct FsOut {
     @location(0) color: vec4<f32>,
     @location(1) depth_z: vec4<f32>,
     @location(2) velocity: vec4<f32>,
+    @location(3) linear_hdr: vec4<f32>,
 };
 
 fn pbr_ggx_ndf(n_dot_h: f32, roughness: f32) -> f32 {
@@ -1550,11 +1657,19 @@ fn fs_main(in: VsOut) -> FsOut {
     }
 
     let ambient = u.ambient.rgb;
-    let specular_scale = (1.0 - roughness) * (1.0 - roughness) * (0.5 + 0.5 * n_dot_v);
+    let horizon = ambient * 0.9;
+    let gradient = ambient * 0.5;
+    let irradiance = horizon + gradient * (2.0 / 3.0) * n.y;
+    let reflect_y = 2.0 * n_dot_v * n.y - v.y;
+    let blur = roughness * roughness;
+    let specular_y = reflect_y * (1.0 - blur) + (2.0 / 3.0) * n.y * blur;
+    let reflected = horizon + gradient * specular_y;
+    let grazing = pow(1.0 - n_dot_v, 5.0);
     for (var ch = 0; ch < 3; ch = ch + 1) {
         let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
-        let diffuse_ambient = base[ch] * (1.0 - metallic) * ambient[ch];
-        let specular_ambient = f0 * ambient[ch] * specular_scale;
+        let fresnel = f0 + (max(1.0 - roughness, f0) - f0) * grazing;
+        let diffuse_ambient = base[ch] * (1.0 - metallic) * (1.0 - fresnel) * irradiance[ch];
+        let specular_ambient = fresnel * reflected[ch];
         out_rgb[ch] = out_rgb[ch] + diffuse_ambient + specular_ambient;
     }
 
@@ -1569,6 +1684,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let z = clamp(in.view_z, 0.0, 65504.0);
     out.depth_z = vec4<f32>(z, z, z, 1.0);
     out.velocity = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.linear_hdr = vec4<f32>(out_rgb * alpha, alpha);
     return out;
 }
 "#;

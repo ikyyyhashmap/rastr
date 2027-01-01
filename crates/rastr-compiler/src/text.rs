@@ -23,6 +23,9 @@ pub struct TextRasterParams<'a> {
     pub content: &'a str,
     /// Optional TrueType/OpenType font path (relative paths resolve from `base_dir`).
     pub font_path: Option<&'a str>,
+    /// Ordered fallback font paths tried (in declaration order) when the
+    /// primary font has no glyph for a character.
+    pub fallback_fonts: &'a [String],
     /// Font size in pixels (`> 0`).
     pub font_size: f64,
     /// Text fill color.
@@ -216,28 +219,41 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
     };
 
     if let Some(font_path) = params.font_path {
-        let resolved = resolve_font_path(font_path, params.base_dir);
-        let bytes = fs::read(&resolved).map_err(|error| CompileError::InvalidShape {
-            id: params.id.to_string(),
-            message: format!("failed to read font `{}`: {error}", resolved.display()),
-        })?;
-        let face = Face::parse(&bytes, 0).map_err(|error| CompileError::InvalidShape {
-            id: params.id.to_string(),
-            message: format!("failed to parse font `{}`: {error}", resolved.display()),
-        })?;
-        let units_per_em = f64::from(face.units_per_em().max(1));
+        let mut font_paths: Vec<PathBuf> = Vec::with_capacity(1 + params.fallback_fonts.len());
+        font_paths.push(resolve_font_path(font_path, params.base_dir));
+        for fallback in params.fallback_fonts {
+            font_paths.push(resolve_font_path(fallback, params.base_dir));
+        }
+        let mut font_data: Vec<Vec<u8>> = Vec::with_capacity(font_paths.len());
+        for path in &font_paths {
+            let bytes = fs::read(path).map_err(|error| CompileError::InvalidShape {
+                id: params.id.to_string(),
+                message: format!("failed to read font `{}`: {error}", path.display()),
+            })?;
+            font_data.push(bytes);
+        }
+        let mut faces: Vec<Face<'_>> = Vec::with_capacity(font_data.len());
+        for (path, bytes) in font_paths.iter().zip(font_data.iter()) {
+            let parsed = Face::parse(bytes, 0).map_err(|error| CompileError::InvalidShape {
+                id: params.id.to_string(),
+                message: format!("failed to parse font `{}`: {error}", path.display()),
+            })?;
+            faces.push(parsed);
+        }
+        let primary = &faces[0];
+        let units_per_em = f64::from(primary.units_per_em().max(1));
         let mut font_size = params.font_size;
-        let mut scale = font_size / units_per_em;
-        let ascent_units = f64::from(face.ascender().max(0));
-        let descent_units = f64::from(face.descender().min(0)).abs();
+        let ascent_units = f64::from(primary.ascender().max(0));
+        let descent_units = f64::from(primary.descender().min(0)).abs();
         let mut line_widths: Vec<f64> = lines
             .iter()
-            .map(|line| measure_ttf_line(&face, line, scale, params.letter_spacing))
+            .map(|line| measure_ttf_line(&faces, line, font_size, params.letter_spacing))
             .collect();
         let mut line_advance = (font_size * params.line_height).round().max(1.0);
         let max_line_width = line_widths.iter().copied().fold(0.0_f64, f64::max);
+        let primary_scale = font_scale(primary, font_size);
         let natural_height = (lines.len().saturating_sub(1)) as f64 * line_advance
-            + (ascent_units + descent_units) * scale;
+            + (ascent_units + descent_units) * primary_scale;
         let natural_width = max_line_width;
         if overflow_visible && (natural_width > 0.0 || natural_height > 0.0) {
             let avail_w = (params.dim[0] - 2.0 * pad).max(1.0);
@@ -247,21 +263,23 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                 .min(1.0);
             if fit < 1.0 {
                 font_size *= fit;
-                scale *= fit;
                 line_advance = (line_advance * fit).max(1.0);
                 line_widths = lines
                     .iter()
-                    .map(|line| measure_ttf_line(&face, line, scale, params.letter_spacing * fit))
+                    .map(|line| {
+                        measure_ttf_line(&faces, line, font_size, params.letter_spacing * fit)
+                    })
                     .collect();
             }
         }
+        let primary_scale = font_scale(primary, font_size);
         let letter_spacing = if overflow_visible {
-            params.letter_spacing * (scale * units_per_em / params.font_size.max(1e-9))
+            params.letter_spacing * (primary_scale * units_per_em / params.font_size.max(1e-9))
         } else {
             params.letter_spacing
         };
-        let ascent = ascent_units * scale;
-        let descent = descent_units * scale;
+        let ascent = ascent_units * primary_scale;
+        let descent = descent_units * primary_scale;
         let baseline_offset = pad + ascent;
         for (line_index, line) in lines.iter().enumerate() {
             let line_width = line_widths[line_index];
@@ -290,13 +308,12 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                     params.local_time,
                     params.local_range,
                 );
-                let glyph_id = match face.glyph_index(ch) {
-                    Some(id) => id,
-                    None => {
-                        pen_x += font_size * 0.5 + letter_spacing;
-                        continue;
-                    }
+                let Some((face_index, glyph_id)) = resolve_glyph(&faces, ch) else {
+                    pen_x += font_size * 0.5 + letter_spacing;
+                    continue;
                 };
+                let face = &faces[face_index];
+                let scale = font_scale(face, font_size);
                 let advance = f64::from(face.glyph_hor_advance(glyph_id).unwrap_or(0)) * scale;
                 let mut builder = OutlineCollector::new();
                 if face.outline_glyph(glyph_id, &mut builder).is_some() && opacity > 0.0 {
@@ -480,15 +497,28 @@ fn resolve_font_path(font_path: &str, base_dir: &Path) -> PathBuf {
     }
 }
 
-fn measure_ttf_line(face: &Face<'_>, line: &str, scale: f64, letter_spacing: f64) -> f64 {
+fn measure_ttf_line(faces: &[Face<'_>], line: &str, font_size: f64, letter_spacing: f64) -> f64 {
     let mut width = 0.0;
     let count = line.chars().count();
     for ch in line.chars() {
-        if let Some(glyph_id) = face.glyph_index(ch) {
+        if let Some((face_index, glyph_id)) = resolve_glyph(faces, ch) {
+            let face = &faces[face_index];
+            let scale = font_scale(face, font_size);
             width += f64::from(face.glyph_hor_advance(glyph_id).unwrap_or(0)) * scale;
         }
     }
     width + count.saturating_sub(1) as f64 * letter_spacing
+}
+
+fn font_scale(face: &Face<'_>, font_size: f64) -> f64 {
+    font_size / f64::from(face.units_per_em().max(1))
+}
+
+fn resolve_glyph(faces: &[Face<'_>], ch: char) -> Option<(usize, ttf_parser::GlyphId)> {
+    faces
+        .iter()
+        .enumerate()
+        .find_map(|(index, face)| face.glyph_index(ch).map(|id| (index, id)))
 }
 
 struct OutlineCollector {
@@ -703,6 +733,7 @@ mod tests {
             id: "title",
             content,
             font_path: None,
+            fallback_fonts: &[],
             font_size: 32.0,
             color: Rgb([255, 255, 255]),
             letter_spacing: 1.0,
@@ -852,6 +883,172 @@ mod tests {
         let word_buf = rasterize_text(&word)?;
         assert!(word_buf.pixels.iter().any(|p| p[3] > 0.0));
         assert!(word_buf.pixels.iter().all(|p| p[3].is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_fonts_are_parsed_and_validated_by_the_yaml_schema() {
+        let cases = [
+            (
+                "valid",
+                "canvas:\n  width: 32\n  height: 32\n  frames: 1\n  fps: 30/1\n  background: \"#000000\"\nelements:\n  - id: t\n    range: [0, 1]\n    pos: [0, 0]\n    dim: [32, 32]\n    shape:\n      type: text\n      content: \"hi\"\n      font_path: \"a.ttf\"\n      fallback_fonts: [\"b.ttf\", \"c.otf\"]\n",
+                true,
+            ),
+            (
+                "empty entry",
+                "canvas:\n  width: 32\n  height: 32\n  frames: 1\n  fps: 30/1\n  background: \"#000000\"\nelements:\n  - id: t\n    range: [0, 1]\n    pos: [0, 0]\n    dim: [32, 32]\n    shape:\n      type: text\n      content: \"hi\"\n      font_path: \"a.ttf\"\n      fallback_fonts: [\" \"]\n",
+                false,
+            ),
+            (
+                "non-string entry",
+                "canvas:\n  width: 32\n  height: 32\n  frames: 1\n  fps: 30/1\n  background: \"#000000\"\nelements:\n  - id: t\n    range: [0, 1]\n    pos: [0, 0]\n    dim: [32, 32]\n    shape:\n      type: text\n      content: \"hi\"\n      font_path: \"a.ttf\"\n      fallback_fonts: [42]\n",
+                false,
+            ),
+            (
+                "not a sequence",
+                "canvas:\n  width: 32\n  height: 32\n  frames: 1\n  fps: 30/1\n  background: \"#000000\"\nelements:\n  - id: t\n    range: [0, 1]\n    pos: [0, 0]\n    dim: [32, 32]\n    shape:\n      type: text\n      content: \"hi\"\n      font_path: \"a.ttf\"\n      fallback_fonts: \"b.ttf\"\n",
+                false,
+            ),
+            (
+                "fallback without primary",
+                "canvas:\n  width: 32\n  height: 32\n  frames: 1\n  fps: 30/1\n  background: \"#000000\"\nelements:\n  - id: t\n    range: [0, 1]\n    pos: [0, 0]\n    dim: [32, 32]\n    shape:\n      type: text\n      content: \"hi\"\n      fallback_fonts: [\"b.ttf\"]\n",
+                false,
+            ),
+        ];
+        for (name, yaml, should_validate) in cases {
+            let compiled = crate::compile_scene(yaml);
+            assert_eq!(
+                compiled.is_ok(),
+                should_validate,
+                "case `{name}` unexpected validation outcome: {compiled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_font_chain_fills_missing_glyphs_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Use system fonts when present; skip cleanly on hosts without them.
+        let primary = Path::new("/usr/share/fonts/liberation/LiberationSans-Regular.ttf");
+        let fallback = Path::new("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf");
+        if !primary.is_file() || !fallback.is_file() {
+            return Ok(());
+        }
+        let primary_bytes = fs::read(primary)?;
+        let fallback_bytes = fs::read(fallback)?;
+        let primary_face = Face::parse(&primary_bytes, 0)?;
+        let fallback_face = Face::parse(&fallback_bytes, 0)?;
+        // Find a character the primary font lacks but the fallback provides.
+        let mut symbol = None;
+        for code in 0x2000_u32..0x2700_u32 {
+            if let Some(ch) = char::from_u32(code) {
+                if primary_face.glyph_index(ch).is_none() && fallback_face.glyph_index(ch).is_some()
+                {
+                    symbol = Some(ch);
+                    break;
+                }
+            }
+        }
+        let Some(symbol) = symbol else {
+            return Ok(());
+        };
+        let content = format!("A{symbol}B");
+        let base_dir = Path::new("/");
+        let fallback_fonts = vec![fallback.to_string_lossy().into_owned()];
+        let with_fallback = rasterize_text(&TextRasterParams {
+            id: "t",
+            content: &content,
+            font_path: Some(primary.to_string_lossy().as_ref()),
+            fallback_fonts: &fallback_fonts,
+            font_size: 32.0,
+            color: Rgb([255, 255, 255]),
+            letter_spacing: 0.0,
+            line_height: 1.2,
+            align: TextAlign::Left,
+            progress: 1.0,
+            dim: [160.0, 64.0],
+            base_dir,
+            overflow: TextOverflow::Clip,
+            animators: &[],
+            local_time: 0.0,
+            local_range: [0, 1],
+        })?;
+        let without_fallback = rasterize_text(&TextRasterParams {
+            id: "t",
+            content: &content,
+            font_path: Some(primary.to_string_lossy().as_ref()),
+            fallback_fonts: &[],
+            font_size: 32.0,
+            color: Rgb([255, 255, 255]),
+            letter_spacing: 0.0,
+            line_height: 1.2,
+            align: TextAlign::Left,
+            progress: 1.0,
+            dim: [160.0, 64.0],
+            base_dir,
+            overflow: TextOverflow::Clip,
+            animators: &[],
+            local_time: 0.0,
+            local_range: [0, 1],
+        })?;
+        let covered =
+            |buffer: &RgbaBuffer| -> usize { buffer.pixels.iter().filter(|p| p[3] > 0.0).count() };
+        assert!(
+            covered(&with_fallback) > covered(&without_fallback),
+            "fallback chain must render the missing glyph"
+        );
+        // Deterministic across repeated runs.
+        let again = rasterize_text(&TextRasterParams {
+            id: "t",
+            content: &content,
+            font_path: Some(primary.to_string_lossy().as_ref()),
+            fallback_fonts: &fallback_fonts,
+            font_size: 32.0,
+            color: Rgb([255, 255, 255]),
+            letter_spacing: 0.0,
+            line_height: 1.2,
+            align: TextAlign::Left,
+            progress: 1.0,
+            dim: [160.0, 64.0],
+            base_dir,
+            overflow: TextOverflow::Clip,
+            animators: &[],
+            local_time: 0.0,
+            local_range: [0, 1],
+        })?;
+        assert_eq!(with_fallback, again);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_fallback_font_fails_loudly() -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Path::new("/usr/share/fonts/liberation/LiberationSans-Regular.ttf");
+        if !primary.is_file() {
+            return Ok(());
+        }
+        let fallback_fonts = vec!["/definitely/missing/fallback.ttf".to_string()];
+        let result = rasterize_text(&TextRasterParams {
+            id: "t",
+            content: "A",
+            font_path: Some(primary.to_string_lossy().as_ref()),
+            fallback_fonts: &fallback_fonts,
+            font_size: 32.0,
+            color: Rgb([255, 255, 255]),
+            letter_spacing: 0.0,
+            line_height: 1.2,
+            align: TextAlign::Left,
+            progress: 1.0,
+            dim: [64.0, 64.0],
+            base_dir: Path::new("/"),
+            overflow: TextOverflow::Clip,
+            animators: &[],
+            local_time: 0.0,
+            local_range: [0, 1],
+        });
+        assert!(
+            result.is_err(),
+            "missing fallback font must fail loudly, not silently skip"
+        );
         Ok(())
     }
 }

@@ -1047,6 +1047,19 @@ fn validate_effect_stack(
                 ),
             });
         }
+        if !allow_linear_hdr
+            && matches!(
+                effect,
+                EffectSpec::FilmGrain { .. } | EffectSpec::ChromaticAberration { .. }
+            )
+        {
+            return Err(CompileError::InvalidEffect {
+                id: id.to_string(),
+                message: format!(
+                    "effect `{effect:?}` is a frame-seeded display post effect and is only supported in global `post_effects`"
+                ),
+            });
+        }
         if matches!(effect, EffectSpec::MotionBlur { .. }) {
             motion_blur_count += 1;
         }

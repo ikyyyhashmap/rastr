@@ -370,7 +370,9 @@ impl GpuExecutorV2 {
         let mut depth_tex = self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, 101);
         let dst_copy = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, 103);
         let mut velocity = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 98);
-        let mut suspended: Vec<(ScratchTex, ScratchTex, ScratchTex, ScratchTex)> = Vec::new();
+        let mut linear_hdr = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 99);
+        let mut suspended: Vec<(ScratchTex, ScratchTex, ScratchTex, ScratchTex, ScratchTex)> =
+            Vec::new();
         let mut retained = [false; MAX_TARGET_DEPTH + 1];
         let mut max_created_target: usize = 0;
 
@@ -385,6 +387,7 @@ impl GpuExecutorV2 {
             &depth_z.view,
             &depth_tex.view,
             &velocity.view,
+            &linear_hdr.view,
             wgpu::Color::TRANSPARENT,
             wgpu::Color {
                 r: DEPTH_BACKGROUND_F16,
@@ -416,6 +419,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -447,6 +451,14 @@ impl GpuExecutorV2 {
                             }),
                             Some(wgpu::RenderPassColorAttachment {
                                 view: &velocity.view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &linear_hdr.view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -599,6 +611,7 @@ impl GpuExecutorV2 {
                             &depth_z.view,
                             &depth_tex.view,
                             &velocity.view,
+                            &linear_hdr.view,
                             &mut batch_jobs,
                             &mut batch_vertices,
                             &mut batch_vertex_count,
@@ -679,6 +692,7 @@ impl GpuExecutorV2 {
                             &depth_z.view,
                             &depth_tex.view,
                             &velocity.view,
+                            &linear_hdr.view,
                             &mut batch_jobs,
                             &mut batch_vertices,
                             &mut batch_vertex_count,
@@ -692,6 +706,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -737,6 +752,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -822,6 +838,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mesh_pipeline,
                         &bind_group,
                         &mut batch_vertices,
@@ -845,6 +862,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -855,6 +873,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         wgpu::Color::TRANSPARENT,
                         wgpu::Color {
                             r: DEPTH_BACKGROUND_F16,
@@ -893,6 +912,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -934,9 +954,9 @@ impl GpuExecutorV2 {
                         &mut encoder,
                         "accum_hdr",
                         wgsl::ACCUM_HDR_SHADER,
-                        2,
+                        3,
                         &params_bytes,
-                        &[&hdr_prev.view, &color.view],
+                        &[&hdr_prev.view, &color.view, &linear_hdr.view],
                         &hdr_view,
                         wgpu::TextureFormat::Rgba16Float,
                         false,
@@ -982,6 +1002,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         wgpu::Color::TRANSPARENT,
                         wgpu::Color {
                             r: DEPTH_BACKGROUND_F16,
@@ -999,6 +1020,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -1457,6 +1479,11 @@ impl GpuExecutorV2 {
                                 wgpu::TextureFormat::Rgba8Unorm,
                                 false,
                             )?;
+                            self.clear_color_only(
+                                &mut encoder,
+                                &linear_hdr.view,
+                                wgpu::Color::TRANSPARENT,
+                            );
                         }
                         _ => {
                             if accum.is_some() && suspended.is_empty() {
@@ -1475,7 +1502,13 @@ impl GpuExecutorV2 {
                                 &color,
                                 post,
                                 scratch_base,
+                                header.frame_index,
                             )?;
+                            self.clear_color_only(
+                                &mut encoder,
+                                &linear_hdr.view,
+                                wgpu::Color::TRANSPARENT,
+                            );
                         }
                     }
                 }
@@ -1491,6 +1524,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -1529,7 +1563,7 @@ impl GpuExecutorV2 {
                             ),
                         });
                     }
-                    let source_base = 100 + source_id * 4;
+                    let source_base = 100 + source_id * 5;
                     let source_color =
                         self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, source_base);
                     encoder.copy_texture_to_texture(
@@ -1571,6 +1605,7 @@ impl GpuExecutorV2 {
                         wgpu::TextureFormat::Rgba8Unorm,
                         false,
                     )?;
+                    self.clear_color_only(&mut encoder, &linear_hdr.view, wgpu::Color::TRANSPARENT);
                     let source_velocity =
                         self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, source_base + 3);
                     let dst_velocity_copy =
@@ -1626,6 +1661,7 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -1640,7 +1676,7 @@ impl GpuExecutorV2 {
                         });
                     }
                     let new_id = depth + 1;
-                    let base = 100 + new_id * 4;
+                    let base = 100 + new_id * 5;
                     let new_color = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, base);
                     let new_depth_tex =
                         self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, base + 1);
@@ -1648,12 +1684,15 @@ impl GpuExecutorV2 {
                         self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, base + 2);
                     let new_velocity =
                         self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, base + 3);
+                    let new_linear =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, base + 4);
                     self.clear_surface(
                         &mut encoder,
                         &new_color.view,
                         &new_depth_z.view,
                         &new_depth_tex.view,
                         &new_velocity.view,
+                        &new_linear.view,
                         wgpu::Color::TRANSPARENT,
                         wgpu::Color {
                             r: DEPTH_BACKGROUND_F16,
@@ -1667,7 +1706,14 @@ impl GpuExecutorV2 {
                     let prev_depth_z = std::mem::replace(&mut depth_z, new_depth_z);
                     let prev_depth_tex = std::mem::replace(&mut depth_tex, new_depth_tex);
                     let prev_velocity = std::mem::replace(&mut velocity, new_velocity);
-                    suspended.push((prev_color, prev_depth_z, prev_depth_tex, prev_velocity));
+                    let prev_linear = std::mem::replace(&mut linear_hdr, new_linear);
+                    suspended.push((
+                        prev_color,
+                        prev_depth_z,
+                        prev_depth_tex,
+                        prev_velocity,
+                        prev_linear,
+                    ));
                     retained[new_id] = false;
                     max_created_target = max_created_target.max(new_id);
                 }
@@ -1678,12 +1724,18 @@ impl GpuExecutorV2 {
                         &depth_z.view,
                         &depth_tex.view,
                         &velocity.view,
+                        &linear_hdr.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
                     );
-                    let Some((prev_color, prev_depth_z, prev_depth_tex, prev_velocity)) =
-                        suspended.pop()
+                    let Some((
+                        prev_color,
+                        prev_depth_z,
+                        prev_depth_tex,
+                        prev_velocity,
+                        prev_linear,
+                    )) = suspended.pop()
                     else {
                         return Err(BackendError::V2State {
                             op_index,
@@ -1695,6 +1747,7 @@ impl GpuExecutorV2 {
                     depth_z = prev_depth_z;
                     depth_tex = prev_depth_tex;
                     velocity = prev_velocity;
+                    linear_hdr = prev_linear;
                     retained[finished_id] = true;
                 }
             }
@@ -1705,6 +1758,7 @@ impl GpuExecutorV2 {
             &depth_z.view,
             &depth_tex.view,
             &velocity.view,
+            &linear_hdr.view,
             &mut batch_jobs,
             &mut batch_vertices,
             &mut batch_vertex_count,
@@ -1915,6 +1969,7 @@ impl GpuExecutorV2 {
         depth_z_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         velocity_view: &wgpu::TextureView,
+        linear_hdr_view: &wgpu::TextureView,
         pipeline: &wgpu::RenderPipeline,
         bind_group: &wgpu::BindGroup,
         vertices: &mut Vec<u8>,
@@ -1962,6 +2017,14 @@ impl GpuExecutorV2 {
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: velocity_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: linear_hdr_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
@@ -2647,6 +2710,7 @@ impl GpuExecutorV2 {
         depth_z_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         velocity_view: &wgpu::TextureView,
+        linear_hdr_view: &wgpu::TextureView,
         color: wgpu::Color,
         depth_z_color: wgpu::Color,
         clear_depth: bool,
@@ -2682,6 +2746,14 @@ impl GpuExecutorV2 {
                 }),
                 Some(wgpu::RenderPassColorAttachment {
                     view: velocity_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: linear_hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2851,6 +2923,11 @@ impl GpuExecutorV2 {
                             blend: Some(wgpu::BlendState::REPLACE),
                             write_mask: wgpu::ColorWrites::ALL,
                         }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
                     ],
                 }),
                 multiview: None,
@@ -2868,6 +2945,7 @@ impl GpuExecutorV2 {
         depth_z_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         velocity_view: &wgpu::TextureView,
+        linear_hdr_view: &wgpu::TextureView,
         jobs: &mut Vec<QuadJob>,
         vertices: &mut Vec<u8>,
         vertex_count: &mut u32,
@@ -2920,6 +2998,14 @@ impl GpuExecutorV2 {
                             store: wgpu::StoreOp::Store,
                         },
                     }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: linear_hdr_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
@@ -2957,6 +3043,7 @@ impl GpuExecutorV2 {
         canvas: &ScratchTex,
         post: &PostOpV2,
         scratch_base: usize,
+        frame_index: u64,
     ) -> Result<(), BackendError> {
         let f16 = wgpu::TextureFormat::Rgba16Float;
         let a = self.scratch_tex(w, h, f16, scratch_base);
@@ -2981,6 +3068,43 @@ impl GpuExecutorV2 {
                     encoder,
                     "invert",
                     wgsl::INVERT_SHADER,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::FilmGrain { amount } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let seed = rastr_ir::post::film_grain_frame_seed(frame_index);
+                let mut params = Vec::with_capacity(16);
+                params.extend_from_slice(&(*amount as f32).to_le_bytes());
+                params.extend_from_slice(&f32::from_bits(seed).to_le_bytes());
+                params.extend_from_slice(&0.0_f32.to_le_bytes());
+                params.extend_from_slice(&0.0_f32.to_le_bytes());
+                self.run_fs(
+                    encoder,
+                    "film_grain",
+                    wgsl::FILM_GRAIN_SHADER,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::ChromaticAberration { strength } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = (*strength as f32).to_le_bytes().to_vec();
+                self.run_fs(
+                    encoder,
+                    "chromatic_aberration",
+                    wgsl::CHROMATIC_ABERRATION_SHADER,
                     1,
                     &params,
                     &[&a.view],
@@ -3699,6 +3823,11 @@ fn create_mesh_pipeline(
                 Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba16Float,
                     blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 }),
             ],

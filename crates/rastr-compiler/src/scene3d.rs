@@ -1314,6 +1314,11 @@ pub fn load_mesh(
 }
 
 /// Parses `.obj` bytes into triangles (`v`, `vn`, `f`; polygons fan-triangulated).
+///
+/// Faces referencing explicit `vn` indices (`f v//vn` or `f v/vt/vn`) use those
+/// per-corner normals (so per-face `vn` entries stay flat-shaded). Corners
+/// without an explicit normal use deterministic area-weighted smooth normals
+/// accumulated over faces that share the same vertex position.
 pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
     let mut vertices: Vec<Vec3> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
@@ -1374,8 +1379,10 @@ pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
     if vertices.is_empty() || faces.is_empty() {
         return Err("OBJ file must contain at least one `v` and one `f`".to_string());
     }
-    let mut triangles = Vec::new();
-    for corners in faces {
+    // Triangulate every face up front so smooth normal accumulation can see the
+    // whole mesh deterministically.
+    let mut raw_triangles: Vec<([usize; 3], Option<[usize; 3]>, Vec3)> = Vec::new();
+    for corners in &faces {
         for i in 1..corners.len() - 1 {
             let tri = [corners[0], corners[i], corners[i + 1]];
             let positions = [vertices[tri[0].0], vertices[tri[1].0], vertices[tri[2].0]];
@@ -1386,26 +1393,84 @@ pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
             if v_dot(geometric, geometric) <= 1e-18 {
                 return Err("OBJ face is degenerate (zero area)".to_string());
             }
-            let face_normal = v_normalize(geometric);
-            let normals_for_tri = if tri.iter().all(|(_, normal)| normal.is_some()) {
-                [
-                    v_normalize(normals[tri[0].1.unwrap_or(0)]),
-                    v_normalize(normals[tri[1].1.unwrap_or(0)]),
-                    v_normalize(normals[tri[2].1.unwrap_or(0)]),
-                ]
+            let normal_indices = if tri.iter().all(|(_, normal)| normal.is_some()) {
+                Some([
+                    tri[0].1.unwrap_or(0),
+                    tri[1].1.unwrap_or(0),
+                    tri[2].1.unwrap_or(0),
+                ])
             } else {
-                [face_normal; 3]
+                None
             };
-            triangles.push(ObjTriangle {
-                positions,
-                normals: normals_for_tri,
-            });
+            raw_triangles.push(([tri[0].0, tri[1].0, tri[2].0], normal_indices, geometric));
         }
     }
-    if triangles.is_empty() {
+    if raw_triangles.is_empty() {
         return Err("OBJ file produced no triangles".to_string());
     }
+    // Area-weighted smooth vertex normals per welded position, accumulated with
+    // an ordered map keyed by exact position bits for determinism.
+    let mut smooth: std::collections::BTreeMap<[u64; 3], Vec3> = std::collections::BTreeMap::new();
+    for (vertex_ids, _, geometric) in &raw_triangles {
+        for &vertex_id in vertex_ids {
+            let key = position_key(vertices[vertex_id]);
+            let entry = smooth.entry(key).or_insert([0.0, 0.0, 0.0]);
+            entry[0] += geometric[0];
+            entry[1] += geometric[1];
+            entry[2] += geometric[2];
+        }
+    }
+    let mut triangles = Vec::with_capacity(raw_triangles.len());
+    for (vertex_ids, normal_indices, geometric) in raw_triangles {
+        let positions = [
+            vertices[vertex_ids[0]],
+            vertices[vertex_ids[1]],
+            vertices[vertex_ids[2]],
+        ];
+        let face_normal = v_normalize(geometric);
+        let normals_for_tri = match normal_indices {
+            Some(indices) => {
+                let mut explicit = [[0.0_f64; 3]; 3];
+                for (corner, &index) in indices.iter().enumerate() {
+                    let raw = normals[index];
+                    let normalized = v_normalize(raw);
+                    if v_dot(normalized, normalized) <= 1e-18 {
+                        return Err(format!("OBJ normal `vn` index {} is degenerate", index + 1));
+                    }
+                    explicit[corner] = normalized;
+                }
+                explicit
+            }
+            None => {
+                let mut generated = [[0.0_f64; 3]; 3];
+                for (corner, &vertex_id) in vertex_ids.iter().enumerate() {
+                    let key = position_key(vertices[vertex_id]);
+                    let summed = smooth.get(&key).copied().unwrap_or([0.0, 0.0, 0.0]);
+                    let normalized = v_normalize(summed);
+                    generated[corner] = if v_dot(normalized, normalized) > 1e-18 {
+                        normalized
+                    } else {
+                        face_normal
+                    };
+                }
+                generated
+            }
+        };
+        triangles.push(ObjTriangle {
+            positions,
+            normals: normals_for_tri,
+        });
+    }
     Ok(ObjMesh { triangles })
+}
+
+fn position_key(position: Vec3) -> [u64; 3] {
+    let canonical = |value: f64| if value == 0.0 { 0.0_f64 } else { value };
+    [
+        canonical(position[0]).to_bits(),
+        canonical(position[1]).to_bits(),
+        canonical(position[2]).to_bits(),
+    ]
 }
 
 fn parse_obj_f64(token: &str, line: usize, what: &str) -> Result<f64, String> {
@@ -1897,6 +1962,42 @@ elements:
         assert!(parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_err());
         assert!(parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n").is_err());
         assert!(parse_obj("v 0 0\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_obj_uses_explicit_vn_and_generates_area_weighted_smooth_normals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Explicit per-face vn stays flat even when vertices are shared.
+        let flat = parse_obj(
+            "\
+v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\n",
+        )?;
+        assert_eq!(flat.triangles.len(), 1);
+        assert_eq!(flat.triangles[0].normals[0], [0.0, 0.0, 1.0]);
+
+        // No vn: two faces meeting at 90 degrees produce a 45-degree shared normal.
+        let smooth = parse_obj(
+            "\
+v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 4 2\n",
+        )?;
+        assert_eq!(smooth.triangles.len(), 2);
+        let n0 = smooth.triangles[0].normals[0];
+        let n1 = smooth.triangles[1].normals[0];
+        assert_eq!(n0, n1, "welded vertices must share the smoothed normal");
+        let len = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
+        assert!(
+            (len - 1.0).abs() < 1e-9,
+            "normal must be unit length, got {len}"
+        );
+        // Both faces contribute equally, so the shared normal is diagonal.
+        assert!((n0[2].abs() - n0[1].abs()).abs() < 1e-9, "got {n0:?}");
+        assert!(n0[1].abs() > 0.5 && n0[2].abs() > 0.5, "got {n0:?}");
+        // Vertices unique to one face keep that face's normal.
+        let tip = smooth.triangles[0].normals[2];
+        assert!((tip[2] - 1.0).abs() < 1e-9, "got {tip:?}");
+        let other_tip = smooth.triangles[1].normals[1];
+        assert!((other_tip[1] - 1.0).abs() < 1e-9, "got {other_tip:?}");
         Ok(())
     }
 

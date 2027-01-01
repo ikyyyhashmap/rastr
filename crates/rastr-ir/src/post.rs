@@ -682,6 +682,144 @@ fn apply_invert(pixels: &mut [[f64; 4]], amount: f64) {
     }
 }
 
+fn mix32(mut value: u32) -> u32 {
+    value ^= value >> 16;
+    value = value.wrapping_mul(0x7feb_352d);
+    value ^= value >> 15;
+    value = value.wrapping_mul(0x846c_a68b);
+    value ^= value >> 16;
+    value
+}
+
+/// Deterministic 24-bit uniform grain unit in `[0, 1]` seeded by the integer
+/// frame seed plus the pixel coordinate.
+///
+/// The same 32-bit integer hash is mirrored in the WGSL `film_grain` shader;
+/// only the low 24 bits are kept so the value converts exactly to both `f32`
+/// and `f64`.
+#[must_use]
+pub fn film_grain_unit(frame_seed: u32, x: u32, y: u32) -> f64 {
+    let h = mix32(x ^ 0x9e37_79b9);
+    let h = mix32(h ^ y);
+    let h = mix32(h ^ frame_seed);
+    f64::from(h & 0x00ff_ffff) / 16_777_215.0
+}
+
+/// Folds a `u64` frame index into the `u32` seed used by [`film_grain_unit`].
+#[must_use]
+pub fn film_grain_frame_seed(frame_index: u64) -> u32 {
+    let low = frame_index as u32;
+    let high = (frame_index >> 32) as u32;
+    low ^ high.wrapping_mul(0x9e37_79b9)
+}
+
+fn apply_film_grain(pixels: &mut [[f64; 4]], width: usize, frame_index: u64, amount: f64) {
+    if amount <= 0.0 {
+        return;
+    }
+    let seed = film_grain_frame_seed(frame_index);
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let alpha = pixel[3];
+        if alpha <= 0.0 {
+            continue;
+        }
+        let x = (index % width.max(1)) as u32;
+        let y = (index / width.max(1)) as u32;
+        let unit = film_grain_unit(seed, x, y);
+        let delta = (unit * 2.0 - 1.0) * amount;
+        for channel in pixel.iter_mut().take(3) {
+            let straight = (*channel / alpha + delta).clamp(0.0, 1.0);
+            *channel = straight * alpha;
+        }
+    }
+}
+
+fn sample_premultiplied_bilinear(
+    source: &[[f64; 4]],
+    width: usize,
+    height: usize,
+    px: f64,
+    py: f64,
+) -> [f64; 4] {
+    let ix = px - 0.5;
+    let iy = py - 0.5;
+    let x0 = ix.floor();
+    let y0 = iy.floor();
+    let fx = ix - x0;
+    let fy = iy - y0;
+    let max_x = width.saturating_sub(1) as i64;
+    let max_y = height.saturating_sub(1) as i64;
+    let x0i = x0 as i64;
+    let y0i = y0 as i64;
+    let fetch = |ix: i64, iy: i64| -> [f64; 4] {
+        let cx = ix.clamp(0, max_x) as usize;
+        let cy = iy.clamp(0, max_y) as usize;
+        source.get(cy * width + cx).copied().unwrap_or([0.0; 4])
+    };
+    let c00 = fetch(x0i, y0i);
+    let c10 = fetch(x0i + 1, y0i);
+    let c01 = fetch(x0i, y0i + 1);
+    let c11 = fetch(x0i + 1, y0i + 1);
+    let mut out = [0.0_f64; 4];
+    for channel in 0..4 {
+        let top = c00[channel] + (c10[channel] - c00[channel]) * fx;
+        let bottom = c01[channel] + (c11[channel] - c01[channel]) * fx;
+        out[channel] = top + (bottom - top) * fy;
+    }
+    out
+}
+
+fn apply_chromatic_aberration(pixels: &mut [[f64; 4]], width: usize, height: usize, strength: f64) {
+    if strength <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = pixels.to_vec();
+    let cx = width as f64 * 0.5;
+    let cy = height as f64 * 0.5;
+    let max_r = (cx * cx + cy * cy).sqrt().max(1.0e-9);
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            let center = source[index];
+            let alpha = center[3].clamp(0.0, 1.0);
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let radius = (dx * dx + dy * dy).sqrt();
+            let shift = strength * (radius / max_r).clamp(0.0, 1.0);
+            let red = sample_premultiplied_bilinear(
+                &source,
+                width,
+                height,
+                cx + dx * (1.0 + shift),
+                cy + dy * (1.0 + shift),
+            );
+            let blue = sample_premultiplied_bilinear(
+                &source,
+                width,
+                height,
+                cx + dx * (1.0 - shift),
+                cy + dy * (1.0 - shift),
+            );
+            let red_straight = if red[3] > 1.0e-12 {
+                (red[0] / red[3]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let blue_straight = if blue[3] > 1.0e-12 {
+                (blue[2] / blue[3]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            pixels[index] = [
+                red_straight * alpha,
+                center[1],
+                blue_straight * alpha,
+                alpha,
+            ];
+        }
+    }
+}
+
 fn apply_sharpen(pixels: &mut [[f64; 4]], width: usize, height: usize, amount: f64) {
     if amount <= 0.0 || width == 0 || height == 0 {
         return;
@@ -731,12 +869,15 @@ fn apply_unsharp_mask(
 
 /// Applies a display-space post operation in place to premultiplied RGBA pixels.
 ///
-/// Returns an explicit error when handed an HDR-only accumulation operation.
+/// `frame_index` feeds the stateless deterministic grain hash for
+/// [`PostOpV2::FilmGrain`]. Returns an explicit error when handed an HDR-only
+/// accumulation operation.
 pub fn apply_display_post_op(
     pixels: &mut [[f64; 4]],
     width: usize,
     height: usize,
     post: &PostOpV2,
+    frame_index: u64,
 ) -> Result<(), String> {
     if pixels.len() != width.saturating_mul(height) {
         return Err(format!(
@@ -793,6 +934,12 @@ pub fn apply_display_post_op(
             radius,
             threshold,
         } => apply_unsharp_mask(pixels, width, height, *amount, *radius, *threshold),
+        PostOpV2::FilmGrain { amount } => {
+            apply_film_grain(pixels, width, frame_index, *amount);
+        }
+        PostOpV2::ChromaticAberration { strength } => {
+            apply_chromatic_aberration(pixels, width, height, *strength);
+        }
         PostOpV2::VelocityMotionBlur { .. }
         | PostOpV2::Dof { .. }
         | PostOpV2::Bloom { .. }
@@ -827,6 +974,8 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::ColorGrade { .. } => "color_grade",
         PostOpV2::Lut3D { .. } => "lut3d",
         PostOpV2::Curves { .. } => "curves",
+        PostOpV2::FilmGrain { .. } => "film_grain",
+        PostOpV2::ChromaticAberration { .. } => "chromatic_aberration",
     }
 }
 

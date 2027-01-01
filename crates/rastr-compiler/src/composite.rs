@@ -124,6 +124,9 @@ pub enum ShapeSpec {
         /// Optional path to a TrueType/OpenType font; `None` uses the
         /// deterministic built-in bitmap font.
         font_path: Option<String>,
+        /// Optional ordered fallback font paths tried (in declaration order)
+        /// when the primary font has no glyph for a character.
+        fallback_fonts: Vec<String>,
         /// Font size in pixels (`> 0`).
         font_size: f64,
         /// Text fill color.
@@ -236,6 +239,7 @@ impl ShapeSpec {
             Self::Text {
                 content,
                 font_path,
+                fallback_fonts,
                 font_size,
                 color: _,
                 letter_spacing,
@@ -252,6 +256,18 @@ impl ShapeSpec {
                     if path.trim().is_empty() {
                         return Err(err("text font_path must not be empty".to_string()));
                     }
+                }
+                for (index, path) in fallback_fonts.iter().enumerate() {
+                    if path.trim().is_empty() {
+                        return Err(err(format!(
+                            "text fallback_fonts[{index}] must not be empty"
+                        )));
+                    }
+                }
+                if font_path.is_none() && !fallback_fonts.is_empty() {
+                    return Err(err(
+                        "text fallback_fonts requires a primary `font_path`".to_string()
+                    ));
                 }
                 if !font_size.is_finite() || *font_size <= 0.0 {
                     return Err(err(format!(
@@ -542,6 +558,7 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
             "type",
             "content",
             "font_path",
+            "fallback_fonts",
             "font_size",
             "color",
             "letter_spacing",
@@ -567,6 +584,22 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
                 .ok_or_else(|| "text `font_path` must be a string or null".to_string())?
                 .to_string(),
         ),
+    };
+    let fallback_fonts = match map.get(serde_yaml_ng::Value::String("fallback_fonts".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => Vec::new(),
+        Some(value) => {
+            let items = value.as_sequence().ok_or_else(|| {
+                "text `fallback_fonts` must be a sequence of font paths".to_string()
+            })?;
+            let mut fonts = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let path = item.as_str().ok_or_else(|| {
+                    format!("text `fallback_fonts[{index}]` must be a font path string")
+                })?;
+                fonts.push(path.to_string());
+            }
+            fonts
+        }
     };
     let parse_optional_number = |key: &str, default: f64| -> Result<f64, String> {
         match map.get(serde_yaml_ng::Value::String(key.to_string())) {
@@ -652,6 +685,7 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
     Ok(ShapeSpec::Text {
         content,
         font_path,
+        fallback_fonts,
         font_size,
         color,
         letter_spacing,
@@ -661,6 +695,30 @@ fn parse_text_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
         overflow,
         animators,
     })
+}
+
+/// Normalized deterministic Gaussian-bokeh alpha profile for soft particle
+/// sprites (`r_sq` is the squared distance normalized to the bounding radius).
+///
+/// Returns `1.0` at the center, decays smoothly like a Gaussian core, and is
+/// exactly `0.0` at or beyond the bounding circle (`r_sq >= 1`). The profile is
+/// shared by the v0.1 compositor ([`Canvas::blend_soft_sprite`]) and the IR
+/// v0.2 soft sprite texture generator so both execution paths agree.
+#[must_use]
+pub fn soft_sprite_alpha(r_sq: f64) -> f64 {
+    const CORE: f64 = 4.5;
+    if !r_sq.is_finite() || r_sq >= 1.0 {
+        return 0.0;
+    }
+    if r_sq <= 0.0 {
+        return 1.0;
+    }
+    let edge = crate::math::exp_f64(-CORE);
+    let gaussian = (crate::math::exp_f64(-CORE * r_sq) - edge) / (1.0 - edge);
+    // Soft bokeh rim: fade to zero with a smooth second-order shoulder so the
+    // sprite never shows a hard circular cutout.
+    let rim = 1.0 - r_sq;
+    (gaussian * rim * rim * (3.0 - 2.0 * rim)).clamp(0.0, 1.0)
 }
 
 fn parse_fit_mode(name: &str) -> Result<FitMode, String> {
@@ -1344,8 +1402,9 @@ impl Canvas {
     /// Blends a deterministic radial-falloff soft sprite (bokeh orb) centered
     /// at `center` with `radius` pixels, using source-over normal blending.
     ///
-    /// The alpha profile is `opacity * (1 - r^2 / radius^2)^2`, zero at the
-    /// bounding circle edge and peak `opacity` at the center. Pixels are
+    /// The alpha profile is a smooth Gaussian-bokeh falloff
+    /// [`soft_sprite_alpha`] of the normalized squared radius, exactly `0` at
+    /// the bounding circle edge and peak `opacity` at the center. Pixels are
     /// processed in deterministic row-major order with the crate's `f64` math.
     pub fn blend_soft_sprite(&mut self, center: [f64; 2], radius: f64, rgb: Rgb, opacity: f64) {
         if !radius.is_finite() || radius <= 0.0 || !opacity.is_finite() || opacity <= 0.0 {
@@ -1372,8 +1431,7 @@ impl Canvas {
                 if dist_sq >= radius_sq {
                     continue;
                 }
-                let t = 1.0 - dist_sq / radius_sq;
-                let alpha = (opacity * t * t).clamp(0.0, 1.0);
+                let alpha = (opacity * soft_sprite_alpha(dist_sq / radius_sq)).clamp(0.0, 1.0);
                 if alpha <= 1e-12 {
                     continue;
                 }
@@ -1936,5 +1994,62 @@ mod tests {
             assert!((sampler.alpha_at(inside[0], inside[1]) - want_inside).abs() < 1e-12);
             assert!((sampler.alpha_at(outside[0], outside[1]) - want_outside).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn soft_sprite_alpha_is_peak_centered_smooth_and_zero_at_radius() {
+        let center = soft_sprite_alpha(0.0);
+        assert!((center - 1.0).abs() < 1e-12, "center={center}");
+        assert_eq!(soft_sprite_alpha(1.0), 0.0);
+        assert_eq!(soft_sprite_alpha(1.5), 0.0);
+        // Monotonically decreasing from center to edge.
+        let mut previous = center;
+        for step in 1..=40 {
+            let r = step as f64 / 40.0;
+            let value = soft_sprite_alpha(r * r);
+            assert!(
+                value <= previous + 1e-12,
+                "profile must decay monotonically at r={r}: {value} > {previous}"
+            );
+            assert!((0.0..=1.0).contains(&value));
+            previous = value;
+        }
+        // Smooth Gaussian core: the half-maximum sits well inside the disc and
+        // the outer rim is soft rather than a hard step.
+        let half_radius = (0..=400)
+            .map(|i| i as f64 / 400.0)
+            .find(|r| soft_sprite_alpha(r * r) <= 0.5)
+            .unwrap_or(1.0);
+        assert!(
+            (0.2..0.75).contains(&half_radius),
+            "half-max radius {half_radius} must look like a soft orb"
+        );
+        assert!(
+            soft_sprite_alpha(0.95 * 0.95) < 0.05,
+            "edge must fade smoothly to zero"
+        );
+    }
+
+    #[test]
+    fn blend_soft_sprite_matches_the_shared_profile_and_is_deterministic() {
+        let mut canvas = Canvas::new(64, 64, Rgb([0, 0, 0]));
+        canvas.blend_soft_sprite([32.5, 32.5], 20.0, Rgb([255, 128, 64]), 1.0);
+        let center = canvas.pixels[32 * 64 + 32];
+        assert!((center[0] - 1.0).abs() < 1e-12, "center={center:?}");
+        assert!((center[1] - 128.0 / 255.0).abs() < 1e-9);
+        // At the bounding circle the sprite contributes nothing.
+        assert_eq!(
+            canvas.pixels[32 * 64 + 53],
+            [0.0, 0.0, 0.0],
+            "pixel outside the bounding circle stays background"
+        );
+        // Monotonic radial falloff along the center row.
+        let row: Vec<f64> = (32..=52).map(|x| canvas.pixels[32 * 64 + x][0]).collect();
+        for pair in row.windows(2) {
+            assert!(pair[1] <= pair[0] + 1e-12);
+        }
+        let mut again = Canvas::new(64, 64, Rgb([0, 0, 0]));
+        again.blend_soft_sprite([32.5, 32.5], 20.0, Rgb([255, 128, 64]), 1.0);
+        assert_eq!(canvas.pixels, again.pixels);
     }
 }
