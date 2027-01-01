@@ -464,12 +464,12 @@ def fx_map(entry, adjustment=False):
         
         return {
             "type": "haze_flare",
-            "strength": number(max(0.0, min(2.0, float(vals.get("strength", 0.45))))),
-            "reflection": bool(float(vals.get("reflection", 1.0)) >= 0.5),
+            "strength": number(max(0.0, min(0.35, float(vals.get("strength", 0.35))))),
+            "reflection": False,
             "tint_r": number(max(0.0, min(2.0, float(vals.get("tintR", 0.98))))),
             "tint_g": number(max(0.0, min(2.0, float(vals.get("tintG", 0.98))))),
             "tint_b": number(max(0.0, min(2.0, float(vals.get("tintB", 0.98))))),
-            "spillage": number(max(0.0, min(1.0, float(vals.get("spillage", 0.95))))),
+            "spillage": number(max(0.0, min(0.45, float(vals.get("spillage", 0.45))))),
             "softness": number(max(0.0, min(1.0, float(vals.get("softness", 0.65))))),
             "reach": number(max(0.0, min(2.0, float(vals.get("reach", 0.5))))),
             "exposure": number(max(-8.0, min(5.0, float(vals.get("exposure", -0.2))))),
