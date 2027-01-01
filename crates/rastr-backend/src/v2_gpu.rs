@@ -65,6 +65,7 @@ struct AccumState {
     background_linear: [f32; 3],
     hdr_front: usize,
     depth_front: usize,
+    velocity_front: usize,
 }
 
 struct UniformArena {
@@ -81,6 +82,7 @@ struct GpuVertex {
     uv: [f32; 2],
     tint: [f32; 4],
     params: [f32; 4],
+    velocity: [f32; 2],
 }
 
 fn push_vertex_bytes(out: &mut Vec<u8>, vertex: GpuVertex) {
@@ -94,6 +96,9 @@ fn push_vertex_bytes(out: &mut Vec<u8>, vertex: GpuVertex) {
         out.extend_from_slice(&value.to_le_bytes());
     }
     for value in vertex.params {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in vertex.velocity {
         out.extend_from_slice(&value.to_le_bytes());
     }
 }
@@ -265,7 +270,8 @@ impl GpuExecutorV2 {
         let mut depth_z = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 102);
         let mut depth_tex = self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, 101);
         let dst_copy = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, 103);
-        let mut suspended: Vec<(ScratchTex, ScratchTex, ScratchTex)> = Vec::new();
+        let mut velocity = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 98);
+        let mut suspended: Vec<(ScratchTex, ScratchTex, ScratchTex, ScratchTex)> = Vec::new();
         let mut retained = [false; MAX_TARGET_DEPTH + 1];
         let mut max_created_target: usize = 0;
 
@@ -279,6 +285,7 @@ impl GpuExecutorV2 {
             &color.view,
             &depth_z.view,
             &depth_tex.view,
+            &velocity.view,
             wgpu::Color::TRANSPARENT,
             wgpu::Color {
                 r: DEPTH_BACKGROUND_F16,
@@ -291,6 +298,7 @@ impl GpuExecutorV2 {
 
         let mut camera: Option<CameraFrame> = None;
         let mut accum: Option<AccumState> = None;
+        let mut pending_velocity: Option<[[f64; 2]; 4]> = None;
         let mut batch_vertices: Vec<u8> = Vec::new();
         let mut batch_counts: Vec<u64> = Vec::new();
         let _ = &mut batch_counts;
@@ -305,6 +313,7 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -334,6 +343,14 @@ impl GpuExecutorV2 {
                                     store: wgpu::StoreOp::Store,
                                 },
                             }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &velocity.view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
                         ],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &depth_tex.view,
@@ -356,6 +373,9 @@ impl GpuExecutorV2 {
                 }
                 OpV2::SetCamera(cam) => {
                     camera = Some(CameraFrame::from_camera(cam, width, height)?);
+                }
+                OpV2::SetVelocity { corners } => {
+                    pending_velocity = Some(*corners);
                 }
                 OpV2::DrawQuad3D(quad) => {
                     let Some(active_camera) = camera.as_ref() else {
@@ -400,7 +420,9 @@ impl GpuExecutorV2 {
                     } else {
                         DepthMode::TestNoWrite
                     };
-                    let triangles = active_camera.gpu_triangles(quad.corners, op_index)?;
+                    let velocity_corners = pending_velocity.take();
+                    let triangles =
+                        active_camera.gpu_triangles(quad.corners, velocity_corners, op_index)?;
                     if triangles.is_empty() {
                         continue;
                     }
@@ -453,6 +475,7 @@ impl GpuExecutorV2 {
                                         uv: vertex.uv,
                                         tint,
                                         params,
+                                        velocity: vertex.velocity,
                                     },
                                 );
                             }
@@ -473,6 +496,7 @@ impl GpuExecutorV2 {
                             &color.view,
                             &depth_z.view,
                             &depth_tex.view,
+                            &velocity.view,
                             &mut batch_jobs,
                             &mut batch_vertices,
                             &mut batch_vertex_count,
@@ -532,6 +556,7 @@ impl GpuExecutorV2 {
                                         uv: vertex.uv,
                                         tint,
                                         params,
+                                        velocity: vertex.velocity,
                                     },
                                 );
                             }
@@ -551,6 +576,7 @@ impl GpuExecutorV2 {
                             &color.view,
                             &depth_z.view,
                             &depth_tex.view,
+                            &velocity.view,
                             &mut batch_jobs,
                             &mut batch_vertices,
                             &mut batch_vertex_count,
@@ -572,6 +598,7 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -581,6 +608,7 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         wgpu::Color::TRANSPARENT,
                         wgpu::Color {
                             r: DEPTH_BACKGROUND_F16,
@@ -599,14 +627,17 @@ impl GpuExecutorV2 {
                     // Clear accumulation buffers (slots 0 and 2).
                     let hdr0 = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 0);
                     let depth0 = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 2);
+                    let vel0 = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 16);
                     self.clear_color_only(&mut encoder, &hdr0.view, wgpu::Color::TRANSPARENT);
                     self.clear_color_only(&mut encoder, &depth0.view, wgpu::Color::TRANSPARENT);
+                    self.clear_color_only(&mut encoder, &vel0.view, wgpu::Color::TRANSPARENT);
                     accum = Some(AccumState {
                         samples: *samples,
                         count: 0,
                         background_linear: [linear[0] as f32, linear[1] as f32, linear[2] as f32],
                         hdr_front: 0,
                         depth_front: 2,
+                        velocity_front: 16,
                     });
                 }
                 OpV2::EndShutterSample => {
@@ -615,6 +646,7 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -676,14 +708,34 @@ impl GpuExecutorV2 {
                         wgpu::TextureFormat::Rgba16Float,
                         false,
                     )?;
+                    let vel_prev_slot = state.velocity_front;
+                    let vel_next_slot = if vel_prev_slot == 16 { 17 } else { 16 };
+                    let vel_prev =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, vel_prev_slot);
+                    let vel_next =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, vel_next_slot);
+                    let vel_view = vel_next.view.clone();
+                    self.run_fs(
+                        &mut encoder,
+                        "accum_velocity",
+                        wgsl::ACCUM_VELOCITY_SHADER,
+                        2,
+                        &depth_params,
+                        &[&vel_prev.view, &velocity.view],
+                        &vel_view,
+                        wgpu::TextureFormat::Rgba16Float,
+                        false,
+                    )?;
                     state.hdr_front = hdr_next_slot;
                     state.depth_front = depth_next_slot;
+                    state.velocity_front = vel_next_slot;
                     state.count += 1;
                     self.clear_surface(
                         &mut encoder,
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         wgpu::Color::TRANSPARENT,
                         wgpu::Color {
                             r: DEPTH_BACKGROUND_F16,
@@ -700,11 +752,65 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
                     );
                     match post {
+                        PostOpV2::VelocityMotionBlur {
+                            shutter_angle_deg,
+                            phase_deg,
+                        } => {
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "velocity_motion_blur requires an active shutter accumulation"
+                                        .to_string(),
+                                });
+                            };
+                            if state.count == 0 {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message:
+                                        "velocity_motion_blur requires at least one shutter sample"
+                                            .to_string(),
+                                });
+                            }
+                            let hdr_slot = state.hdr_front;
+                            let vel_slot = state.velocity_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                            let vel =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, vel_slot);
+                            let mut params = Vec::with_capacity(16);
+                            for value in [*shutter_angle_deg as f32, *phase_deg as f32, 0.0, 0.0] {
+                                params.extend_from_slice(&value.to_le_bytes());
+                            }
+                            let out_slot = if hdr_slot == 44 { 45 } else { 44 };
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, out_slot);
+                            let out_view = out.view.clone();
+                            self.run_fs(
+                                &mut encoder,
+                                "velocity_motion_blur",
+                                wgsl::VELOCITY_MOTION_BLUR_SHADER,
+                                2,
+                                &params,
+                                &[&hdr.view, &vel.view],
+                                &out_view,
+                                wgpu::TextureFormat::Rgba16Float,
+                                false,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "velocity_motion_blur lost accumulation state"
+                                        .to_string(),
+                                });
+                            };
+                            state.hdr_front = out_slot;
+                        }
                         PostOpV2::Dof {
                             focal_length_mm,
                             sensor_width_mm,
@@ -712,7 +818,7 @@ impl GpuExecutorV2 {
                             max_coc_px,
                             focus_distance,
                         } => {
-                            let Some(state) = accum.as_mut() else {
+                            let Some(state) = accum.as_ref() else {
                                 return Err(BackendError::V2State {
                                     op_index,
                                     message: "dof requires an active shutter accumulation"
@@ -725,17 +831,15 @@ impl GpuExecutorV2 {
                                     message: "dof requires at least one shutter sample".to_string(),
                                 });
                             }
-                            let hdr = self.scratch_tex(
-                                w,
-                                h,
-                                wgpu::TextureFormat::Rgba16Float,
-                                state.hdr_front,
-                            );
+                            let hdr_slot = state.hdr_front;
+                            let depth_slot = state.depth_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
                             let depth = self.scratch_tex(
                                 w,
                                 h,
                                 wgpu::TextureFormat::Rgba16Float,
-                                state.depth_front,
+                                depth_slot,
                             );
                             let focus_tex = if focus_distance.is_none() {
                                 let focus =
@@ -757,7 +861,7 @@ impl GpuExecutorV2 {
                             };
                             let manual = focus_distance.is_some();
                             let focus_val = focus_distance.unwrap_or(0.0) as f32;
-                            let mut params = Vec::with_capacity(32);
+                            let mut coc_params = Vec::with_capacity(32);
                             for value in [
                                 *focal_length_mm as f32,
                                 *sensor_width_mm as f32,
@@ -768,17 +872,72 @@ impl GpuExecutorV2 {
                                 0.0,
                                 0.0,
                             ] {
-                                params.extend_from_slice(&value.to_le_bytes());
+                                coc_params.extend_from_slice(&value.to_le_bytes());
                             }
-                            let out = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 4);
+                            let packed =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 41);
+                            self.run_fs(
+                                &mut encoder,
+                                "dof_coc",
+                                wgsl::DOF_COC_SHADER,
+                                2,
+                                &coc_params,
+                                &[&depth.view, &focus_tex.view],
+                                &packed.view,
+                                wgpu::TextureFormat::Rgba16Float,
+                                false,
+                            )?;
+                            let half =
+                                (*max_coc_px).ceil().max(0.0).min(f64::from(w.max(h))) as f32;
+                            let max_h =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 42);
+                            let reach =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 43);
+                            let mut max_h_params = Vec::with_capacity(16);
+                            for value in [half, 1.0, 0.0, 0.0] {
+                                max_h_params.extend_from_slice(&value.to_le_bytes());
+                            }
+                            self.run_fs(
+                                &mut encoder,
+                                "dof_max",
+                                wgsl::DOF_MAX_SHADER,
+                                1,
+                                &max_h_params,
+                                &[&packed.view],
+                                &max_h.view,
+                                wgpu::TextureFormat::Rgba16Float,
+                                false,
+                            )?;
+                            let mut max_v_params = Vec::with_capacity(16);
+                            for value in [half, 0.0, 0.0, 0.0] {
+                                max_v_params.extend_from_slice(&value.to_le_bytes());
+                            }
+                            self.run_fs(
+                                &mut encoder,
+                                "dof_max",
+                                wgsl::DOF_MAX_SHADER,
+                                1,
+                                &max_v_params,
+                                &[&max_h.view],
+                                &reach.view,
+                                wgpu::TextureFormat::Rgba16Float,
+                                false,
+                            )?;
+                            let dof_out_slot = if hdr_slot == 44 { 45 } else { 44 };
+                            let out = self.scratch_tex(
+                                w,
+                                h,
+                                wgpu::TextureFormat::Rgba16Float,
+                                dof_out_slot,
+                            );
                             let out_view = out.view.clone();
                             self.run_fs(
                                 &mut encoder,
-                                "dof",
-                                wgsl::DOF_SHADER,
+                                "dof_gather",
+                                wgsl::DOF_GATHER_SHADER,
                                 3,
-                                &params,
-                                &[&hdr.view, &depth.view, &focus_tex.view],
+                                &[0.0_f32.to_le_bytes()].concat(),
+                                &[&hdr.view, &packed.view, &reach.view],
                                 &out_view,
                                 wgpu::TextureFormat::Rgba16Float,
                                 false,
@@ -789,7 +948,7 @@ impl GpuExecutorV2 {
                                     message: "dof lost accumulation state".to_string(),
                                 });
                             };
-                            state.hdr_front = 4;
+                            state.hdr_front = dof_out_slot;
                         }
                         PostOpV2::Bloom {
                             threshold,
@@ -943,6 +1102,7 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -1023,6 +1183,53 @@ impl GpuExecutorV2 {
                         wgpu::TextureFormat::Rgba8Unorm,
                         false,
                     )?;
+                    let source_velocity =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, source_base + 3);
+                    let dst_velocity_copy =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 97);
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &velocity.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dst_velocity_copy.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    let mut vel_params = Vec::with_capacity(32);
+                    for value in [
+                        f32::from(*opacity) / 255.0,
+                        f32::from(matte.to_u8()),
+                        0.0,
+                        0.0,
+                    ] {
+                        vel_params.extend_from_slice(&value.to_le_bytes());
+                    }
+                    self.run_fs(
+                        &mut encoder,
+                        "composite_velocity",
+                        wgsl::COMPOSITE_VELOCITY_SHADER,
+                        3,
+                        &vel_params,
+                        &[
+                            &source_color.view,
+                            &source_velocity.view,
+                            &dst_velocity_copy.view,
+                        ],
+                        &velocity.view,
+                        wgpu::TextureFormat::Rgba16Float,
+                        false,
+                    )?;
                 }
                 OpV2::PushTarget => {
                     self.flush_batch(
@@ -1030,6 +1237,7 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
@@ -1050,11 +1258,14 @@ impl GpuExecutorV2 {
                         self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, base + 1);
                     let new_depth_z =
                         self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, base + 2);
+                    let new_velocity =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, base + 3);
                     self.clear_surface(
                         &mut encoder,
                         &new_color.view,
                         &new_depth_z.view,
                         &new_depth_tex.view,
+                        &new_velocity.view,
                         wgpu::Color::TRANSPARENT,
                         wgpu::Color {
                             r: DEPTH_BACKGROUND_F16,
@@ -1067,7 +1278,8 @@ impl GpuExecutorV2 {
                     let prev_color = std::mem::replace(&mut color, new_color);
                     let prev_depth_z = std::mem::replace(&mut depth_z, new_depth_z);
                     let prev_depth_tex = std::mem::replace(&mut depth_tex, new_depth_tex);
-                    suspended.push((prev_color, prev_depth_z, prev_depth_tex));
+                    let prev_velocity = std::mem::replace(&mut velocity, new_velocity);
+                    suspended.push((prev_color, prev_depth_z, prev_depth_tex, prev_velocity));
                     retained[new_id] = false;
                     max_created_target = max_created_target.max(new_id);
                 }
@@ -1077,11 +1289,14 @@ impl GpuExecutorV2 {
                         &color.view,
                         &depth_z.view,
                         &depth_tex.view,
+                        &velocity.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
                     );
-                    let Some((prev_color, prev_depth_z, prev_depth_tex)) = suspended.pop() else {
+                    let Some((prev_color, prev_depth_z, prev_depth_tex, prev_velocity)) =
+                        suspended.pop()
+                    else {
                         return Err(BackendError::V2State {
                             op_index,
                             message: "pop_target underflows the render-target stack".to_string(),
@@ -1091,6 +1306,7 @@ impl GpuExecutorV2 {
                     color = prev_color;
                     depth_z = prev_depth_z;
                     depth_tex = prev_depth_tex;
+                    velocity = prev_velocity;
                     retained[finished_id] = true;
                 }
             }
@@ -1100,6 +1316,7 @@ impl GpuExecutorV2 {
             &color.view,
             &depth_z.view,
             &depth_tex.view,
+            &velocity.view,
             &mut batch_jobs,
             &mut batch_vertices,
             &mut batch_vertex_count,
@@ -1341,6 +1558,12 @@ impl GpuExecutorV2 {
         for index in 0..tex_count {
             entries.push(texture_binding(index as u32 + 1));
         }
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: tex_count as u32 + 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
         let layout = self
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1379,6 +1602,10 @@ impl GpuExecutorV2 {
                 resource: wgpu::BindingResource::TextureView(view),
             });
         }
+        entries.push(wgpu::BindGroupEntry {
+            binding: tex_count as u32 + 1,
+            resource: wgpu::BindingResource::Sampler(&self.sampler),
+        });
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rastr-v2-gpu-fs-bind-group"),
             layout: &layout,
@@ -1499,6 +1726,7 @@ impl GpuExecutorV2 {
         color_view: &wgpu::TextureView,
         depth_z_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
+        velocity_view: &wgpu::TextureView,
         color: wgpu::Color,
         depth_z_color: wgpu::Color,
         clear_depth: bool,
@@ -1529,6 +1757,14 @@ impl GpuExecutorV2 {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: depth_z_load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: velocity_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 }),
@@ -1615,9 +1851,14 @@ impl GpuExecutorV2 {
                 offset: 40,
                 shader_location: 3,
             },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 56,
+                shader_location: 4,
+            },
         ];
         let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: 56,
+            array_stride: 64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &vertex_attributes,
         };
@@ -1685,6 +1926,11 @@ impl GpuExecutorV2 {
                             blend: depth_z_blend,
                             write_mask: wgpu::ColorWrites::ALL,
                         }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
                     ],
                 }),
                 multiview: None,
@@ -1701,6 +1947,7 @@ impl GpuExecutorV2 {
         color_view: &wgpu::TextureView,
         depth_z_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
+        velocity_view: &wgpu::TextureView,
         jobs: &mut Vec<QuadJob>,
         vertices: &mut Vec<u8>,
         vertex_count: &mut u32,
@@ -1739,6 +1986,14 @@ impl GpuExecutorV2 {
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: depth_z_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: velocity_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
@@ -2058,7 +2313,8 @@ impl GpuExecutorV2 {
                 )?;
                 f
             }
-            PostOpV2::Dof { .. }
+            PostOpV2::VelocityMotionBlur { .. }
+            | PostOpV2::Dof { .. }
             | PostOpV2::Bloom { .. }
             | PostOpV2::Exposure { .. }
             | PostOpV2::ToneMap { .. } => {

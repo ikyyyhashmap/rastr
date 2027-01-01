@@ -647,3 +647,183 @@ fn gpu_v2_target_stack_nested_targets_blends_opacity_and_matte_parity()
     }
     Ok(())
 }
+
+#[test]
+fn gpu_v2_velocity_motion_blur_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    use rastr_ir::v2::{PostOpV2, ToneMapMode};
+    let texture = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..8 * 8)
+            .flat_map(|i| {
+                let x = (i % 8) as u8;
+                let y = (i / 8) as u8;
+                [x * 30, y * 30, 200 - x * 10, 255]
+            })
+            .collect(),
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 100.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 1000.0,
+    };
+    let quad = DrawQuad3DV2 {
+        corners: [
+            [-17.3, 18.7, 0.0],
+            [18.6, 18.2, 0.0],
+            [18.1, -17.4, 0.0],
+            [-18.4, -17.9, 0.0],
+        ],
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    };
+    let make_program = |velocity: Option<[[f64; 2]; 4]>, angle: f64, phase: f64| ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [15, 30, 45],
+                },
+                OpV2::SetCamera(camera),
+            ];
+            if let Some(corners) = velocity {
+                ops.push(OpV2::SetVelocity { corners });
+            }
+            ops.push(OpV2::DrawQuad3D(quad.clone()));
+            ops.push(OpV2::EndShutterSample);
+            ops.push(OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+                shutter_angle_deg: angle,
+                phase_deg: phase,
+            }));
+            ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+                mode: ToneMapMode::None,
+            }));
+            ops
+        },
+    };
+    assert_gpu_parity(
+        "velocity-motion-blur-moving",
+        &make_program(Some([[9.0, -3.0]; 4]), 180.0, -90.0),
+        &pool,
+    )?;
+    assert_gpu_parity(
+        "velocity-motion-blur-stationary",
+        &make_program(None, 180.0, -90.0),
+        &pool,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_dof_foreground_bleed_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    use rastr_ir::v2::{PostOpV2, ToneMapMode};
+    let pool = ResourcePoolV2::default();
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 100.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 2000.0,
+    };
+    let solid_quad = |corners: [[f64; 3]; 4], tint: [u8; 4]| DrawQuad3DV2 {
+        corners,
+        texture: None,
+        tint,
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    };
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [0, 0, 0],
+            },
+            OpV2::SetCamera(camera),
+            OpV2::DrawQuad3D(solid_quad(
+                [
+                    [-200.0, 200.0, -200.0],
+                    [200.0, 200.0, -200.0],
+                    [200.0, -200.0, -200.0],
+                    [-200.0, -200.0, -200.0],
+                ],
+                [0, 0, 255, 255],
+            )),
+            OpV2::DrawQuad3D(solid_quad(
+                [
+                    [-300.0, 300.0, 80.0],
+                    [0.0, 300.0, 80.0],
+                    [0.0, -300.0, 80.0],
+                    [-300.0, -300.0, 80.0],
+                ],
+                [255, 0, 0, 255],
+            )),
+            OpV2::EndShutterSample,
+            OpV2::PostOp(PostOpV2::Dof {
+                focal_length_mm: 85.0,
+                sensor_width_mm: 36.0,
+                f_stop: 1.4,
+                max_coc_px: 8.0,
+                focus_distance: Some(300.0),
+            }),
+            OpV2::PostOp(PostOpV2::ToneMap {
+                mode: ToneMapMode::None,
+            }),
+        ],
+    };
+    let cpu = execute_frame_v2(&program, &pool)?;
+    let gpu = execute_frame_v2_gpu(&program, &pool)?;
+    // Background pixel just past the foreground silhouette must receive red bleed.
+    let row = 32 * 64;
+    let bleed = |buffer: &[u8], x: usize| buffer[(row + x) * 4];
+    assert!(
+        bleed(&cpu, 32) > 0,
+        "CPU foreground bleed missing at background edge: {}",
+        bleed(&cpu, 32)
+    );
+    assert!(
+        bleed(&gpu, 32) > 0,
+        "GPU foreground bleed missing at background edge: {}",
+        bleed(&gpu, 32)
+    );
+    assert_gpu_parity("dof-foreground-bleed", &program, &pool)?;
+    Ok(())
+}

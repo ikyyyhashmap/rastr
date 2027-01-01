@@ -42,12 +42,12 @@ pub use assets::{
 };
 pub use camera_optics::{
     ADAPTIVE_SHUTTER_STATIC_PX, ADAPTIVE_SHUTTER_STEP_PX, BloomSpec, FocusMode, HdrBuffer,
-    LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter, ShutterSpec, ToneMap,
-    aces_filmic_channel, adaptive_shutter_sample_count, agx_rgb, apply_bloom_hdr, apply_dof_hdr,
-    autofocus_center_depth, coc_mm_to_pixels, display_rgba_to_hdr, exposure_multiplier,
-    finalize_hdr_to_srgb, linear_rgb_to_srgb, linear_to_srgb, reinhard_channel,
-    shutter_sample_times, srgb_rgb_to_linear, srgb_to_linear, thin_lens_coc_mm, thin_lens_coc_px,
-    tone_map_channel, tone_map_rgb,
+    LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter, ShutterMode, ShutterSpec,
+    ToneMap, aces_filmic_channel, adaptive_shutter_sample_count, agx_rgb, apply_bloom_hdr,
+    apply_dof_hdr, autofocus_center_depth, coc_mm_to_pixels, display_rgba_to_hdr,
+    exposure_multiplier, finalize_hdr_to_srgb, linear_rgb_to_srgb, linear_to_srgb,
+    reinhard_channel, shutter_sample_times, srgb_rgb_to_linear, srgb_to_linear, thin_lens_coc_mm,
+    thin_lens_coc_px, tone_map_channel, tone_map_rgb,
 };
 pub use composite::{
     Canvas, FitMode, LayerBuffer, MaskMode, MaskSampler, MaskSpec, RgbaBuffer, SamplingMode,

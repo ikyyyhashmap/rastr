@@ -21,7 +21,7 @@ use crate::assets::{
     CompileAssets, load_video_frame, render_decoded_image, render_image, render_svg_path,
     video_source_frame,
 };
-use crate::camera_optics::{FocusMode, ToneMap};
+use crate::camera_optics::{FocusMode, ShutterMode, ToneMap};
 use crate::composite::{
     FitMode, RgbaBuffer, SamplingMode, ShapeSpec, effect_padding, shape_contains,
 };
@@ -31,7 +31,7 @@ use crate::expand::{ExpandedElement, expand};
 use crate::layers3d::resolve_world_matrices;
 use crate::lower::{
     MaskApply3d, apply_mask_to_source_3d, render_gradient_ellipse_rgba,
-    render_linear_gradient_rgba, shutter_adaptive_sample_count,
+    render_linear_gradient_rgba, resolve_autofocus_target_focus, shutter_adaptive_sample_count,
 };
 use crate::math::sin_cos_deg;
 use crate::scene3d::{sample_scalar, sample_vec3};
@@ -120,6 +120,44 @@ impl V2SceneCompiler {
             .map(|item| (item.element.id.as_str(), item))
             .collect();
 
+        let camera = self.scene.camera3d.as_ref();
+        let uses_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
+        let shutter_mode = camera
+            .and_then(|camera| camera.shutter)
+            .map_or(ShutterMode::Velocity, |shutter| shutter.mode);
+        let adaptive_samples = if uses_physical && shutter_mode == ShutterMode::Samples {
+            match camera.and_then(|camera| camera.shutter) {
+                Some(_) => shutter_adaptive_sample_count(
+                    &self.scene,
+                    &self.expanded,
+                    &self.baked,
+                    frame_time,
+                )?,
+                None => 1,
+            }
+        } else {
+            1
+        };
+        let only_shutter_optics = camera.is_some_and(|camera| {
+            camera.exposure_ev.abs() <= 1.0e-12
+                && camera.tone_map == ToneMap::None
+                && camera.lens.is_none()
+                && camera.bloom.is_none()
+        });
+        let velocity_shutter = camera
+            .and_then(|camera| camera.shutter)
+            .filter(|shutter| shutter.mode == ShutterMode::Velocity && shutter.samples > 1);
+        let has_velocity_shutter = uses_physical && velocity_shutter.is_some();
+        let use_physical = uses_physical
+            && !(only_shutter_optics && adaptive_samples == 1 && !has_velocity_shutter);
+        // When multi-sample shutter is explicitly requested, per-element
+        // glow/blur effects are baked once into the cached source texture
+        // (1x per frame) instead of re-running the full-canvas target chain on
+        // every shutter sub-sample.
+        let bake_deferred =
+            use_physical && shutter_mode == ShutterMode::Samples && adaptive_samples > 1;
+        let defer_allowed = !bake_deferred;
+
         // Resolve/cache one element-local source texture per visible element.
         let mut cached: Vec<Option<CachedQuad>> = vec![None; self.expanded.len()];
         for (index, (meta, item)) in self
@@ -155,6 +193,7 @@ impl V2SceneCompiler {
                 frame_time,
                 dim,
                 &worlds_center,
+                defer_allowed,
             )?;
             if let Some(entry) = self.source_cache.get(&key) {
                 cached[index] = Some(CachedQuad {
@@ -178,6 +217,7 @@ impl V2SceneCompiler {
                 &worlds_center,
                 &meta_by_id,
                 &state_by_id,
+                defer_allowed,
             )?;
             let texture_id =
                 intern_rgba_buffer(&mut self.pool, &mut self.tex_by_hash, &built.padded)?;
@@ -197,28 +237,6 @@ impl V2SceneCompiler {
         }
 
         let mut ops = Vec::new();
-        let camera = self.scene.camera3d.as_ref();
-        let uses_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
-        let adaptive_samples = if uses_physical {
-            match camera.and_then(|camera| camera.shutter) {
-                Some(_) => shutter_adaptive_sample_count(
-                    &self.scene,
-                    &self.expanded,
-                    &self.baked,
-                    frame_time,
-                )?,
-                None => 1,
-            }
-        } else {
-            1
-        };
-        let only_shutter_optics = camera.is_some_and(|camera| {
-            camera.exposure_ev.abs() <= 1.0e-12
-                && camera.tone_map == ToneMap::None
-                && camera.lens.is_none()
-                && camera.bloom.is_none()
-        });
-        let use_physical = uses_physical && !(only_shutter_optics && adaptive_samples == 1);
 
         if use_physical {
             let camera_optics = camera.ok_or_else(|| CompileError::InvalidGeometry {
@@ -226,31 +244,86 @@ impl V2SceneCompiler {
                 message: "physical camera path requires camera3d".to_string(),
             })?;
             let mut shutter = camera_optics.shutter.unwrap_or_default();
-            shutter.samples = adaptive_samples.max(1);
+            if shutter_mode == ShutterMode::Samples {
+                shutter.samples = adaptive_samples.max(1);
+            } else {
+                shutter.samples = 1;
+            }
             let sample_times = crate::camera_optics::shutter_sample_times(frame_time, &shutter);
             let sample_count =
                 u32::try_from(sample_times.len()).map_err(|_| CompileError::InvalidGeometry {
                     id: "<camera3d.shutter>".to_string(),
                     message: "shutter sample count does not fit u32".to_string(),
                 })?;
+            let emit_velocity = shutter_mode == ShutterMode::Velocity
+                && camera_optics
+                    .shutter
+                    .is_some_and(|shutter| shutter.samples > 1);
+            let prev_time = frame_time - 0.5;
+            let next_time = frame_time + 0.5;
+            let simulated_prev = if emit_velocity {
+                Some(evaluate_scene_simulated(
+                    &self.expanded,
+                    prev_time,
+                    &self.baked,
+                )?)
+            } else {
+                None
+            };
+            let simulated_next = if emit_velocity {
+                Some(evaluate_scene_simulated(
+                    &self.expanded,
+                    next_time,
+                    &self.baked,
+                )?)
+            } else {
+                None
+            };
+            let worlds_prev = match &simulated_prev {
+                Some(simulated) => Some(resolve_world_matrices(
+                    &self.scene,
+                    &self.expanded,
+                    simulated,
+                    prev_time,
+                )?),
+                None => None,
+            };
+            let worlds_next = match &simulated_next {
+                Some(simulated) => Some(resolve_world_matrices(
+                    &self.scene,
+                    &self.expanded,
+                    simulated,
+                    next_time,
+                )?),
+                None => None,
+            };
+            let camera_prev = if emit_velocity {
+                Some(resolve_camera_v2(&self.scene, prev_time)?)
+            } else {
+                None
+            };
+            let camera_next = if emit_velocity {
+                Some(resolve_camera_v2(&self.scene, next_time)?)
+            } else {
+                None
+            };
             ops.push(OpV2::BeginShutter {
                 samples: sample_count,
                 background: self.scene.background.0,
             });
+            let mut any_velocity = false;
             for sample_time in sample_times {
                 let simulated = evaluate_scene_simulated(&self.expanded, sample_time, &self.baked)?;
                 let worlds =
                     resolve_world_matrices(&self.scene, &self.expanded, &simulated, sample_time)?;
                 let sample_camera = resolve_camera_v2(&self.scene, sample_time)?;
                 ops.push(OpV2::SetCamera(sample_camera));
-                for (index, ((meta, item), cached_quad)) in self
+                for ((meta, item), cached_quad) in self
                     .expanded
                     .iter()
                     .zip(simulated.iter())
                     .zip(cached.iter())
-                    .enumerate()
                 {
-                    let _ = index;
                     let Some(quad) = cached_quad else {
                         continue;
                     };
@@ -261,6 +334,69 @@ impl V2SceneCompiler {
                     let Some(world_s) = worlds.get(resolved.id.as_str()).copied() else {
                         continue;
                     };
+                    let velocity = if emit_velocity {
+                        if let (
+                            Some(sim_prev),
+                            Some(sim_next),
+                            Some(w_prev),
+                            Some(w_next),
+                            Some(c_prev),
+                            Some(c_next),
+                        ) = (
+                            simulated_prev.as_ref(),
+                            simulated_next.as_ref(),
+                            worlds_prev.as_ref(),
+                            worlds_next.as_ref(),
+                            camera_prev.as_ref(),
+                            camera_next.as_ref(),
+                        ) {
+                            let state_prev = sim_prev
+                                .iter()
+                                .find(|entry| entry.element.id == resolved.id);
+                            let state_next = sim_next
+                                .iter()
+                                .find(|entry| entry.element.id == resolved.id);
+                            if let (
+                                Some(state_prev),
+                                Some(state_next),
+                                Some(world_prev),
+                                Some(world_next),
+                            ) = (
+                                state_prev,
+                                state_next,
+                                w_prev.get(resolved.id.as_str()).copied(),
+                                w_next.get(resolved.id.as_str()).copied(),
+                            ) {
+                                if state_prev.element.active && state_next.element.active {
+                                    Some(quad_screen_velocity(
+                                        quad,
+                                        state_prev.element.dim,
+                                        state_next.element.dim,
+                                        world_prev,
+                                        world_next,
+                                        c_prev,
+                                        c_next,
+                                        &resolved.id,
+                                        self.scene.width,
+                                        self.scene.height,
+                                    )?)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if velocity
+                        .is_some_and(|corners| corners.iter().any(|c| c[0] != 0.0 || c[1] != 0.0))
+                    {
+                        any_velocity = true;
+                    }
                     emit_draw_quad(
                         &mut ops,
                         meta,
@@ -269,20 +405,45 @@ impl V2SceneCompiler {
                         world_s,
                         &sample_camera,
                         self.scene.height,
+                        defer_allowed,
+                        velocity,
                     )?;
                 }
                 ops.push(OpV2::EndShutterSample);
             }
+            if emit_velocity && any_velocity {
+                ops.push(OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+                    shutter_angle_deg: shutter.angle_deg,
+                    phase_deg: shutter.phase_deg,
+                }));
+            }
             if let Some(lens) = &camera_optics.lens {
-                let manual_focus = match lens.focus_mode {
+                let resolved_focus = match lens.focus_mode {
                     FocusMode::AutofocusCenter => None,
-                    FocusMode::Manual | FocusMode::AutofocusTarget => lens
+                    FocusMode::Manual => lens
                         .focus_distance
                         .as_ref()
                         .map(|channel| sample_scalar(channel, frame_time, [0, self.scene.frames])),
+                    FocusMode::AutofocusTarget => {
+                        let target_id = lens.focus_target_id.as_deref().ok_or_else(|| {
+                            CompileError::InvalidGeometry {
+                                id: "<camera3d.lens>".to_string(),
+                                message: "autofocus_target requires lens.focus_target_id"
+                                    .to_string(),
+                            }
+                        })?;
+                        Some(resolve_autofocus_target_focus(
+                            &self.scene,
+                            &self.expanded,
+                            &simulated_center,
+                            &worlds_center,
+                            frame_time,
+                            target_id,
+                        )?)
+                    }
                 };
                 let emit_dof = lens.focus_mode == FocusMode::AutofocusCenter
-                    || manual_focus
+                    || resolved_focus
                         .is_some_and(|focus| focus.is_finite() && focus > lens.focal_length_mm);
                 if emit_dof {
                     ops.push(OpV2::PostOp(PostOpV2::Dof {
@@ -290,7 +451,8 @@ impl V2SceneCompiler {
                         sensor_width_mm: lens.sensor_width_mm,
                         f_stop: lens.f_stop,
                         max_coc_px: lens.max_coc_px,
-                        focus_distance: manual_focus.filter(|focus| *focus > lens.focal_length_mm),
+                        focus_distance: resolved_focus
+                            .filter(|focus| *focus > lens.focal_length_mm),
                     }));
                 }
             }
@@ -335,6 +497,8 @@ impl V2SceneCompiler {
                     world,
                     &frame_camera,
                     self.scene.height,
+                    defer_allowed,
+                    None,
                 )?;
             }
         }
@@ -513,6 +677,7 @@ fn source_cache_key(
     time: f64,
     dim: [f64; 2],
     worlds: &BTreeMap<String, crate::scene3d::Mat4>,
+    defer_allowed: bool,
 ) -> Result<[u8; 32], CompileError> {
     let mut hasher = Sha256::new();
     hasher.update(meta.id.as_bytes());
@@ -520,7 +685,7 @@ fn source_cache_key(
     hasher.update((dim[0].to_bits()).to_le_bytes());
     hasher.update((dim[1].to_bits()).to_le_bytes());
     hasher.update(resolved.rgb.0);
-    hasher.update(format!("{:?}", baked_effects(meta)).as_bytes());
+    hasher.update(format!("{:?}", baked_effects(meta, defer_allowed)).as_bytes());
     hasher.update(format!("{:?}", meta.sampling).as_bytes());
     hasher.update(max_source_dim.to_le_bytes());
     if let Some(mask) = &meta.mask {
@@ -555,6 +720,7 @@ fn build_element_texture(
     worlds: &BTreeMap<String, crate::scene3d::Mat4>,
     meta_by_id: &BTreeMap<&str, &ExpandedElement>,
     state_by_id: &BTreeMap<&str, &SimulatedElement>,
+    defer_allowed: bool,
 ) -> Result<BuiltTexture, CompileError> {
     let original_dims = [
         dim[0].round().max(1.0) as usize,
@@ -572,7 +738,7 @@ fn build_element_texture(
     ];
     let local_time = meta.time_remap.local_time_f64(time);
     let base = build_unpadded_source(scene, assets, meta, resolved, time, dim, scaled_dim, factor)?;
-    let scaled_effects: Vec<EffectSpec> = baked_effects(meta)
+    let scaled_effects: Vec<EffectSpec> = baked_effects(meta, defer_allowed)
         .iter()
         .map(|effect| scale_effect(effect, factor))
         .collect();
@@ -666,6 +832,155 @@ pub fn compile_scene_to_v2(
     Ok((programs, pool))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn quad_screen_velocity(
+    quad: &CachedQuad,
+    dim_prev: [f64; 2],
+    dim_next: [f64; 2],
+    world_prev: crate::scene3d::Mat4,
+    world_next: crate::scene3d::Mat4,
+    camera_prev: &CameraV2,
+    camera_next: &CameraV2,
+    id: &str,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<[[f64; 2]; 4], CompileError> {
+    let corners_for = |world: crate::scene3d::Mat4, dim: [f64; 2]| -> [[f64; 3]; 4] {
+        let rx = if quad.center_dim[0] > 0.0 {
+            dim[0] / quad.center_dim[0]
+        } else {
+            1.0
+        };
+        let ry = if quad.center_dim[1] > 0.0 {
+            dim[1] / quad.center_dim[1]
+        } else {
+            1.0
+        };
+        let local_min = [quad.local_min[0] * rx, quad.local_min[1] * ry];
+        let local_max = [quad.local_max[0] * rx, quad.local_max[1] * ry];
+        [
+            world.transform_point([local_min[0], local_min[1], 0.0]),
+            world.transform_point([local_max[0], local_min[1], 0.0]),
+            world.transform_point([local_max[0], local_max[1], 0.0]),
+            world.transform_point([local_min[0], local_max[1], 0.0]),
+        ]
+    };
+    let prev = corners_for(world_prev, dim_prev);
+    let next = corners_for(world_next, dim_next);
+    let center_prev = [
+        (prev[0][0] + prev[1][0] + prev[2][0] + prev[3][0]) * 0.25,
+        (prev[0][1] + prev[1][1] + prev[2][1] + prev[3][1]) * 0.25,
+        (prev[0][2] + prev[1][2] + prev[2][2] + prev[3][2]) * 0.25,
+    ];
+    let center_next = [
+        (next[0][0] + next[1][0] + next[2][0] + next[3][0]) * 0.25,
+        (next[0][1] + next[1][1] + next[2][1] + next[3][1]) * 0.25,
+        (next[0][2] + next[1][2] + next[2][2] + next[3][2]) * 0.25,
+    ];
+    let center_velocity = match (
+        project_world_to_screen(camera_prev, center_prev, frame_width, frame_height, id)?,
+        project_world_to_screen(camera_next, center_next, frame_width, frame_height, id)?,
+    ) {
+        (Some(a), Some(b)) => [b[0] - a[0], b[1] - a[1]],
+        _ => [0.0, 0.0],
+    };
+    let mut out = [[0.0_f64; 2]; 4];
+    for index in 0..4 {
+        let projected_prev =
+            project_world_to_screen(camera_prev, prev[index], frame_width, frame_height, id)?;
+        let projected_next =
+            project_world_to_screen(camera_next, next[index], frame_width, frame_height, id)?;
+        if let (Some(a), Some(b)) = (projected_prev, projected_next) {
+            out[index] = [b[0] - a[0], b[1] - a[1]];
+        } else {
+            // A corner crossing behind the near plane has no well-defined
+            // screen-space velocity; fall back to the quad-center velocity for
+            // every corner so the interpolated field stays bounded and
+            // coherent for partially clipped quads.
+            return Ok([center_velocity; 4]);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_world_to_screen(
+    camera: &CameraV2,
+    world: [f64; 3],
+    frame_width: u32,
+    frame_height: u32,
+    id: &str,
+) -> Result<Option<[f64; 2]>, CompileError> {
+    let err = |message: String| CompileError::InvalidGeometry {
+        id: id.to_string(),
+        message,
+    };
+    let direction = [
+        camera.target[0] - camera.pos[0],
+        camera.target[1] - camera.pos[1],
+        camera.target[2] - camera.pos[2],
+    ];
+    let direction_len = dot3(direction, direction).sqrt();
+    if !direction_len.is_finite() || direction_len <= 1.0e-12 {
+        return Err(err("camera view direction is degenerate".to_string()));
+    }
+    let forward = [
+        direction[0] / direction_len,
+        direction[1] / direction_len,
+        direction[2] / direction_len,
+    ];
+    let right_raw = [
+        forward[1] * camera.up[2] - forward[2] * camera.up[1],
+        forward[2] * camera.up[0] - forward[0] * camera.up[2],
+        forward[0] * camera.up[1] - forward[1] * camera.up[0],
+    ];
+    let right_len = dot3(right_raw, right_raw).sqrt();
+    if !right_len.is_finite() || right_len <= 1.0e-12 {
+        return Err(err("camera right vector is degenerate".to_string()));
+    }
+    let right = [
+        right_raw[0] / right_len,
+        right_raw[1] / right_len,
+        right_raw[2] / right_len,
+    ];
+    let true_up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    ];
+    let relative = [
+        world[0] - camera.pos[0],
+        world[1] - camera.pos[1],
+        world[2] - camera.pos[2],
+    ];
+    let cam = [
+        dot3(relative, right),
+        dot3(relative, true_up),
+        dot3(relative, forward),
+    ];
+    if !cam[2].is_finite() || cam[2] <= camera.near {
+        return Ok(None);
+    }
+    let (sin_half, cos_half) = sin_cos_deg(camera.fov_deg * 0.5);
+    if sin_half.abs() <= 1.0e-12 {
+        return Err(err(format!(
+            "camera fov_deg {} is degenerate",
+            camera.fov_deg
+        )));
+    }
+    let focal = cos_half / sin_half;
+    let aspect = f64::from(frame_width.max(1)) / f64::from(frame_height.max(1));
+    let ndc_x = (cam[0] * focal / aspect) / cam[2];
+    let ndc_y = (cam[1] * focal) / cam[2];
+    let screen_x = (ndc_x * 0.5 + 0.5) * f64::from(frame_width);
+    let screen_y = (1.0 - (ndc_y * 0.5 + 0.5)) * f64::from(frame_height);
+    if !screen_x.is_finite() || !screen_y.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some([screen_x, screen_y]))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_draw_quad(
     ops: &mut Vec<OpV2>,
     meta: &ExpandedElement,
@@ -674,6 +989,8 @@ fn emit_draw_quad(
     world: crate::scene3d::Mat4,
     camera: &CameraV2,
     frame_height: u32,
+    defer_allowed: bool,
+    velocity: Option<[[f64; 2]; 4]>,
 ) -> Result<(), CompileError> {
     let dim = resolved.dim;
     let rx = if quad.center_dim[0] > 0.0 {
@@ -699,7 +1016,7 @@ fn emit_draw_quad(
         return Ok(());
     }
     let blend = map_blend(&resolved.id, meta.blend)?;
-    if let Some(deferred) = deferred_effects(meta) {
+    if let Some(deferred) = deferred_effects(meta, defer_allowed) {
         let local_width = local_max[0] - local_min[0];
         let local_height = local_max[1] - local_min[1];
         let screen_scale = deferred_screen_scale(
@@ -715,6 +1032,13 @@ fn emit_draw_quad(
             post_ops.push(scaled_deferred_post_op(effect, screen_scale, &resolved.id)?);
         }
         ops.push(OpV2::PushTarget);
+        if let Some(corners) = velocity
+            && corners
+                .iter()
+                .any(|corner| corner[0] != 0.0 || corner[1] != 0.0)
+        {
+            ops.push(OpV2::SetVelocity { corners });
+        }
         ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
             corners,
             texture: Some(quad.texture_id),
@@ -737,6 +1061,13 @@ fn emit_draw_quad(
         });
         return Ok(());
     }
+    if let Some(corners) = velocity
+        && corners
+            .iter()
+            .any(|corner| corner[0] != 0.0 || corner[1] != 0.0)
+    {
+        ops.push(OpV2::SetVelocity { corners });
+    }
     ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
         corners,
         texture: Some(quad.texture_id),
@@ -757,7 +1088,10 @@ fn is_deferred_effect(effect: &EffectSpec) -> bool {
     )
 }
 
-fn deferred_effects(meta: &ExpandedElement) -> Option<Vec<&EffectSpec>> {
+fn deferred_effects(meta: &ExpandedElement, defer_allowed: bool) -> Option<Vec<&EffectSpec>> {
+    if !defer_allowed {
+        return None;
+    }
     let mut deferred = Vec::new();
     for effect in &meta.effects {
         if matches!(effect, EffectSpec::MotionBlur { .. }) {
@@ -776,8 +1110,8 @@ fn deferred_effects(meta: &ExpandedElement) -> Option<Vec<&EffectSpec>> {
     }
 }
 
-fn baked_effects(meta: &ExpandedElement) -> Vec<EffectSpec> {
-    let defer = deferred_effects(meta).is_some();
+fn baked_effects(meta: &ExpandedElement, defer_allowed: bool) -> Vec<EffectSpec> {
+    let defer = deferred_effects(meta, defer_allowed).is_some();
     meta.effects
         .iter()
         .filter(|effect| !matches!(effect, EffectSpec::MotionBlur { .. }))
@@ -1697,6 +2031,358 @@ elements:
             op,
             OpV2::PushTarget | OpV2::PopTarget | OpV2::CompositeTarget { .. } | OpV2::PostOp(_)
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn velocity_shutter_emits_single_sample_velocity_buffer_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 3, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  shutter: {angle_deg: 180, phase_deg: -90, samples: 8}
+elements:
+  - id: mover
+    range: [0, 3]
+    is_3d: true
+    pos:
+      from: [16, 32]
+      to: [48, 32]
+      curve: linear
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, pool) = compile_frame_to_v2(&scene, 1)?;
+        let shutter = require_op(&program, "BeginShutter", |op| {
+            matches!(op, OpV2::BeginShutter { samples: 1, .. })
+        });
+        let velocity = require_op(&program, "SetVelocity", |op| {
+            matches!(op, OpV2::SetVelocity { .. })
+        });
+        let post = require_op(&program, "VelocityMotionBlur", |op| {
+            matches!(
+                op,
+                OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+                    shutter_angle_deg,
+                    phase_deg,
+                }) if (*shutter_angle_deg - 180.0).abs() < 1e-12
+                    && (*phase_deg + 90.0).abs() < 1e-12
+            )
+        });
+        assert!(shutter < velocity && velocity < post);
+        assert_eq!(
+            program
+                .ops
+                .iter()
+                .filter(|op| matches!(op, OpV2::EndShutterSample))
+                .count(),
+            1,
+            "velocity shutter must render exactly one sub-frame sample"
+        );
+        if let OpV2::SetVelocity { corners } = &program.ops[velocity] {
+            assert!(
+                corners[0][0] > 0.0,
+                "moving card must have +x screen velocity"
+            );
+            for corner in corners {
+                assert!(
+                    corner[1].abs() < 1e-9,
+                    "horizontal motion must have zero vertical velocity, got {corner:?}"
+                );
+            }
+        }
+        let rgba = execute_frame_v2(&program, &pool)?;
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn sample_shutter_mode_keeps_multi_sample_reference_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 3, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  shutter: {angle_deg: 360, phase_deg: -180, samples: 8, mode: samples}
+elements:
+  - id: mover
+    range: [0, 3]
+    is_3d: true
+    pos:
+      from: [16, 32]
+      to: [48, 32]
+      curve: linear
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, _pool) = compile_frame_to_v2(&scene, 1)?;
+        let samples = match &program.ops[0] {
+            OpV2::BeginShutter { samples, .. } => *samples,
+            other => panic!("expected begin_shutter, got {other:?}"),
+        };
+        assert!(
+            samples > 1,
+            "mode: samples must keep multi-sample accumulation"
+        );
+        assert!(
+            !program
+                .ops
+                .iter()
+                .any(|op| matches!(op, OpV2::PostOp(PostOpV2::VelocityMotionBlur { .. })))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn per_element_deferred_effects_run_once_per_frame_under_multisample_shutter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 3, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  shutter: {angle_deg: 360, phase_deg: -180, samples: 8, mode: samples}
+elements:
+  - id: mover
+    range: [0, 3]
+    is_3d: true
+    pos:
+      from: [16, 32]
+      to: [48, 32]
+      curve: linear
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: "#ffffff"
+    effects:
+      - type: glow
+        threshold: 0.5
+        softness: 0.2
+        radius: 3.0
+        intensity: 0.8
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, pool) = compile_frame_to_v2(&scene, 1)?;
+        let glow_count = program
+            .ops
+            .iter()
+            .filter(|op| matches!(op, OpV2::PostOp(PostOpV2::Glow { .. })))
+            .count();
+        assert_eq!(
+            glow_count, 0,
+            "per-element glow is baked once into the cached source texture, not re-emitted per shutter sample"
+        );
+        assert_eq!(
+            program
+                .ops
+                .iter()
+                .filter(|op| matches!(op, OpV2::PushTarget))
+                .count(),
+            0,
+            "multi-sample shutter must not re-run the per-element target stack per sample"
+        );
+        let samples = match &program.ops[0] {
+            OpV2::BeginShutter { samples, .. } => *samples,
+            other => panic!("expected begin_shutter, got {other:?}"),
+        };
+        assert!(samples > 1);
+        assert_eq!(
+            program
+                .ops
+                .iter()
+                .filter(|op| matches!(op, OpV2::DrawQuad3D(_)))
+                .count(),
+            samples as usize,
+            "one plain quad draw per shutter sample"
+        );
+        // The baked effect must still be applied to the element texture.
+        let scene_no_glow = compile_scene(&yaml.replace(
+            "    effects:\n      - type: glow\n        threshold: 0.5\n        softness: 0.2\n        radius: 3.0\n        intensity: 0.8\n",
+            "",
+        ))?;
+        let (plain_program, plain_pool) = compile_frame_to_v2(&scene_no_glow, 1)?;
+        let with_glow = execute_frame_v2(&program, &pool)?;
+        let without_glow = execute_frame_v2(&plain_program, &plain_pool)?;
+        assert_ne!(with_glow, without_glow, "baked glow must affect pixels");
+        Ok(())
+    }
+
+    #[test]
+    fn autofocus_target_emits_exact_world_center_focus_distance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 3, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  lens: {focal_length_mm: 35.0, sensor_width_mm: 36.0, f_stop: 2.8, focus_mode: autofocus_target, focus_target_id: hero, max_coc_px: 6.0}
+elements:
+  - id: hero
+    range: [0, 3]
+    is_3d: true
+    pos:
+      from: [20, 32]
+      to: [44, 32]
+      curve: linear
+    anchor: [8, 8]
+    dim: [16, 16]
+    z: 40
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, _pool) = compile_frame_to_v2(&scene, 1)?;
+        let focus = program
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                OpV2::PostOp(PostOpV2::Dof { focus_distance, .. }) => *focus_distance,
+                _ => None,
+            })
+            .ok_or("expected a dof post op")?;
+        // z = +40 moves the card toward the camera at z = 100 -> camera-space depth 60.
+        assert!(
+            (focus - 60.0).abs() < 1e-9,
+            "expected focus distance 60.0, got {focus}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn autofocus_target_fails_loudly_for_missing_or_behind_camera_targets() {
+        let missing = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 1, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  lens: {focal_length_mm: 35.0, sensor_width_mm: 36.0, f_stop: 2.8, focus_mode: autofocus_target, focus_target_id: nope, max_coc_px: 6.0}
+elements:
+  - id: hero
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(missing);
+        let result = scene.and_then(|scene| compile_frame_to_v2(&scene, 0).map(|_| ()));
+        assert!(result.is_err(), "missing autofocus target must fail loudly");
+
+        let behind = missing
+            .replace("focus_target_id: nope", "focus_target_id: hero")
+            .replace(
+                "pos: [32, 32]",
+                "pos: [32, 32]
+    z: 200",
+            );
+        let scene = compile_scene(&behind);
+        let result = scene.and_then(|scene| compile_frame_to_v2(&scene, 0).map(|_| ()));
+        assert!(
+            result.is_err(),
+            "behind-camera autofocus target must fail loudly"
+        );
+    }
+
+    #[test]
+    fn autofocus_target_keeps_moving_card_sharp_while_static_card_blurs_monotonically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 4, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  lens: {focal_length_mm: 35.0, sensor_width_mm: 36.0, f_stop: 1.4, focus_mode: autofocus_target, focus_target_id: hero, max_coc_px: 10.0}
+elements:
+  - id: hero
+    range: [0, 4]
+    is_3d: true
+    pos:
+      from: [26, 32]
+      to: [48, 32]
+      curve: linear
+    anchor: [8, 8]
+    dim: [16, 16]
+    z:
+      from: 20
+      to: -20
+      curve: linear
+    fill: "#ffffff"
+  - id: static_card
+    range: [0, 4]
+    is_3d: true
+    pos: [6, 60]
+    anchor: [2, 2]
+    dim: [4, 4]
+    z: 20
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(yaml)?;
+        let mut hero_edge = Vec::new();
+        let mut static_spread = Vec::new();
+        for frame in 0..4_u64 {
+            let (program, pool) = compile_frame_to_v2(&scene, frame)?;
+            let rgba = execute_frame_v2(&program, &pool)?;
+            // Hero is razor sharp: in-focus pixels keep full saturated white.
+            let mut hero_white = 0_usize;
+            for y in 0..45 {
+                for x in 16..64 {
+                    if rgba[(y * 64 + x) * 4] == 255 {
+                        hero_white += 1;
+                    }
+                }
+            }
+            hero_edge.push(hero_white);
+            // Stationary card at fixed depth 80 starts in focus and defocuses
+            // as autofocus tracks the hero from depth 80 to 120.
+            let mut peak = 0_u8;
+            for y in 46..58 {
+                for x in 8..22 {
+                    peak = peak.max(rgba[(y * 64 + x) * 4]);
+                }
+            }
+            static_spread.push(peak);
+        }
+        assert!(
+            hero_edge.iter().all(|white| *white >= 25),
+            "autofocus_target hero must stay razor sharp on every frame: saturated pixels={hero_edge:?}"
+        );
+        assert_eq!(static_spread[0], 255, "stationary card starts in focus");
+        assert!(
+            static_spread[1] < static_spread[0]
+                && static_spread[2] <= static_spread[1]
+                && static_spread[3] <= static_spread[2],
+            "stationary card must lose peak sharpness as focus diverges: {static_spread:?}"
+        );
         Ok(())
     }
 }

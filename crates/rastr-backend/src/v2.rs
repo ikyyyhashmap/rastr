@@ -16,7 +16,7 @@
 use crate::BackendError;
 use rastr_ir::post::{
     HdrBuffer, apply_bloom_hdr, apply_display_post_op, apply_dof_hdr, apply_exposure,
-    display_rgba_to_hdr, tonemap_hdr_to_srgb,
+    apply_velocity_motion_blur_hdr, display_rgba_to_hdr, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
     BlendMode, CameraV2, DrawQuad3DV2, MAX_TARGET_DEPTH, MaskMode, MatteMode, OpV2, PixelFormat,
@@ -80,6 +80,7 @@ fn execute_frame_v2_inner(
     let mut camera: Option<CameraFrame> = None;
     let mut accum: Option<Accum> = None;
     let mut texture_opaque: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut pending_velocity: Option<[[f64; 2]; 4]> = None;
 
     for (op_index, op) in program.ops.iter().enumerate() {
         match op {
@@ -87,6 +88,7 @@ fn execute_frame_v2_inner(
                 for pixel in canvas.framebuffer.chunks_exact_mut(4) {
                     pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
+                canvas.velocity.fill([0.0; 2]);
             }
             OpV2::FillSpan { offset, count, rgb } => {
                 let start = offset
@@ -171,6 +173,9 @@ fn execute_frame_v2_inner(
             OpV2::SetCamera(cam) => {
                 camera = Some(CameraFrame::from_camera(cam, width, height)?);
             }
+            OpV2::SetVelocity { corners } => {
+                pending_velocity = Some(*corners);
+            }
             OpV2::DrawQuad3D(quad) => {
                 let Some(active_camera) = camera.as_ref() else {
                     return Err(BackendError::MissingCamera { op_index });
@@ -189,6 +194,7 @@ fn execute_frame_v2_inner(
                     && quad.blend == BlendMode::SrcOver
                     && quad.mask.is_none()
                     && texture_is_opaque;
+                let velocity = pending_velocity.take();
                 draw_quad(
                     op_index,
                     active_camera,
@@ -197,10 +203,37 @@ fn execute_frame_v2_inner(
                     mask,
                     opaque,
                     op_index,
+                    velocity,
                     &mut canvas,
                 )?;
             }
             OpV2::PostOp(post) => match post {
+                PostOpV2::VelocityMotionBlur {
+                    shutter_angle_deg,
+                    phase_deg,
+                } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "velocity_motion_blur requires an active shutter accumulation"
+                                .to_string(),
+                        });
+                    };
+                    if state.count == 0 {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "velocity_motion_blur requires at least one shutter sample"
+                                .to_string(),
+                        });
+                    }
+                    apply_velocity_motion_blur_hdr(
+                        &mut state.hdr,
+                        &state.velocity,
+                        *shutter_angle_deg,
+                        *phase_deg,
+                    )
+                    .map_err(|message| BackendError::V2State { op_index, message })?;
+                }
                 PostOpV2::Dof {
                     focal_length_mm,
                     sensor_width_mm,
@@ -322,6 +355,7 @@ fn execute_frame_v2_inner(
                     hdr: HdrBuffer::new(width, height),
                     depth_sum: vec![0.0; pixels],
                     depth_weight: vec![0.0; pixels],
+                    velocity: vec![[0.0; 2]; pixels],
                 });
             }
             OpV2::EndShutterSample => {
@@ -363,6 +397,8 @@ fn execute_frame_v2_inner(
                     } else {
                         f64::INFINITY
                     };
+                    state.velocity[index][0] += canvas.velocity[index][0] * weight;
+                    state.velocity[index][1] += canvas.velocity[index][1] * weight;
                 }
                 state.count += 1;
                 canvas.clear_transparent();
@@ -466,12 +502,14 @@ struct Accum {
     hdr: HdrBuffer,
     depth_sum: Vec<f64>,
     depth_weight: Vec<f64>,
+    velocity: Vec<[f64; 2]>,
 }
 
 struct Canvas {
     framebuffer: Vec<u8>,
     z_buffer: Vec<f64>,
     depth_out: Vec<f64>,
+    velocity: Vec<[f64; 2]>,
     order_out: Vec<usize>,
     width: usize,
     height: usize,
@@ -483,6 +521,7 @@ impl Canvas {
             framebuffer: vec![0_u8; total_bytes],
             z_buffer: vec![f64::INFINITY; pixels],
             depth_out: vec![f64::INFINITY; pixels],
+            velocity: vec![[0.0; 2]; pixels],
             order_out: vec![0; pixels],
             width,
             height,
@@ -497,6 +536,7 @@ impl Canvas {
     fn reset_depth(&mut self) {
         self.z_buffer.fill(f64::INFINITY);
         self.depth_out.fill(f64::INFINITY);
+        self.velocity.fill([0.0; 2]);
         self.order_out.fill(0);
     }
 }
@@ -632,6 +672,7 @@ impl CameraFrame {
     pub(crate) fn gpu_triangles(
         &self,
         corners: [[f64; 3]; 4],
+        velocity: Option<[[f64; 2]; 4]>,
         op_index: usize,
     ) -> Result<Vec<[GpuVertex; 3]>, BackendError> {
         let mut polygon: Vec<QuadVertex> = corners
@@ -640,6 +681,7 @@ impl CameraFrame {
             .map(|(index, &corner)| QuadVertex {
                 cam: self.to_camera(corner),
                 uv: QUAD_UVS[index],
+                vel: velocity.map_or([0.0; 2], |corners| corners[index]),
             })
             .collect();
         polygon = clip_polygon(&polygon, self.near, true);
@@ -679,6 +721,7 @@ impl CameraFrame {
                     w as f32,
                 ],
                 uv: [vertex.uv[0] as f32, vertex.uv[1] as f32],
+                velocity: [vertex.vel[0] as f32, vertex.vel[1] as f32],
             });
         }
         let mut triangles = Vec::with_capacity(vertices.len() - 2);
@@ -720,12 +763,15 @@ pub(crate) struct GpuVertex {
     pub clip: [f32; 4],
     #[allow(missing_docs)]
     pub uv: [f32; 2],
+    #[allow(missing_docs)]
+    pub velocity: [f32; 2],
 }
 
 #[derive(Clone, Copy)]
 struct QuadVertex {
     cam: [f64; 3],
     uv: [f64; 2],
+    vel: [f64; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -733,6 +779,7 @@ struct ScreenVertex {
     pos: [f64; 2],
     inv_z: f64,
     uv: [f64; 2],
+    vel: [f64; 2],
 }
 
 struct QuadDraw<'a> {
@@ -750,6 +797,7 @@ fn draw_quad(
     mask: Option<&TextureV2>,
     opaque: bool,
     order: usize,
+    velocity: Option<[[f64; 2]; 4]>,
     canvas: &mut Canvas,
 ) -> Result<(), BackendError> {
     let mut polygon: Vec<QuadVertex> = quad
@@ -759,6 +807,7 @@ fn draw_quad(
         .map(|(index, &corner)| QuadVertex {
             cam: camera.to_camera(corner),
             uv: QUAD_UVS[index],
+            vel: velocity.map_or([0.0; 2], |corners| corners[index]),
         })
         .collect();
     polygon = clip_polygon(&polygon, camera.near, true);
@@ -782,6 +831,7 @@ fn draw_quad(
             pos,
             inv_z: 1.0 / z,
             uv: vertex.uv,
+            vel: vertex.vel,
         });
     }
     let draw = QuadDraw {
@@ -847,6 +897,10 @@ fn interpolate_vertex(a: QuadVertex, b: QuadVertex, t: f64) -> QuadVertex {
             a.uv[0] + (b.uv[0] - a.uv[0]) * t,
             a.uv[1] + (b.uv[1] - a.uv[1]) * t,
         ],
+        vel: [
+            a.vel[0] + (b.vel[0] - a.vel[0]) * t,
+            a.vel[1] + (b.vel[1] - a.vel[1]) * t,
+        ],
     }
 }
 
@@ -906,6 +960,10 @@ fn rasterize_triangle(
                 (w0 * a.inv_z * a.uv[0] + w1 * b.inv_z * b.uv[0] + w2 * c.inv_z * c.uv[0]) / denom;
             let v =
                 (w0 * a.inv_z * a.uv[1] + w1 * b.inv_z * b.uv[1] + w2 * c.inv_z * c.uv[1]) / denom;
+            let vel = [
+                w0 * a.vel[0] + w1 * b.vel[0] + w2 * c.vel[0],
+                w0 * a.vel[1] + w1 * b.vel[1] + w2 * c.vel[1],
+            ];
             let index = y * canvas.width + x;
             let Some(existing_depth) = canvas.z_buffer.get(index).copied() else {
                 continue;
@@ -919,6 +977,9 @@ fn rasterize_triangle(
                 continue;
             }
             let base = index * 4;
+            if let Some(slot) = canvas.velocity.get_mut(index) {
+                *slot = vel;
+            }
             if opaque {
                 if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {
                     slot.copy_from_slice(&[
@@ -1031,10 +1092,11 @@ fn composite_target_canvas(
     matte: MatteMode,
 ) {
     let opacity_f = f64::from(opacity) / 255.0;
-    for (dst_pixel, src_pixel) in dst_canvas
+    for (index, (dst_pixel, src_pixel)) in dst_canvas
         .framebuffer
         .chunks_exact_mut(4)
         .zip(src_canvas.framebuffer.chunks_exact(4))
+        .enumerate()
     {
         let src_a = f64::from(src_pixel[3]) / 255.0;
         let src_straight = [
@@ -1097,6 +1159,12 @@ fn composite_target_canvas(
             to_u8(out_b),
             to_u8(out_a.clamp(0.0, 1.0)),
         ]);
+        let dst_vel = dst_canvas.velocity[index];
+        let src_vel = src_canvas.velocity[index];
+        dst_canvas.velocity[index] = [
+            dst_vel[0] * (1.0 - src_eff_a) + src_vel[0] * src_eff_a,
+            dst_vel[1] * (1.0 - src_eff_a) + src_vel[1] * src_eff_a,
+        ];
     }
 }
 

@@ -57,6 +57,8 @@ pub const OPCODE_V2_POST_OP: u8 = 0x0A;
 pub const OPCODE_V2_BEGIN_SHUTTER: u8 = 0x0B;
 /// Opcode tag for [`OpV2::EndShutterSample`].
 pub const OPCODE_V2_END_SHUTTER_SAMPLE: u8 = 0x0C;
+/// Opcode tag for [`OpV2::SetVelocity`].
+pub const OPCODE_V2_SET_VELOCITY: u8 = 0x0D;
 
 const MIN_OP_LEN: usize = 1;
 
@@ -581,6 +583,16 @@ pub enum PostOpV2 {
         /// Difference threshold `0..=1`.
         threshold: f64,
     },
+    /// Single-pass velocity-buffer motion blur on the linear-HDR accumulation
+    /// buffer. The local per-pixel velocity (pixels per frame) is scaled by
+    /// `shutter_angle_deg / 360.0` and gathered symmetrically around the
+    /// shutter interval center offset by `phase_deg`.
+    VelocityMotionBlur {
+        /// Shutter open angle in degrees, within `(0, 360]`.
+        shutter_angle_deg: f64,
+        /// Shutter phase offset in degrees relative to frame center.
+        phase_deg: f64,
+    },
     /// Linear-HDR depth of field gather on the shutter accumulation buffer.
     Dof {
         /// Focal length in millimetres.
@@ -688,6 +700,14 @@ pub enum OpV2 {
     },
     /// Establishes the camera used by subsequent 3D draw instructions.
     SetCamera(CameraV2),
+    /// Attaches per-corner screen-space velocity in pixels per frame to the
+    /// immediately following `DrawQuad3D`, which writes it into the velocity
+    /// buffer used by [`PostOpV2::VelocityMotionBlur`].
+    SetVelocity {
+        /// Screen-space velocity `(dx, dy)` in pixels per frame for
+        /// `TL, TR, BR, BL` corners in the same order as `DrawQuad3D`.
+        corners: [[f64; 2]; 4],
+    },
     /// Rasterizes a textured or solid quad with depth test and blending.
     DrawQuad3D(DrawQuad3DV2),
     /// Composites another render target onto the active canvas.
@@ -774,6 +794,25 @@ impl ProgramV2 {
                 }
                 OpV2::SetCamera(camera) => {
                     camera.validate()?;
+                }
+                OpV2::SetVelocity { corners } => {
+                    for (corner_index, corner) in corners.iter().enumerate() {
+                        if corner.iter().any(|value| !value.is_finite()) {
+                            return Err(IrError::InvalidOpV2 {
+                                op_index,
+                                message: format!(
+                                    "set_velocity corner {corner_index} has a non-finite component"
+                                ),
+                            });
+                        }
+                    }
+                    if !matches!(self.ops.get(op_index + 1), Some(OpV2::DrawQuad3D(_))) {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: "set_velocity must be immediately followed by draw_quad3d"
+                                .to_string(),
+                        });
+                    }
                 }
                 OpV2::DrawQuad3D(quad) => {
                     validate_quad(op_index, quad)?;
@@ -1052,6 +1091,23 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
             radius,
             threshold,
         } => vec![*amount, *radius, *threshold],
+        PostOpV2::VelocityMotionBlur {
+            shutter_angle_deg,
+            phase_deg,
+        } => {
+            if !shutter_angle_deg.is_finite()
+                || *shutter_angle_deg <= 0.0
+                || *shutter_angle_deg > 360.0
+            {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "velocity_motion_blur shutter_angle_deg must be finite and within (0, 360], found {shutter_angle_deg}"
+                    ),
+                });
+            }
+            vec![*shutter_angle_deg, *phase_deg]
+        }
         PostOpV2::Dof {
             focal_length_mm,
             sensor_width_mm,
@@ -1207,6 +1263,14 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
             out.push(10);
             out.push(mode.to_u8());
         }
+        PostOpV2::VelocityMotionBlur {
+            shutter_angle_deg,
+            phase_deg,
+        } => {
+            out.push(11);
+            write_f64(out, *shutter_angle_deg);
+            write_f64(out, *phase_deg);
+        }
     }
 }
 
@@ -1328,6 +1392,10 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
             })?;
             Ok(PostOpV2::ToneMap { mode })
         }
+        11 => Ok(PostOpV2::VelocityMotionBlur {
+            shutter_angle_deg: read_f(cursor, "velocity_motion_blur shutter_angle_deg")?,
+            phase_deg: read_f(cursor, "velocity_motion_blur phase_deg")?,
+        }),
         other => Err(IrError::InvalidOpV2 {
             op_index,
             message: format!("unknown post_op tag {other}"),
@@ -1921,6 +1989,13 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
                 write_f64(&mut out, camera.near);
                 write_f64(&mut out, camera.far);
             }
+            OpV2::SetVelocity { corners } => {
+                out.push(OPCODE_V2_SET_VELOCITY);
+                for corner in corners {
+                    write_f64(&mut out, corner[0]);
+                    write_f64(&mut out, corner[1]);
+                }
+            }
             OpV2::DrawQuad3D(quad) => {
                 out.push(OPCODE_V2_DRAW_QUAD3D);
                 for corner in quad.corners {
@@ -2101,6 +2176,14 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
                     near,
                     far,
                 })
+            }
+            OPCODE_V2_SET_VELOCITY => {
+                let mut corners = [[0.0_f64; 2]; 4];
+                for corner in &mut corners {
+                    corner[0] = cursor.read_f64("set_velocity corner.x")?;
+                    corner[1] = cursor.read_f64("set_velocity corner.y")?;
+                }
+                OpV2::SetVelocity { corners }
             }
             OPCODE_V2_DRAW_QUAD3D => {
                 let mut corners = [[0.0_f64; 3]; 4];
@@ -2300,6 +2383,19 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     camera.far
                 ));
             }
+            OpV2::SetVelocity { corners } => {
+                out.push_str(&format!(
+                    "set_velocity {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                    corners[0][0],
+                    corners[0][1],
+                    corners[1][0],
+                    corners[1][1],
+                    corners[2][0],
+                    corners[2][1],
+                    corners[3][0],
+                    corners[3][1]
+                ));
+            }
             OpV2::DrawQuad3D(quad) => {
                 let texture = match quad.texture {
                     Some(id) => id.to_string(),
@@ -2408,6 +2504,10 @@ fn format_post_op(post_op: &PostOpV2) -> String {
             radius,
             threshold,
         } => format!("postop unsharp_mask {amount:?} {radius:?} {threshold:?}"),
+        PostOpV2::VelocityMotionBlur {
+            shutter_angle_deg,
+            phase_deg,
+        } => format!("postop velocity_motion_blur {shutter_angle_deg:?} {phase_deg:?}"),
         PostOpV2::Dof {
             focal_length_mm,
             sensor_width_mm,
@@ -2743,6 +2843,15 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 far: values[11],
             }))
         }
+        "set_velocity" => {
+            expect_token_count(tokens, 9, line, "set_velocity <8 f64 screen velocities>")?;
+            let mut corners = [[0.0_f64; 2]; 4];
+            for (index, corner) in corners.iter_mut().enumerate() {
+                corner[0] = parse_f64(tokens[1 + index * 2], line, "set_velocity x")?;
+                corner[1] = parse_f64(tokens[2 + index * 2], line, "set_velocity y")?;
+            }
+            Ok(OpV2::SetVelocity { corners })
+        }
         "draw_quad3d" => {
             expect_token_count(
                 tokens,
@@ -2945,6 +3054,18 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
                 amount: parse_f64(tokens[2], line, "unsharp_mask amount")?,
                 radius: parse_f64(tokens[3], line, "unsharp_mask radius")?,
                 threshold: parse_f64(tokens[4], line, "unsharp_mask threshold")?,
+            })
+        }
+        "velocity_motion_blur" => {
+            expect_token_count(
+                tokens,
+                4,
+                line,
+                "postop velocity_motion_blur <shutter_angle_deg> <phase_deg>",
+            )?;
+            Ok(PostOpV2::VelocityMotionBlur {
+                shutter_angle_deg: parse_f64(tokens[2], line, "velocity_motion_blur angle")?,
+                phase_deg: parse_f64(tokens[3], line, "velocity_motion_blur phase")?,
             })
         }
         "dof" => {
@@ -3594,6 +3715,9 @@ mod tests {
                     background: [12, 34, 56],
                 },
                 OpV2::SetCamera(camera()),
+                OpV2::SetVelocity {
+                    corners: [[3.0, 0.0], [3.0, 0.0], [3.0, 0.0], [3.0, 0.0]],
+                },
                 OpV2::DrawQuad3D(DrawQuad3DV2 {
                     corners: [
                         [-1.0, 1.0, 0.0],
@@ -3610,6 +3734,10 @@ mod tests {
                     depth_test: false,
                 }),
                 OpV2::EndShutterSample,
+                OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+                    shutter_angle_deg: 180.0,
+                    phase_deg: -90.0,
+                }),
                 OpV2::PostOp(PostOpV2::Dof {
                     focal_length_mm: 35.0,
                     sensor_width_mm: 36.0,
@@ -3755,6 +3883,65 @@ mod tests {
         assert!(active_source.validate().is_err());
 
         assert!(sample_program().validate().is_ok());
+    }
+
+    #[test]
+    fn set_velocity_validation_requires_immediate_draw_and_finite_values() {
+        let header = header(4, 4);
+        let missing_draw = ProgramV2 {
+            header,
+            ops: vec![
+                OpV2::SetCamera(camera()),
+                OpV2::SetVelocity {
+                    corners: [[1.0, 0.0]; 4],
+                },
+                OpV2::PushTarget,
+                OpV2::PopTarget,
+            ],
+        };
+        assert!(matches!(
+            missing_draw.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
+        ));
+        let non_finite = ProgramV2 {
+            header,
+            ops: vec![
+                OpV2::SetCamera(camera()),
+                OpV2::SetVelocity {
+                    corners: [[f64::NAN, 0.0]; 4],
+                },
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-1.0, 1.0, 0.0],
+                        [1.0, 1.0, 0.0],
+                        [1.0, -1.0, 0.0],
+                        [-1.0, -1.0, 0.0],
+                    ],
+                    texture: None,
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+            ],
+        };
+        assert!(matches!(
+            non_finite.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
+        ));
+        let bad_angle = ProgramV2 {
+            header,
+            ops: vec![OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+                shutter_angle_deg: 0.0,
+                phase_deg: 0.0,
+            })],
+        };
+        assert!(matches!(
+            bad_angle.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
     }
 
     #[test]

@@ -793,7 +793,8 @@ pub fn apply_display_post_op(
             radius,
             threshold,
         } => apply_unsharp_mask(pixels, width, height, *amount, *radius, *threshold),
-        PostOpV2::Dof { .. }
+        PostOpV2::VelocityMotionBlur { .. }
+        | PostOpV2::Dof { .. }
         | PostOpV2::Bloom { .. }
         | PostOpV2::Exposure { .. }
         | PostOpV2::ToneMap { .. } => {
@@ -815,6 +816,7 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::HueSaturation { .. } => "hue_saturation",
         PostOpV2::Sharpen { .. } => "sharpen",
         PostOpV2::UnsharpMask { .. } => "unsharp_mask",
+        PostOpV2::VelocityMotionBlur { .. } => "velocity_motion_blur",
         PostOpV2::Dof { .. } => "dof",
         PostOpV2::Bloom { .. } => "bloom",
         PostOpV2::Exposure { .. } => "exposure",
@@ -1011,23 +1013,55 @@ pub fn apply_dof_hdr(
     if !any_blur {
         return Ok(());
     }
+    // Foreground-bleed reach: every pixel gathers within a search radius that
+    // covers the largest CoC anywhere within `max_coc_px`, so nearer
+    // out-of-focus silhouettes can bleed softly over sharper background
+    // without hard cutouts. Implemented as an exact separable max filter (two
+    // passes) mirrored by the GPU DOF prepass.
+    let half = (max_coc_px.ceil().max(0.0) as usize).min(width.max(height));
+    let mut reach_h = vec![0.0_f64; expected];
+    for y in 0..height {
+        for x in 0..width {
+            let mut best = 0.0_f64;
+            let x0 = x.saturating_sub(half);
+            let x1 = (x + half).min(width - 1);
+            for sx in x0..=x1 {
+                best = best.max(coc[y * width + sx]);
+            }
+            reach_h[y * width + x] = best;
+        }
+    }
+    let mut reach = vec![0.0_f64; expected];
+    for y in 0..height {
+        let y0 = y.saturating_sub(half);
+        let y1 = (y + half).min(height - 1);
+        for x in 0..width {
+            let mut best = 0.0_f64;
+            for sy in y0..=y1 {
+                best = best.max(reach_h[sy * width + x]);
+            }
+            reach[y * width + x] = best;
+        }
+    }
     let source = buffer.rgba.clone();
     let mut output = source.clone();
     for y in 0..height {
         for x in 0..width {
             let index = y * width + x;
             let center_radius = coc[index];
-            if center_radius < 0.5 {
+            let gather_radius = center_radius.max(reach[index]);
+            if gather_radius < 0.5 {
                 continue;
             }
-            let taps: usize = if center_radius < 2.0 {
+            let taps: usize = if gather_radius < 2.0 {
                 8
-            } else if center_radius < 6.0 {
+            } else if gather_radius < 6.0 {
                 16
             } else {
                 32
             };
             let center_depth = buffer.depth[index];
+            let center_sharp = center_radius < 0.5;
             let mut acc = [0.0_f64; 4];
             let mut weight_sum = 0.0;
             for channel in 0..4 {
@@ -1036,22 +1070,36 @@ pub fn apply_dof_hdr(
             weight_sum += 1.0;
             for k in 0..taps {
                 let fraction = (k as f64 + 0.5) / taps as f64;
-                let radius = center_radius * sqrt_f64(fraction);
+                let tap_radius = gather_radius * sqrt_f64(fraction);
                 let (sin_t, cos_t) = sin_cos_rad(k as f64 * GOLDEN_ANGLE);
-                let sx = x as f64 + radius * cos_t;
-                let sy = y as f64 + radius * sin_t;
+                let sx = x as f64 + tap_radius * cos_t;
+                let sy = y as f64 + tap_radius * sin_t;
                 let neighbor_x = sx.floor().clamp(0.0, (width - 1) as f64) as usize;
                 let neighbor_y = sy.floor().clamp(0.0, (height - 1) as f64) as usize;
                 let neighbor_index = neighbor_y * width + neighbor_x;
                 let neighbor_radius = coc[neighbor_index];
                 let neighbor_depth = buffer.depth[neighbor_index];
-                let weight = if neighbor_depth.is_finite()
-                    && center_depth.is_finite()
-                    && neighbor_depth > center_depth + 1.0e-3
-                {
-                    (neighbor_radius / radius.max(1.0e-6)).clamp(0.0, 1.0)
+                let depth_rel = relative_depth(neighbor_depth, center_depth);
+                let weight = if center_sharp {
+                    // A sharp center only accepts spill from strictly nearer
+                    // out-of-focus foreground whose own CoC disk reaches it.
+                    if depth_rel < 0 && neighbor_radius > 0.0 {
+                        (1.0 - tap_radius / neighbor_radius.max(1.0e-6)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else if depth_rel < 0 {
+                    // Nearby foreground bleeds softly over the blurred center.
+                    if neighbor_radius > 0.0 {
+                        (1.0 - tap_radius / neighbor_radius.max(1.0e-6)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else if depth_rel > 0 {
+                    // Farther background contributes only through its own CoC.
+                    (neighbor_radius / tap_radius.max(1.0e-6)).clamp(0.0, 1.0)
                 } else {
-                    (neighbor_radius / radius.max(1.0e-6)).clamp(0.05, 1.0)
+                    (neighbor_radius / tap_radius.max(1.0e-6)).clamp(0.05, 1.0)
                 };
                 if weight > 0.0 {
                     let sample = bilinear_rgba(&source, width, height, sx, sy);
@@ -1065,6 +1113,106 @@ pub fn apply_dof_hdr(
                 for channel in 0..4 {
                     output[index][channel] = acc[channel] / weight_sum;
                 }
+            }
+        }
+    }
+    buffer.rgba = output;
+    Ok(())
+}
+
+fn relative_depth(neighbor: f64, center: f64) -> i8 {
+    if neighbor.is_finite() && center.is_finite() {
+        if neighbor > center + 1.0e-3 {
+            1
+        } else if neighbor < center - 1.0e-3 {
+            -1
+        } else {
+            0
+        }
+    } else if neighbor.is_infinite() && center.is_finite() {
+        1
+    } else if neighbor.is_finite() && center.is_infinite() {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Applies single-pass velocity-buffer motion blur to a linear-HDR buffer.
+///
+/// `velocity` stores per-pixel screen-space velocity in pixels per frame. The
+/// blur vector is the velocity scaled by `shutter_angle_deg / 360.0`, sampled
+/// over the shutter interval `[phase_deg, phase_deg + shutter_angle_deg]`
+/// relative to frame center. A zero-velocity frame is returned bit-identically.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_velocity_motion_blur_hdr(
+    buffer: &mut HdrBuffer,
+    velocity: &[[f64; 2]],
+    shutter_angle_deg: f64,
+    phase_deg: f64,
+) -> Result<(), String> {
+    if !shutter_angle_deg.is_finite() || shutter_angle_deg <= 0.0 || shutter_angle_deg > 360.0 {
+        return Err(format!(
+            "velocity_motion_blur shutter_angle_deg must be finite and within (0, 360], found {shutter_angle_deg}"
+        ));
+    }
+    if !phase_deg.is_finite() {
+        return Err(format!(
+            "velocity_motion_blur phase_deg must be finite, found {phase_deg}"
+        ));
+    }
+    let width = buffer.width;
+    let height = buffer.height;
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| "motion blur buffer dimensions overflow".to_string())?;
+    if buffer.rgba.len() != expected {
+        return Err("motion blur buffer length does not match width*height".to_string());
+    }
+    if velocity.len() != expected {
+        return Err(format!(
+            "velocity buffer length {} does not match width*height {expected}",
+            velocity.len()
+        ));
+    }
+    let angle = shutter_angle_deg / 360.0;
+    let phase = phase_deg / 360.0;
+    let any_motion = velocity
+        .iter()
+        .any(|value| (value[0] * angle).abs() > 1.0e-6 || (value[1] * angle).abs() > 1.0e-6);
+    if !any_motion || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let source = buffer.rgba.clone();
+    let mut output = source.clone();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            let vx = velocity[index][0];
+            let vy = velocity[index][1];
+            let blur_len = ((vx * angle).powi(2) + (vy * angle).powi(2)).sqrt();
+            if blur_len <= 1.0e-6 {
+                continue;
+            }
+            let taps: usize = if blur_len < 2.0 {
+                8
+            } else if blur_len < 8.0 {
+                16
+            } else {
+                32
+            };
+            let mut acc = [0.0_f64; 4];
+            for k in 0..taps {
+                let s = phase + (k as f64 + 0.5) / taps as f64 * angle;
+                let sx = x as f64 + 0.5 - vx * s;
+                let sy = y as f64 + 0.5 - vy * s;
+                let sample = bilinear_rgba(&source, width, height, sx, sy);
+                for channel in 0..4 {
+                    acc[channel] += sample[channel];
+                }
+            }
+            for channel in 0..4 {
+                output[index][channel] = acc[channel] / taps as f64;
             }
         }
     }
@@ -1455,4 +1603,143 @@ pub fn tonemap_hdr_to_srgb(buffer: &HdrBuffer, mode: ToneMapMode) -> Vec<[f64; 3
         .iter()
         .map(|pixel| linear_rgb_to_srgb(tone_map_rgb(mode, [pixel[0], pixel[1], pixel[2]])))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_plane_scene() -> HdrBuffer {
+        let width = 64_usize;
+        let height = 16_usize;
+        let mut hdr = HdrBuffer::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let index = y * width + x;
+                if x < 32 {
+                    // Near, strongly out-of-focus foreground card.
+                    hdr.depth[index] = 500.0;
+                    hdr.rgba[index] = [1.0, 0.0, 0.0, 1.0];
+                } else {
+                    // Sharp background card exactly at the focus distance.
+                    hdr.depth[index] = 3000.0;
+                    hdr.rgba[index] = [0.0, 0.0, 1.0, 1.0];
+                }
+            }
+        }
+        hdr
+    }
+
+    #[test]
+    fn dof_foreground_bleed_softens_background_edge_without_hard_cutout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut hdr = two_plane_scene();
+        let before = hdr.clone();
+        // 85 mm f/1.4 at 3000 focus gives the foreground card a clamped 8 px
+        // CoC while the background plane sits exactly in focus.
+        apply_dof_hdr(&mut hdr, 85.0, 36.0, 1.4, 8.0, Some(3000.0))?;
+        let red = |x: usize| hdr.rgba[8 * 64 + x][0];
+        let blue = |x: usize| hdr.rgba[8 * 64 + x][2];
+        // Background pixel immediately next to the foreground silhouette
+        // receives foreground red bleed instead of a hard blue cutout.
+        assert!(
+            red(32) > 0.05,
+            "background pixel at the foreground edge must receive bleed, got red={}",
+            red(32)
+        );
+        assert!(
+            blue(32) < 0.999,
+            "background edge must soften toward foreground"
+        );
+        // Bleed falls off monotonically away from the silhouette.
+        let mut previous = red(32);
+        for x in 33..48 {
+            let current = red(x);
+            assert!(
+                current <= previous + 1.0e-9,
+                "bleed must fall off monotonically at x={x}: {current} > {previous}"
+            );
+            previous = current;
+        }
+        // Multiple intermediate columns produce a soft transition, never a
+        // single hard step.
+        let softened = (32..64)
+            .filter(|x| red(*x) > 0.01 && red(*x) < 0.99)
+            .count();
+        assert!(
+            softened >= 2,
+            "foreground bleed must soften multiple background columns, got {softened}"
+        );
+        // Far background and the focused interior stay untouched.
+        assert_eq!(red(63), 0.0);
+        assert_eq!(blue(63), 1.0);
+        for x in 0..20 {
+            assert_eq!(hdr.rgba[8 * 64 + x], before.rgba[8 * 64 + x]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dof_stationary_card_blurs_monotonically_as_focus_diverges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let width = 64_usize;
+        let height = 16_usize;
+        let mut peaks = Vec::new();
+        let mut spreads = Vec::new();
+        for focus in [80.0_f64, 93.333_333, 106.666_667, 120.0] {
+            let mut hdr = HdrBuffer::new(width, height);
+            // Uniform depth plane (card + background at the same depth) so the
+            // only variable is the divergence between focus and the card depth.
+            for y in 0..height {
+                for x in 0..width {
+                    let index = y * width + x;
+                    hdr.depth[index] = 80.0;
+                    hdr.rgba[index] = if (28..36).contains(&x) && (4..12).contains(&y) {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    };
+                }
+            }
+            apply_dof_hdr(&mut hdr, 35.0, 36.0, 1.4, 10.0, Some(focus))?;
+            let peak = hdr
+                .rgba
+                .iter()
+                .map(|pixel| pixel[0])
+                .fold(0.0_f64, f64::max);
+            let spread = hdr.rgba.iter().filter(|pixel| pixel[0] > 1.0e-6).count();
+            peaks.push(peak);
+            spreads.push(spread);
+        }
+        assert!(peaks[0] > 0.99, "focused card must stay sharp: {peaks:?}");
+        for pair in peaks.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "peak must decrease monotonically as focus diverges: {peaks:?}"
+            );
+        }
+        for pair in spreads.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "blur support must not shrink as focus diverges: {spreads:?}"
+            );
+        }
+        assert!(
+            spreads[3] > spreads[0],
+            "defocused card must spread beyond its sharp footprint: {spreads:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dof_focus_plane_is_bit_identical_when_no_pixel_blurs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut hdr = HdrBuffer::new(16, 16);
+        hdr.rgba.fill([0.25, 0.5, 0.75, 1.0]);
+        hdr.depth.fill(1000.0);
+        let before = hdr.clone();
+        apply_dof_hdr(&mut hdr, 35.0, 36.0, 5.6, 4.0, Some(1000.0))?;
+        assert_eq!(hdr, before);
+        Ok(())
+    }
 }

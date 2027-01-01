@@ -9,7 +9,7 @@ use rastr_backend::execute_frame;
 use rastr_compiler::layers3d::resolve_world_matrices;
 use rastr_compiler::{
     AnimScalar, CompileAssets, Curve, FocusMode, HdrBuffer, Mat4, NormalizedBloom, NormalizedLens,
-    NormalizedShutter, Transform2D, apply_bloom_hdr, apply_dof_hdr, bake_simulations,
+    NormalizedShutter, ShutterMode, Transform2D, apply_bloom_hdr, apply_dof_hdr, bake_simulations,
     compile_scene, compile_scene_at_times, compile_scene_to_frames, evaluate_scene_hierarchy,
     evaluate_scene_simulated, expand, shutter_sample_times, thin_lens_coc_mm, thin_lens_coc_px,
     video_source_frame,
@@ -1055,16 +1055,19 @@ fn shutter_blur_monotonicity_samples_1_4_8() -> TestResult {
         angle_deg: 360.0,
         phase_deg: -180.0,
         samples: 1,
+        mode: ShutterMode::Samples,
     };
     let shutter_4 = NormalizedShutter {
         angle_deg: 360.0,
         phase_deg: -180.0,
         samples: 4,
+        mode: ShutterMode::Samples,
     };
     let shutter_8 = NormalizedShutter {
         angle_deg: 360.0,
         phase_deg: -180.0,
         samples: 8,
+        mode: ShutterMode::Samples,
     };
     let mut times_text = String::new();
     let cases: [(&NormalizedShutter, &[f64]); 3] = [

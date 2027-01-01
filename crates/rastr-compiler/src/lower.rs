@@ -1747,6 +1747,83 @@ pub fn shutter_adaptive_sample_count(
     adaptive_shutter_samples_for_frame(scene, expanded, baked, time, width, height, shutter)
 }
 
+/// Resolves `lens.focus_mode: autofocus_target` to the camera-forward depth of
+/// the named element's world-space center at `time`.
+///
+/// Fails loudly when the target id does not exist in the expanded scene, has
+/// no evaluated state/world matrix, or resolves at or behind the camera plane.
+pub(crate) fn resolve_autofocus_target_focus(
+    scene: &NormalizedScene,
+    expanded: &[ExpandedElement],
+    simulated: &[crate::eval::SimulatedElement],
+    worlds: &BTreeMap<String, crate::scene3d::Mat4>,
+    time: f64,
+    target_id: &str,
+) -> Result<f64, CompileError> {
+    let err = |message: String| CompileError::InvalidGeometry {
+        id: "<camera3d.lens>".to_string(),
+        message,
+    };
+    if !expanded.iter().any(|element| element.id == target_id) {
+        return Err(err(format!(
+            "autofocus_target element `{target_id}` does not exist in the scene at time {time}"
+        )));
+    }
+    let state = simulated
+        .iter()
+        .find(|item| item.element.id == target_id)
+        .ok_or_else(|| {
+            err(format!(
+                "autofocus_target element `{target_id}` has no evaluated state at time {time}"
+            ))
+        })?;
+    let world = worlds
+        .get(target_id)
+        .ok_or_else(|| CompileError::WorldMatrixMissing {
+            id: target_id.to_string(),
+        })?;
+    let dim = state.element.dim;
+    if !dim[0].is_finite() || !dim[1].is_finite() || dim[0] <= 0.0 || dim[1] <= 0.0 {
+        return Err(err(format!(
+            "autofocus_target element `{target_id}` has degenerate dimensions {dim:?} at time {time}"
+        )));
+    }
+    let center_world = world.transform_point([dim[0] * 0.5, dim[1] * 0.5, 0.0]);
+    let camera = scene
+        .camera3d
+        .as_ref()
+        .ok_or_else(|| err("autofocus_target requires camera3d in the scene".to_string()))?;
+    let range = [0, scene.frames];
+    let pos = crate::scene3d::sample_vec3(&camera.pos, time, range);
+    let target = crate::scene3d::sample_vec3(&camera.target, time, range);
+    let direction = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
+    let length =
+        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            .sqrt();
+    if !length.is_finite() || length <= 1.0e-12 {
+        return Err(err(
+            "camera view direction is degenerate while resolving autofocus_target".to_string(),
+        ));
+    }
+    let forward = [
+        direction[0] / length,
+        direction[1] / length,
+        direction[2] / length,
+    ];
+    let relative = [
+        center_world[0] - pos[0],
+        center_world[1] - pos[1],
+        center_world[2] - pos[2],
+    ];
+    let depth = relative[0] * forward[0] + relative[1] * forward[1] + relative[2] * forward[2];
+    if !depth.is_finite() || depth <= 0.0 {
+        return Err(err(format!(
+            "autofocus_target element `{target_id}` is behind the camera at time {time} (camera-space depth {depth})"
+        )));
+    }
+    Ok(depth)
+}
+
 /// Physical camera path: temporal shutter integration in linear HDR, lens DOF,
 /// exposure, optical bloom, filmic tone mapping, and sRGB encoding.
 #[allow(clippy::too_many_arguments)]
@@ -1823,16 +1900,44 @@ fn render_3d_physical(
             crate::camera_optics::FocusMode::AutofocusCenter => {
                 crate::camera_optics::autofocus_center_depth(width, height, &accum.depth)
             }
-            crate::camera_optics::FocusMode::Manual
-            | crate::camera_optics::FocusMode::AutofocusTarget => lens
-                .focus_distance
-                .as_ref()
-                .map(|f| crate::scene3d::sample_scalar(f, time, [0, scene.frames])),
+            crate::camera_optics::FocusMode::Manual => {
+                let channel =
+                    lens.focus_distance
+                        .as_ref()
+                        .ok_or_else(|| CompileError::InvalidGeometry {
+                            id: "<camera3d.lens>".to_string(),
+                            message: "manual focus requires lens.focus_distance".to_string(),
+                        })?;
+                Some(crate::scene3d::sample_scalar(
+                    channel,
+                    time,
+                    [0, scene.frames],
+                ))
+            }
+            crate::camera_optics::FocusMode::AutofocusTarget => {
+                let target_id = lens.focus_target_id.as_deref().ok_or_else(|| {
+                    CompileError::InvalidGeometry {
+                        id: "<camera3d.lens>".to_string(),
+                        message: "autofocus_target requires lens.focus_target_id".to_string(),
+                    }
+                })?;
+                let simulated = evaluate_scene_simulated(expanded, time, baked)?;
+                let worlds = resolve_world_matrices(scene, expanded, &simulated, time)?;
+                Some(resolve_autofocus_target_focus(
+                    scene, expanded, &simulated, &worlds, time, target_id,
+                )?)
+            }
         };
-        if let Some(focus) = focus
-            && focus.is_finite()
-            && focus > lens.focal_length_mm
-        {
+        if let Some(focus) = focus {
+            if !focus.is_finite() || focus <= lens.focal_length_mm {
+                return Err(CompileError::InvalidGeometry {
+                    id: "<camera3d.lens>".to_string(),
+                    message: format!(
+                        "resolved focus distance must be finite and > focal_length_mm ({}), found {focus}",
+                        lens.focal_length_mm
+                    ),
+                });
+            }
             apply_dof_hdr(&mut accum, lens, focus)?;
         }
     }
@@ -2135,8 +2240,11 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
             ));
             if let Some(shutter) = &camera.shutter {
                 out.push_str(&format!(
-                    "  shutter angle_deg {:.4} phase_deg {:.4} samples {}\n",
-                    shutter.angle_deg, shutter.phase_deg, shutter.samples
+                    "  shutter angle_deg {:.4} phase_deg {:.4} samples {} mode {}\n",
+                    shutter.angle_deg,
+                    shutter.phase_deg,
+                    shutter.samples,
+                    shutter.mode.as_str()
                 ));
                 out.push_str(&format!(
                     "  shutter_adaptive static_px {:.4} step_px {:.4}\n",
@@ -2146,11 +2254,13 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
             }
             if let Some(lens) = &camera.lens {
                 out.push_str(&format!(
-                    "  lens focal_length_mm {:.4} sensor_width_mm {:.4} f_stop {:.4} max_coc_px {:.4}\n",
+                    "  lens focal_length_mm {:.4} sensor_width_mm {:.4} f_stop {:.4} max_coc_px {:.4} focus_mode {} focus_target {}\n",
                     lens.focal_length_mm,
                     lens.sensor_width_mm,
                     lens.f_stop,
-                    lens.max_coc_px
+                    lens.max_coc_px,
+                    lens.focus_mode.as_str(),
+                    lens.focus_target_id.as_deref().unwrap_or("none")
                 ));
             }
             if let Some(bloom) = &camera.bloom {
@@ -2941,6 +3051,47 @@ elements:
         assert_eq!(a, b);
         let frames = compile_yaml(yaml)?;
         frames[0].validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn autofocus_target_lower_path_resolves_and_fails_loudly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 2, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  lens: {focal_length_mm: 35.0, sensor_width_mm: 36.0, f_stop: 2.8, focus_mode: autofocus_target, focus_target_id: hero, max_coc_px: 6.0}
+elements:
+  - id: hero
+    range: [0, 2]
+    is_3d: true
+    pos:
+      from: [20, 32]
+      to: [44, 32]
+      curve: linear
+    anchor: [8, 8]
+    dim: [16, 16]
+    z: 10
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(yaml)?;
+        let frames = compile_scene_to_frames(&scene)?;
+        assert_eq!(frames.len(), 2);
+        frames[0].validate()?;
+
+        let missing = yaml.replace("focus_target_id: hero", "focus_target_id: absent");
+        let missing_scene = compile_scene(&missing)?;
+        assert!(compile_scene_to_frames(&missing_scene).is_err());
+
+        let behind = yaml.replace("z: 10", "z: 200");
+        let behind_scene = compile_scene(&behind)?;
+        assert!(compile_scene_to_frames(&behind_scene).is_err());
         Ok(())
     }
 

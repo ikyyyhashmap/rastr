@@ -1607,6 +1607,7 @@ fn optics_math_and_render_behavior_are_deterministic() -> Result<(), Box<dyn Err
         angle_deg: 180.0,
         phase_deg: -90.0,
         samples: 1,
+        mode: rastr_compiler::camera_optics::ShutterMode::Samples,
     };
     if shutter_sample_times(7.5, &single) != vec![7.5] {
         return Err("shutter samples=1 must return exact frame".into());
@@ -1616,6 +1617,7 @@ fn optics_math_and_render_behavior_are_deterministic() -> Result<(), Box<dyn Err
             angle_deg: 180.0,
             phase_deg: -90.0,
             samples,
+            mode: rastr_compiler::camera_optics::ShutterMode::Samples,
         };
         let times_a = shutter_sample_times(10.0, &shutter);
         let times_b = shutter_sample_times(10.0, &shutter);

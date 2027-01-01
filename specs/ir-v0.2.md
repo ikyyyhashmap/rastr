@@ -31,6 +31,7 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | 0x07 | `composite_target` | `source: u32 LE, blend: u8 LE, opacity: u8 LE, matte: u8 LE`                                                                                                                       |
 | 0x08 | `push_target` | (no additional fields)                                                                                                                                                              |
 | 0x09 | `pop_target`  | (no additional fields)                                                                                                                                                              |
+| 0x0D | `set_velocity` | `corners: [[f64; 2] LE; 4]` (per-corner screen-space velocity in pixels per frame for `TL, TR, BR, BL`; applies to the immediately following `draw_quad3d`)                       |
 
 ### Validation at decode time
 
@@ -98,7 +99,11 @@ The following opcodes form the complete v0.2 instruction set. They are **undrawn
 
 The codec (`rastr-ir::v2`) implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`, `PostOp`, `BeginShutter`, and `EndShutterSample`. Reserved future opcodes (mesh, glyph-run) remain unimplemented and are rejected loudly rather than silently ignored.
 
-The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), the `PushTarget` / `PopTarget` / `CompositeTarget` offscreen target stack, display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `Dof` / `Bloom` / `Exposure` / `ToneMap`). The optional `wgpu` GPU backend implements the same instruction set and matches the CPU golden executor with deterministic MAE parity tests.
+The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `SetVelocity`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), the `PushTarget` / `PopTarget` / `CompositeTarget` offscreen target stack, display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `VelocityMotionBlur` / `Dof` / `Bloom` / `Exposure` / `ToneMap`). The optional `wgpu` GPU backend implements the same instruction set and matches the CPU golden executor with deterministic MAE parity tests.
+
+The v0.2 camera shutter supports two explicit modes: `mode: velocity` (default) emits a single sample plus a per-pixel velocity buffer and `postop velocity_motion_blur`, while `mode: samples` keeps the temporal multi-sample accumulation used as the ground-truth reference. In multi-sample mode, deferred per-element `glow` / `gaussian_blur` effects are baked once per frame into the content-addressed element source texture instead of re-running the full-canvas target chain per sub-sample.
+
+`autofocus_target` resolves the named element's world-space center through the full hierarchy at frame time and uses its camera-forward depth as an explicit `focus_distance` for `postop dof` (failing loudly if the target id is missing or behind the camera).
 
 ### Frame / pass setup
 
@@ -152,7 +157,8 @@ The offscreen target stack has an explicit maximum nesting depth of `MAX_TARGET_
 
 Post operations are explicit undrawn instructions in the frame stream. `BeginShutter { samples, background }` starts temporal accumulation; each sample is rendered into the active canvas with normal `SetCamera`/`DrawQuad3D` instructions and committed with `EndShutterSample`, which composites the sample over `background` in sRGB, converts to linear HDR, and accumulates `1/samples` weight plus a per-pixel linear view-space depth buffer. After all samples, the following `PostOp` instructions run in order:
 
-- `Dof { focal_length_mm, sensor_width_mm, f_stop, max_coc_px, focus_distance: Option<f64> }` — depth-aware thin-lens gather on the linear HDR buffer (`focus_distance = None` uses deterministic center-window autofocus).
+- `VelocityMotionBlur { shutter_angle_deg, phase_deg }` — single-pass velocity-buffer gather on the linear HDR accumulation buffer. Per-pixel velocity (pixels per frame) is scaled by `shutter_angle_deg / 360.0` and gathered over the shutter interval `[phase_deg, phase_deg + shutter_angle_deg]` relative to frame center. Zero-velocity frames are bit-identical to the unblurred buffer.
+- `Dof { focal_length_mm, sensor_width_mm, f_stop, max_coc_px, focus_distance: Option<f64> }` — depth-aware thin-lens gather on the linear HDR buffer (`focus_distance = None` uses deterministic center-window autofocus). Foreground-bleed aware: nearer out-of-focus pixels bleed softly across sharper background pixels using a separable foreground CoC reach map, avoiding hard cutouts.
 - `Bloom { threshold, soft_knee, intensity, octaves }` — multi-octave linear-HDR optical bloom.
 - `Exposure { ev }` — linear exposure multiplier `2^ev`.
 - `ToneMap { mode }` — resolves the linear HDR buffer to display sRGB (`none`/`reinhard`/`aces_filmic`/`agx`).
@@ -167,7 +173,7 @@ Display-space post operations (on the active display canvas) are:
 - `Sharpen { amount }`
 - `UnsharpMask { amount, radius, threshold }`
 
-The `.rir` v0.2 text token for each is `postop <name> <explicit fields>`, `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token.
+The `.rir` v0.2 text token for each is `postop <name> <explicit fields>`, `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass.
 
 ## 4. Canonical `.rir` v0.2 Text Disassembly
 

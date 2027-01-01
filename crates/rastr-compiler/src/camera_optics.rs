@@ -97,6 +97,28 @@ impl ToneMap {
     }
 }
 
+/// Motion-blur integration mode for `camera3d.shutter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutterMode {
+    /// Single-pass velocity-buffer motion blur (default, fast physical path).
+    #[default]
+    Velocity,
+    /// Temporal multi-sample shutter accumulation (ground-truth reference).
+    Samples,
+}
+
+impl ShutterMode {
+    /// Returns the lowercase configuration token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Velocity => "velocity",
+            Self::Samples => "samples",
+        }
+    }
+}
+
 /// Shutter declaration in YAML (`camera3d.shutter`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +132,9 @@ pub struct ShutterSpec {
     /// Number of uniformly spaced sub-frame samples in `[1, 32]` (default 8).
     #[serde(default = "default_shutter_samples")]
     pub samples: u32,
+    /// Motion-blur integration mode (default `velocity`).
+    #[serde(default)]
+    pub mode: ShutterMode,
 }
 
 fn default_shutter_angle() -> f64 {
@@ -133,6 +158,8 @@ pub struct NormalizedShutter {
     pub phase_deg: f64,
     /// Number of sub-frame samples.
     pub samples: u32,
+    /// Motion-blur integration mode.
+    pub mode: ShutterMode,
 }
 
 impl Default for NormalizedShutter {
@@ -141,6 +168,7 @@ impl Default for NormalizedShutter {
             angle_deg: 180.0,
             phase_deg: -90.0,
             samples: 1,
+            mode: ShutterMode::Velocity,
         }
     }
 }
@@ -174,6 +202,7 @@ impl ShutterSpec {
             angle_deg: self.angle_deg,
             phase_deg: self.phase_deg,
             samples: self.samples,
+            mode: self.mode,
         })
     }
 }
@@ -329,8 +358,8 @@ impl LensSpec {
         }
         if self.af_smoothing > 0.0 {
             return Err(err(format!(
-                "lens.af_smoothing {value} is not supported: temporal focus smoothing would require cross-frame state, which breaks referential transparency; keep af_smoothing at 0 (stateless manual focus or per-frame autofocus)",
-                value = self.af_smoothing
+                "lens.af_smoothing {} is not supported: temporal focus smoothing would require cross-frame state, which breaks referential transparency; keep af_smoothing at 0 (stateless manual focus or per-frame autofocus)",
+                self.af_smoothing
             )));
         }
         match self.focus_mode {
@@ -917,6 +946,34 @@ pub fn apply_dof_hdr(
     if !any_blur {
         return Ok(());
     }
+    // Foreground-bleed reach: exact separable max filter over the CoC map
+    // (mirrored by the GPU DOF prepass) so nearer out-of-focus silhouettes
+    // bleed softly across sharper background pixels.
+    let half = (lens.max_coc_px.ceil().max(0.0) as usize).min(width.max(height));
+    let mut reach_h = vec![0.0_f64; expected];
+    for y in 0..height {
+        for x in 0..width {
+            let mut best = 0.0_f64;
+            let x0 = x.saturating_sub(half);
+            let x1 = (x + half).min(width - 1);
+            for sx in x0..=x1 {
+                best = best.max(coc[y * width + sx]);
+            }
+            reach_h[y * width + x] = best;
+        }
+    }
+    let mut reach = vec![0.0_f64; expected];
+    for y in 0..height {
+        let y0 = y.saturating_sub(half);
+        let y1 = (y + half).min(height - 1);
+        for x in 0..width {
+            let mut best = 0.0_f64;
+            for sy in y0..=y1 {
+                best = best.max(reach_h[sy * width + x]);
+            }
+            reach[y * width + x] = best;
+        }
+    }
     let source = buffer.rgba.clone();
     let mut output = source.clone();
     const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
@@ -924,17 +981,19 @@ pub fn apply_dof_hdr(
         for x in 0..width {
             let index = y * width + x;
             let center_radius = coc[index];
-            if center_radius < 0.5 {
+            let gather_radius = center_radius.max(reach[index]);
+            if gather_radius < 0.5 {
                 continue;
             }
-            let taps: usize = if center_radius < 2.0 {
+            let taps: usize = if gather_radius < 2.0 {
                 8
-            } else if center_radius < 6.0 {
+            } else if gather_radius < 6.0 {
                 16
             } else {
                 32
             };
             let center_depth = buffer.depth[index];
+            let center_sharp = center_radius < 0.5;
             let mut acc = [0.0_f64; 4];
             let mut weight_sum = 0.0;
             // Always include the center sample so normalization stays stable.
@@ -945,25 +1004,36 @@ pub fn apply_dof_hdr(
             weight_sum += center_weight;
             for k in 0..taps {
                 let fraction = (k as f64 + 0.5) / taps as f64;
-                let radius = center_radius * sqrt_f64(fraction);
+                let tap_radius = gather_radius * sqrt_f64(fraction);
                 let (sin_t, cos_t) = sin_cos_rad(k as f64 * GOLDEN_ANGLE);
-                let sx = x as f64 + radius * cos_t;
-                let sy = y as f64 + radius * sin_t;
+                let sx = x as f64 + tap_radius * cos_t;
+                let sy = y as f64 + tap_radius * sin_t;
                 let neighbor_x = sx.floor().clamp(0.0, (width - 1) as f64) as usize;
                 let neighbor_y = sy.floor().clamp(0.0, (height - 1) as f64) as usize;
                 let neighbor_index = neighbor_y * width + neighbor_x;
                 let neighbor_radius = coc[neighbor_index];
                 let neighbor_depth = buffer.depth[neighbor_index];
-                // Depth-aware weight: farther samples need enough CoC to reach
-                // the center (no sharp-background halo over near foreground);
-                // nearer foreground samples bleed with a stable floor.
-                let weight = if neighbor_depth.is_finite()
-                    && center_depth.is_finite()
-                    && neighbor_depth > center_depth + 1.0e-3
-                {
-                    (neighbor_radius / radius.max(1.0e-6)).clamp(0.0, 1.0)
+                let depth_rel = relative_depth_optics(neighbor_depth, center_depth);
+                // Depth-aware weight: nearer out-of-focus foreground bleeds
+                // softly over background; farther background contributes only
+                // through its own CoC; same-depth samples keep the physical
+                // energy-conserving gather.
+                let weight = if center_sharp {
+                    if depth_rel < 0 && neighbor_radius > 0.0 {
+                        (1.0 - tap_radius / neighbor_radius.max(1.0e-6)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else if depth_rel < 0 {
+                    if neighbor_radius > 0.0 {
+                        (1.0 - tap_radius / neighbor_radius.max(1.0e-6)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else if depth_rel > 0 {
+                    (neighbor_radius / tap_radius.max(1.0e-6)).clamp(0.0, 1.0)
                 } else {
-                    (neighbor_radius / radius.max(1.0e-6)).clamp(0.05, 1.0)
+                    (neighbor_radius / tap_radius.max(1.0e-6)).clamp(0.05, 1.0)
                 };
                 if weight > 0.0 {
                     let sample = bilinear_rgba(&source, width, height, sx, sy);
@@ -982,6 +1052,24 @@ pub fn apply_dof_hdr(
     }
     buffer.rgba = output;
     Ok(())
+}
+
+fn relative_depth_optics(neighbor: f64, center: f64) -> i8 {
+    if neighbor.is_finite() && center.is_finite() {
+        if neighbor > center + 1.0e-3 {
+            1
+        } else if neighbor < center - 1.0e-3 {
+            -1
+        } else {
+            0
+        }
+    } else if neighbor.is_infinite() && center.is_finite() {
+        1
+    } else if neighbor.is_finite() && center.is_infinite() {
+        -1
+    } else {
+        0
+    }
 }
 
 fn bilinear_rgba(source: &[[f64; 4]], width: usize, height: usize, sx: f64, sy: f64) -> [f64; 4] {
@@ -1479,6 +1567,7 @@ mod tests {
             angle_deg: 180.0,
             phase_deg: -90.0,
             samples: 8,
+            mode: ShutterMode::Samples,
         };
         let times = shutter_sample_times(10.0, &shutter);
         assert_eq!(times.len(), 8);
@@ -1490,12 +1579,14 @@ mod tests {
             angle_deg: 180.0,
             phase_deg: -90.0,
             samples: 1,
+            mode: ShutterMode::Samples,
         };
         assert_eq!(shutter_sample_times(10.0, &single), vec![10.0]);
         let defaulted = ShutterSpec {
             angle_deg: 180.0,
             phase_deg: -90.0,
             samples: 8,
+            mode: ShutterMode::Velocity,
         }
         .normalize();
         assert!(defaulted.is_ok());
@@ -1503,7 +1594,8 @@ mod tests {
             ShutterSpec {
                 angle_deg: 0.0,
                 phase_deg: 0.0,
-                samples: 1
+                samples: 1,
+                mode: ShutterMode::Velocity,
             }
             .normalize()
             .is_err()
@@ -1512,7 +1604,8 @@ mod tests {
             ShutterSpec {
                 angle_deg: 180.0,
                 phase_deg: 0.0,
-                samples: 33
+                samples: 33,
+                mode: ShutterMode::Velocity,
             }
             .normalize()
             .is_err()

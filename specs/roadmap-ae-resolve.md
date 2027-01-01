@@ -44,6 +44,10 @@
 - Gather-based bokeh DOF with foreground bleed handling and stateless `autofocus_center` / `autofocus_target`.
 - glTF 2.0 mesh + skeletal/morph animation loader into content-addressed `ResourcePoolV2`.
 
+### Lens distortion & natural vignette (optional, opt-in only)
+- Planned opt-in `camera3d.lens.lens_distortion` (radial k1/k2 brown-conrady model plus optional `cos⁴θ` natural illumination falloff) evaluated statelessly per frame in the linear HDR stage for both CPU golden and GPU parity.
+- Must remain strictly opt-in and default off so existing Keyflow scenes keep their authored framing and photometric response unchanged; never force distortion or vignette onto scenes that do not request it.
+
 ## Phase 4 — After Effects-Class Motion Graphics & Typography
 **Goal:** expressive, resolution-independent motion graphics and VFX.
 - Deterministic expression / graph evaluation layer (pure, sandboxed, zero side effects, integer-frame indexed).

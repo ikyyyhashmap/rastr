@@ -4,8 +4,8 @@
 
 use rastr_backend::{BackendError, execute_frame_v2, execute_rbc_v2};
 use rastr_ir::v2::{
-    BlendMode, CameraV2, ColorSpace, DrawQuad3DV2, MaskMode, OpV2, PixelFormat, ProgramV2,
-    ResourcePoolV2, TextureV2, encode_rbc_v2,
+    BlendMode, CameraV2, ColorSpace, DrawQuad3DV2, MaskMode, OpV2, PixelFormat, PostOpV2,
+    ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode, encode_rbc_v2,
 };
 use rastr_ir::{FrameHeader, IrError, Rational};
 
@@ -333,5 +333,167 @@ fn rbc_v2_round_trip_matches_direct_execution() -> Result<(), Box<dyn std::error
     let (decoded_header, via_rbc) = execute_rbc_v2(&bytes, &pool)?;
     assert_eq!(decoded_header, program.header);
     assert_eq!(via_rbc, direct);
+    Ok(())
+}
+
+fn motion_blur_program(
+    velocity: Option<[[f64; 2]; 4]>,
+    angle_deg: f64,
+    phase_deg: f64,
+) -> ProgramV2 {
+    let corners = [
+        [-18.0, 18.0, 0.0],
+        [18.0, 18.0, 0.0],
+        [18.0, -18.0, 0.0],
+        [-18.0, -18.0, 0.0],
+    ];
+    let mut ops = vec![
+        OpV2::BeginShutter {
+            samples: 1,
+            background: [0, 0, 0],
+        },
+        OpV2::SetCamera(camera(100.0, 60.0)),
+    ];
+    if let Some(corners) = velocity {
+        ops.push(OpV2::SetVelocity { corners });
+    }
+    ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
+        corners,
+        texture: None,
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    }));
+    ops.push(OpV2::EndShutterSample);
+    ops.push(OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+        shutter_angle_deg: angle_deg,
+        phase_deg,
+    }));
+    ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+        mode: ToneMapMode::None,
+    }));
+    ProgramV2 {
+        header: header(64, 64),
+        ops,
+    }
+}
+
+fn lit_bounds(buffer: &[u8], width: usize, height: usize) -> (usize, usize, usize, usize, u64) {
+    let mut min_x = usize::MAX;
+    let mut max_x = 0_usize;
+    let mut min_y = usize::MAX;
+    let mut max_y = 0_usize;
+    let mut sum = 0_u64;
+    for y in 0..height {
+        for x in 0..width {
+            let value = u64::from(buffer[(y * width + x) * 4]);
+            if value > 0 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                sum += value;
+            }
+        }
+    }
+    (min_x, max_x, min_y, max_y, sum)
+}
+
+#[test]
+fn velocity_motion_blur_zero_velocity_is_bit_identical_to_unblurred()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = ResourcePoolV2::default();
+    let stationary = motion_blur_program(None, 180.0, -90.0);
+    let zero_explicit = motion_blur_program(Some([[0.0; 2]; 4]), 180.0, -90.0);
+    let mut unblurred = stationary.clone();
+    unblurred
+        .ops
+        .retain(|op| !matches!(op, OpV2::PostOp(PostOpV2::VelocityMotionBlur { .. })));
+    let base = execute_frame_v2(&unblurred, &pool)?;
+    assert_eq!(execute_frame_v2(&stationary, &pool)?, base);
+    assert_eq!(execute_frame_v2(&zero_explicit, &pool)?, base);
+    // A stationary scene must leave every pixel exactly as rendered.
+    assert!(base.chunks_exact(4).any(|pixel| pixel[0] > 0));
+    Ok(())
+}
+
+#[test]
+fn velocity_motion_blur_blurs_symmetrically_along_motion_axis_proportional_to_angle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = ResourcePoolV2::default();
+    let velocity = Some([[8.0, 0.0]; 4]);
+    let angle_90 = execute_frame_v2(&motion_blur_program(velocity, 90.0, -45.0), &pool)?;
+    let angle_180 = execute_frame_v2(&motion_blur_program(velocity, 180.0, -90.0), &pool)?;
+    let angle_360 = execute_frame_v2(&motion_blur_program(velocity, 360.0, -180.0), &pool)?;
+    let unblurred = execute_frame_v2(&motion_blur_program(None, 180.0, -90.0), &pool)?;
+    let row = |buffer: &[u8], y: usize| -> Vec<u8> {
+        (0..64).map(|x| buffer[(y * 64 + x) * 4]).collect()
+    };
+    let base_row = row(&unblurred, 32);
+    let row_90 = row(&angle_90, 32);
+    let row_180 = row(&angle_180, 32);
+    let row_360 = row(&angle_360, 32);
+    let ramp_pixels = |values: &[u8]| -> usize {
+        values
+            .iter()
+            .filter(|value| **value > 0 && **value < 255)
+            .count()
+    };
+    // Horizontal blur ramps grow monotonically with the shutter angle.
+    let ramp_90 = ramp_pixels(&row_90);
+    let ramp_180 = ramp_pixels(&row_180);
+    let ramp_360 = ramp_pixels(&row_360);
+    assert_eq!(
+        ramp_pixels(&base_row),
+        0,
+        "unblurred card row is hard-edged"
+    );
+    assert!(
+        ramp_90 > 0 && ramp_180 > ramp_90 && ramp_360 > ramp_180,
+        "blur support must grow with shutter angle: 90={ramp_90} 180={ramp_180} 360={ramp_360}"
+    );
+    // Symmetric around the card's center column (min+max column = 63).
+    for values in [&row_90, &row_180, &row_360] {
+        let min_x = values.iter().position(|v| *v > 0).unwrap_or(0);
+        let max_x = values.iter().rposition(|v| *v > 0).unwrap_or(0);
+        assert_eq!(
+            min_x + max_x,
+            63,
+            "blur must remain centered on the motion axis"
+        );
+        for x in 0..32 {
+            assert_eq!(
+                values[x],
+                values[63 - x],
+                "row {x} must mirror column {}",
+                63 - x
+            );
+        }
+    }
+    // Motion is strictly along +x: rows far from the card stay black, and the
+    // card's vertical support is identical to the unblurred frame.
+    let (_, _, ymin_base, ymax_base, _) = lit_bounds(&unblurred, 64, 64);
+    let (_, _, ymin_360, ymax_360, _) = lit_bounds(&angle_360, 64, 64);
+    assert_eq!((ymin_base, ymax_base), (ymin_360, ymax_360));
+    assert_eq!(angle_360[10 * 64 * 4], 0);
+    // 360 degrees is twice the shutter displacement of 180 degrees: the
+    // half-maximum blur profile widens accordingly.
+    let half_max_width = |values: &[u8]| -> usize {
+        let peak = values.iter().copied().max().unwrap_or(0);
+        let threshold = peak / 2;
+        values
+            .iter()
+            .filter(|value| **value >= threshold && **value < peak)
+            .count()
+    };
+    assert!(
+        half_max_width(&row_360) > half_max_width(&row_180),
+        "360-degree shutter must blur wider than 180-degree: 180={} 360={}",
+        half_max_width(&row_180),
+        half_max_width(&row_360)
+    );
     Ok(())
 }
