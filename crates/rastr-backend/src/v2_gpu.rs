@@ -13,7 +13,8 @@ use crate::v2::CameraFrame;
 use crate::v2_gpu_wgsl as wgsl;
 use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::v2::{
-    BlendMode, MaskMode, OpV2, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
+    BlendMode, MAX_TARGET_DEPTH, MaskMode, OpV2, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
+    ToneMapMode,
 };
 use std::collections::HashMap;
 
@@ -260,10 +261,13 @@ impl GpuExecutorV2 {
         self.vertex_used = 0;
         let w = header.width;
         let h = header.height;
-        let sample_color = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, 100);
-        let depth_z = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 102);
-        let depth_tex = self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, 101);
+        let mut color = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, 100);
+        let mut depth_z = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, 102);
+        let mut depth_tex = self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, 101);
         let dst_copy = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, 103);
+        let mut suspended: Vec<(ScratchTex, ScratchTex, ScratchTex)> = Vec::new();
+        let mut retained = [false; MAX_TARGET_DEPTH + 1];
+        let mut max_created_target: usize = 0;
 
         let mut encoder = self
             .device
@@ -272,7 +276,7 @@ impl GpuExecutorV2 {
             });
         self.clear_surface(
             &mut encoder,
-            &sample_color.view,
+            &color.view,
             &depth_z.view,
             &depth_tex.view,
             wgpu::Color::TRANSPARENT,
@@ -298,14 +302,14 @@ impl GpuExecutorV2 {
                 OpV2::Clear { rgb } => {
                     self.flush_batch(
                         &mut encoder,
-                        &sample_color.view,
+                        &color.view,
                         &depth_z.view,
                         &depth_tex.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
                     );
-                    let color = wgpu::Color {
+                    let clear_color = wgpu::Color {
                         r: f64::from(rgb[0]) / 255.0,
                         g: f64::from(rgb[1]) / 255.0,
                         b: f64::from(rgb[2]) / 255.0,
@@ -315,10 +319,10 @@ impl GpuExecutorV2 {
                         label: Some("rastr-v2-gpu-clear"),
                         color_attachments: &[
                             Some(wgpu::RenderPassColorAttachment {
-                                view: &sample_color.view,
+                                view: &color.view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(color),
+                                    load: wgpu::LoadOp::Clear(clear_color),
                                     store: wgpu::StoreOp::Store,
                                 },
                             }),
@@ -466,7 +470,7 @@ impl GpuExecutorV2 {
                     } else {
                         self.flush_batch(
                             &mut encoder,
-                            &sample_color.view,
+                            &color.view,
                             &depth_z.view,
                             &depth_tex.view,
                             &mut batch_jobs,
@@ -475,7 +479,7 @@ impl GpuExecutorV2 {
                         );
                         encoder.copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: &sample_color.texture,
+                                texture: &color.texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
@@ -544,7 +548,7 @@ impl GpuExecutorV2 {
                         });
                         self.flush_batch(
                             &mut encoder,
-                            &sample_color.view,
+                            &color.view,
                             &depth_z.view,
                             &depth_tex.view,
                             &mut batch_jobs,
@@ -565,12 +569,26 @@ impl GpuExecutorV2 {
                     }
                     self.flush_batch(
                         &mut encoder,
-                        &sample_color.view,
+                        &color.view,
                         &depth_z.view,
                         &depth_tex.view,
                         &mut batch_jobs,
                         &mut batch_vertices,
                         &mut batch_vertex_count,
+                    );
+                    self.clear_surface(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        wgpu::Color::TRANSPARENT,
+                        wgpu::Color {
+                            r: DEPTH_BACKGROUND_F16,
+                            g: DEPTH_BACKGROUND_F16,
+                            b: DEPTH_BACKGROUND_F16,
+                            a: 1.0,
+                        },
+                        true,
                     );
                     let background_srgb = [
                         f64::from(background[0]) / 255.0,
@@ -594,7 +612,7 @@ impl GpuExecutorV2 {
                 OpV2::EndShutterSample => {
                     self.flush_batch(
                         &mut encoder,
-                        &sample_color.view,
+                        &color.view,
                         &depth_z.view,
                         &depth_tex.view,
                         &mut batch_jobs,
@@ -640,7 +658,7 @@ impl GpuExecutorV2 {
                         wgsl::ACCUM_HDR_SHADER,
                         2,
                         &params_bytes,
-                        &[&hdr_prev.view, &sample_color.view],
+                        &[&hdr_prev.view, &color.view],
                         &hdr_view,
                         wgpu::TextureFormat::Rgba16Float,
                         false,
@@ -663,7 +681,7 @@ impl GpuExecutorV2 {
                     state.count += 1;
                     self.clear_surface(
                         &mut encoder,
-                        &sample_color.view,
+                        &color.view,
                         &depth_z.view,
                         &depth_tex.view,
                         wgpu::Color::TRANSPARENT,
@@ -679,7 +697,7 @@ impl GpuExecutorV2 {
                 OpV2::PostOp(post) => {
                     self.flush_batch(
                         &mut encoder,
-                        &sample_color.view,
+                        &color.view,
                         &depth_z.view,
                         &depth_tex.view,
                         &mut batch_jobs,
@@ -888,47 +906,198 @@ impl GpuExecutorV2 {
                                 1,
                                 &params,
                                 &[&hdr.view],
-                                &sample_color.view,
+                                &color.view,
                                 wgpu::TextureFormat::Rgba8Unorm,
                                 false,
                             )?;
                         }
                         _ => {
-                            if accum.is_some() {
+                            if accum.is_some() && suspended.is_empty() {
                                 return Err(BackendError::V2State {
                                     op_index,
                                     message:
-                                        "display post op cannot run inside shutter accumulation"
+                                        "display post op on the root canvas cannot run inside shutter accumulation"
                                             .to_string(),
                                 });
                             }
-                            self.gpu_display_post_op(&mut encoder, w, h, &sample_color, post)?;
+                            let scratch_base = if accum.is_some() { 10 } else { 0 };
+                            self.gpu_display_post_op(
+                                &mut encoder,
+                                w,
+                                h,
+                                &color,
+                                post,
+                                scratch_base,
+                            )?;
                         }
                     }
                 }
-                OpV2::CompositeTarget { .. } => {
-                    return Err(BackendError::UnsupportedV2Op {
-                        op_index,
-                        op: "composite_target",
-                    });
+                OpV2::CompositeTarget {
+                    source,
+                    blend,
+                    opacity,
+                    matte,
+                } => {
+                    self.flush_batch(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        &mut batch_jobs,
+                        &mut batch_vertices,
+                        &mut batch_vertex_count,
+                    );
+                    let active_id = suspended.len();
+                    let source_id = *source as usize;
+                    if source_id == 0 || source_id > MAX_TARGET_DEPTH {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "composite_target references unknown target id {source}"
+                            ),
+                        });
+                    }
+                    if source_id <= active_id {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "composite_target source {source} is an active target on the stack"
+                            ),
+                        });
+                    }
+                    if source_id > max_created_target {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "composite_target references never-pushed target id {source}"
+                            ),
+                        });
+                    }
+                    if !retained[source_id] {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "composite_target source target {source} is no longer retained"
+                            ),
+                        });
+                    }
+                    let source_base = 100 + source_id * 4;
+                    let source_color =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, source_base);
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &color.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dst_copy.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    let mut params = Vec::with_capacity(16);
+                    for value in [
+                        f32::from(*opacity) / 255.0,
+                        f32::from(matte.to_u8()),
+                        f32::from(blend.to_u8()),
+                        0.0,
+                    ] {
+                        params.extend_from_slice(&value.to_le_bytes());
+                    }
+                    self.run_fs(
+                        &mut encoder,
+                        "composite_target",
+                        wgsl::COMPOSITE_TARGET_SHADER,
+                        2,
+                        &params,
+                        &[&source_color.view, &dst_copy.view],
+                        &color.view,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                        false,
+                    )?;
                 }
                 OpV2::PushTarget => {
-                    return Err(BackendError::UnsupportedV2Op {
-                        op_index,
-                        op: "push_target",
-                    });
+                    self.flush_batch(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        &mut batch_jobs,
+                        &mut batch_vertices,
+                        &mut batch_vertex_count,
+                    );
+                    let depth = suspended.len();
+                    if depth >= MAX_TARGET_DEPTH {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "push_target exceeds maximum render-target depth {MAX_TARGET_DEPTH}"
+                            ),
+                        });
+                    }
+                    let new_id = depth + 1;
+                    let base = 100 + new_id * 4;
+                    let new_color = self.scratch_tex(w, h, wgpu::TextureFormat::Rgba8Unorm, base);
+                    let new_depth_tex =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Depth32Float, base + 1);
+                    let new_depth_z =
+                        self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, base + 2);
+                    self.clear_surface(
+                        &mut encoder,
+                        &new_color.view,
+                        &new_depth_z.view,
+                        &new_depth_tex.view,
+                        wgpu::Color::TRANSPARENT,
+                        wgpu::Color {
+                            r: DEPTH_BACKGROUND_F16,
+                            g: DEPTH_BACKGROUND_F16,
+                            b: DEPTH_BACKGROUND_F16,
+                            a: 1.0,
+                        },
+                        true,
+                    );
+                    let prev_color = std::mem::replace(&mut color, new_color);
+                    let prev_depth_z = std::mem::replace(&mut depth_z, new_depth_z);
+                    let prev_depth_tex = std::mem::replace(&mut depth_tex, new_depth_tex);
+                    suspended.push((prev_color, prev_depth_z, prev_depth_tex));
+                    retained[new_id] = false;
+                    max_created_target = max_created_target.max(new_id);
                 }
                 OpV2::PopTarget => {
-                    return Err(BackendError::UnsupportedV2Op {
-                        op_index,
-                        op: "pop_target",
-                    });
+                    self.flush_batch(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        &mut batch_jobs,
+                        &mut batch_vertices,
+                        &mut batch_vertex_count,
+                    );
+                    let Some((prev_color, prev_depth_z, prev_depth_tex)) = suspended.pop() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "pop_target underflows the render-target stack".to_string(),
+                        });
+                    };
+                    let finished_id = suspended.len() + 1;
+                    color = prev_color;
+                    depth_z = prev_depth_z;
+                    depth_tex = prev_depth_tex;
+                    retained[finished_id] = true;
                 }
             }
         }
         self.flush_batch(
             &mut encoder,
-            &sample_color.view,
+            &color.view,
             &depth_z.view,
             &depth_tex.view,
             &mut batch_jobs,
@@ -966,7 +1135,7 @@ impl GpuExecutorV2 {
         };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &sample_color.texture,
+                texture: &color.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1612,9 +1781,10 @@ impl GpuExecutorV2 {
         h: u32,
         canvas: &ScratchTex,
         post: &PostOpV2,
+        scratch_base: usize,
     ) -> Result<(), BackendError> {
         let f16 = wgpu::TextureFormat::Rgba16Float;
-        let a = self.scratch_tex(w, h, f16, 0);
+        let a = self.scratch_tex(w, h, f16, scratch_base);
         // Convert canvas (Rgba8Unorm premultiplied) into f16 working texture A.
         let zero = [0u8; 16];
         self.run_fs(
@@ -1630,7 +1800,7 @@ impl GpuExecutorV2 {
         )?;
         let result_slot = match post {
             PostOpV2::Invert { amount } => {
-                let b = self.scratch_tex(w, h, f16, 1);
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
                 let params = (*amount as f32).to_le_bytes().to_vec();
                 self.run_fs(
                     encoder,
@@ -1650,7 +1820,7 @@ impl GpuExecutorV2 {
                 saturation,
                 lightness,
             } => {
-                let b = self.scratch_tex(w, h, f16, 1);
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
                 let mut params = Vec::new();
                 for value in [*hue as f32, *saturation as f32, *lightness as f32, 0.0] {
                     params.extend_from_slice(&value.to_le_bytes());
@@ -1669,7 +1839,7 @@ impl GpuExecutorV2 {
                 b
             }
             PostOpV2::Sharpen { amount } => {
-                let b = self.scratch_tex(w, h, f16, 1);
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
                 let params = (*amount as f32).to_le_bytes().to_vec();
                 self.run_fs(
                     encoder,
@@ -1685,8 +1855,8 @@ impl GpuExecutorV2 {
                 b
             }
             PostOpV2::GaussianBlur { radius } => {
-                let b = self.scratch_tex(w, h, f16, 1);
-                let c = self.scratch_tex(w, h, f16, 2);
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let c = self.scratch_tex(w, h, f16, scratch_base + 2);
                 self.gpu_gaussian_1d(encoder, &a.view, &b.view, *radius as f32, true)?;
                 self.gpu_gaussian_1d(encoder, &b.view, &c.view, *radius as f32, false)?;
                 c
@@ -1696,9 +1866,9 @@ impl GpuExecutorV2 {
                 radius,
                 threshold,
             } => {
-                let b = self.scratch_tex(w, h, f16, 1);
-                let c = self.scratch_tex(w, h, f16, 2);
-                let d = self.scratch_tex(w, h, f16, 3);
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let c = self.scratch_tex(w, h, f16, scratch_base + 2);
+                let d = self.scratch_tex(w, h, f16, scratch_base + 3);
                 self.gpu_gaussian_1d(encoder, &a.view, &b.view, *radius as f32, true)?;
                 self.gpu_gaussian_1d(encoder, &b.view, &c.view, *radius as f32, false)?;
                 let mut params = Vec::new();
@@ -1725,10 +1895,10 @@ impl GpuExecutorV2 {
                 intensity,
                 tint,
             } => {
-                let b = self.scratch_tex(w, h, f16, 1); // working glow
-                let c = self.scratch_tex(w, h, f16, 2); // temp
-                let d = self.scratch_tex(w, h, f16, 3); // scan1
-                let e = self.scratch_tex(w, h, f16, 4); // scan2
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1); // working glow
+                let c = self.scratch_tex(w, h, f16, scratch_base + 2); // temp
+                let d = self.scratch_tex(w, h, f16, scratch_base + 3); // scan1
+                let e = self.scratch_tex(w, h, f16, scratch_base + 4); // scan2
                 let mut bright_params = Vec::new();
                 let (tr, tg, tb, has_tint) = match tint {
                     Some(rgb) => (
@@ -1792,7 +1962,7 @@ impl GpuExecutorV2 {
                 }
                 let cur = b.clone();
                 let combine_params = (*intensity as f32).to_le_bytes().to_vec();
-                let f = self.scratch_tex(w, h, f16, 5);
+                let f = self.scratch_tex(w, h, f16, scratch_base + 5);
                 self.run_fs(
                     encoder,
                     "glow_combine",
@@ -1818,11 +1988,11 @@ impl GpuExecutorV2 {
                 exposure,
                 reflection_exposure,
             } => {
-                let b = self.scratch_tex(w, h, f16, 1); // emission
-                let c = self.scratch_tex(w, h, f16, 2);
-                let d = self.scratch_tex(w, h, f16, 3);
-                let e = self.scratch_tex(w, h, f16, 4);
-                let f = self.scratch_tex(w, h, f16, 5);
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1); // emission
+                let c = self.scratch_tex(w, h, f16, scratch_base + 2);
+                let d = self.scratch_tex(w, h, f16, scratch_base + 3);
+                let e = self.scratch_tex(w, h, f16, scratch_base + 4);
+                let f = self.scratch_tex(w, h, f16, scratch_base + 5);
                 let emission_params = (*spillage as f32).to_le_bytes().to_vec();
                 self.run_fs(
                     encoder,

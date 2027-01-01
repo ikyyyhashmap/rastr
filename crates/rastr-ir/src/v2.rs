@@ -27,6 +27,9 @@ pub const V2_HEADER_LEN: usize = 34;
 /// Maximum number of operations allowed in a v0.2 program.
 pub const MAX_V2_OPS: usize = 4_194_304;
 
+/// Maximum nesting depth of the `push_target` / `pop_target` offscreen stack.
+pub const MAX_TARGET_DEPTH: usize = 8;
+
 /// Maximum encoded size of a v0.2 program in bytes (1 GiB).
 pub const MAX_V2_PROGRAM_BYTES: usize = 1_073_741_824;
 
@@ -216,6 +219,10 @@ pub enum MatteMode {
     Alpha,
     /// Use the source luminance as the matte.
     Luminance,
+    /// Use one minus the source alpha as the matte.
+    AlphaInverted,
+    /// Use one minus the source luminance as the matte.
+    LuminanceInverted,
 }
 
 impl MatteMode {
@@ -225,6 +232,8 @@ impl MatteMode {
         match self {
             Self::Alpha => 0,
             Self::Luminance => 1,
+            Self::AlphaInverted => 2,
+            Self::LuminanceInverted => 3,
         }
     }
 
@@ -234,6 +243,8 @@ impl MatteMode {
         match value {
             0 => Some(Self::Alpha),
             1 => Some(Self::Luminance),
+            2 => Some(Self::AlphaInverted),
+            3 => Some(Self::LuminanceInverted),
             _ => None,
         }
     }
@@ -244,6 +255,8 @@ impl MatteMode {
         match self {
             Self::Alpha => "alpha",
             Self::Luminance => "luminance",
+            Self::AlphaInverted => "alpha_inverted",
+            Self::LuminanceInverted => "luminance_inverted",
         }
     }
 
@@ -253,6 +266,9 @@ impl MatteMode {
         match token {
             "alpha" => Some(Self::Alpha),
             "luminance" => Some(Self::Luminance),
+            "luma" => Some(Self::Luminance),
+            "alpha_inverted" => Some(Self::AlphaInverted),
+            "luminance_inverted" | "luma_inverted" => Some(Self::LuminanceInverted),
             _ => None,
         }
     }
@@ -728,6 +744,8 @@ impl ProgramV2 {
             });
         }
         let total_pixels = self.header.pixel_count()?;
+        let mut target_depth: usize = 0;
+        let mut max_target_id: usize = 0;
         for (op_index, op) in self.ops.iter().enumerate() {
             match op {
                 OpV2::Clear { .. } => {}
@@ -760,7 +778,45 @@ impl ProgramV2 {
                 OpV2::DrawQuad3D(quad) => {
                     validate_quad(op_index, quad)?;
                 }
-                OpV2::CompositeTarget { .. } | OpV2::PushTarget | OpV2::PopTarget => {}
+                OpV2::PushTarget => {
+                    if target_depth >= MAX_TARGET_DEPTH {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "push_target exceeds maximum render-target depth {MAX_TARGET_DEPTH}"
+                            ),
+                        });
+                    }
+                    target_depth += 1;
+                    max_target_id = max_target_id.max(target_depth);
+                }
+                OpV2::PopTarget => {
+                    if target_depth == 0 {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: "pop_target underflows the render-target stack".to_string(),
+                        });
+                    }
+                    target_depth -= 1;
+                }
+                OpV2::CompositeTarget { source, .. } => {
+                    if *source == 0 || *source > max_target_id as u32 {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "composite_target references unknown or not-yet-pushed source target {source}"
+                            ),
+                        });
+                    }
+                    if *source <= target_depth as u32 {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "composite_target source {source} is an active target on the stack"
+                            ),
+                        });
+                    }
+                }
                 OpV2::PostOp(post_op) => {
                     validate_post_op(op_index, post_op)?;
                 }
@@ -774,6 +830,12 @@ impl ProgramV2 {
                 }
                 OpV2::EndShutterSample => {}
             }
+        }
+        if target_depth != 0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index: self.ops.len().saturating_sub(1),
+                message: format!("program ends with {target_depth} unclosed push_target target(s)"),
+            });
         }
         Ok(())
     }
@@ -3608,6 +3670,91 @@ mod tests {
         assert_eq!(assembled, program);
         assert_eq!(encode_rbc_v2(&assembled)?, bytes);
         Ok(())
+    }
+
+    #[test]
+    fn matte_modes_round_trip_binary_and_text() -> Result<(), IrError> {
+        for matte in [
+            MatteMode::Alpha,
+            MatteMode::Luminance,
+            MatteMode::AlphaInverted,
+            MatteMode::LuminanceInverted,
+        ] {
+            assert_eq!(MatteMode::from_u8(matte.to_u8()), Some(matte));
+            assert_eq!(MatteMode::parse_token(matte.token()), Some(matte));
+            let program = ProgramV2 {
+                header: header(4, 4),
+                ops: vec![
+                    OpV2::PushTarget,
+                    OpV2::PopTarget,
+                    OpV2::CompositeTarget {
+                        source: 1,
+                        blend: BlendMode::SrcOver,
+                        opacity: 255,
+                        matte,
+                    },
+                ],
+            };
+            let bytes = encode_rbc_v2(&program)?;
+            let decoded = decode_rbc_v2(&bytes)?;
+            assert_eq!(decoded, program);
+            let text = disasm_v2(&decoded);
+            assert!(text.contains(matte.token()));
+            assert_eq!(asm_v2(&text)?, program);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_stack_validation_rejects_underflow_overflow_and_bad_sources() {
+        let header = header(4, 4);
+        let underflow = ProgramV2 {
+            header,
+            ops: vec![OpV2::PopTarget],
+        };
+        assert!(matches!(
+            underflow.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+
+        let mut overflow_ops = vec![OpV2::PushTarget; MAX_TARGET_DEPTH + 1];
+        overflow_ops.extend(vec![OpV2::PopTarget; MAX_TARGET_DEPTH + 1]);
+        let overflow = ProgramV2 {
+            header,
+            ops: overflow_ops,
+        };
+        assert!(matches!(
+            overflow.validate(),
+            Err(IrError::InvalidOpV2 { op_index, .. }) if op_index == MAX_TARGET_DEPTH
+        ));
+
+        let unknown_source = ProgramV2 {
+            header,
+            ops: vec![OpV2::CompositeTarget {
+                source: 1,
+                blend: BlendMode::SrcOver,
+                opacity: 255,
+                matte: MatteMode::Alpha,
+            }],
+        };
+        assert!(unknown_source.validate().is_err());
+
+        let active_source = ProgramV2 {
+            header,
+            ops: vec![
+                OpV2::PushTarget,
+                OpV2::CompositeTarget {
+                    source: 1,
+                    blend: BlendMode::SrcOver,
+                    opacity: 255,
+                    matte: MatteMode::Alpha,
+                },
+                OpV2::PopTarget,
+            ],
+        };
+        assert!(active_source.validate().is_err());
+
+        assert!(sample_program().validate().is_ok());
     }
 
     #[test]

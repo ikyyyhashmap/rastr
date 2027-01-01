@@ -98,7 +98,7 @@ The following opcodes form the complete v0.2 instruction set. They are **undrawn
 
 The codec (`rastr-ir::v2`) implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D`, `PushTarget`, `PopTarget`, `CompositeTarget`, `PostOp`, `BeginShutter`, and `EndShutterSample`. Reserved future opcodes (mesh, glyph-run) remain unimplemented and are rejected loudly rather than silently ignored.
 
-The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `Dof` / `Bloom` / `Exposure` / `ToneMap`). Target stack ops (`PushTarget`/`PopTarget`/`CompositeTarget`) remain explicit `UnsupportedV2Op` errors. The optional `wgpu` GPU backend implements the same instruction set and matches the CPU golden executor with deterministic MAE parity tests.
+The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`, `SetCamera`, `DrawQuad3D` (solid/textured, `depth_test` toggle, all blend modes, all four mask modes), the `PushTarget` / `PopTarget` / `CompositeTarget` offscreen target stack, display `PostOp` effects, and the linear-HDR shutter accumulation pipeline (`BeginShutter` / `EndShutterSample` / `Dof` / `Bloom` / `Exposure` / `ToneMap`). The optional `wgpu` GPU backend implements the same instruction set and matches the CPU golden executor with deterministic MAE parity tests.
 
 ### Frame / pass setup
 
@@ -136,9 +136,17 @@ The CPU golden executor implements `Clear`, `FillSpan`, `BlitRect`, `BlitPixels`
 
 ### Compositing
 
-- **`PushTarget`** — saves the current canvas as a render target and switches to an offscreen target of canvas dimensions. May be nested up to a small depth (e.g., 4).
-- **`PopTarget`** — restores the previously saved canvas target; the offscreen target's contents are retained.
-- **`CompositeTarget`** — composites the offscreen target (or a named source target) onto the active canvas using the specified blend mode, opacity, and matte mode. Blend is `Porter-Duff source-over` in non-premultiplied RGBA8.
+The offscreen target stack has an explicit maximum nesting depth of `MAX_TARGET_DEPTH = 8`. Offscreen target identifiers are 1-based stack depths: the first `PushTarget` from the root canvas creates target `1`, the next nested push creates target `2`, and so on. Programs that push beyond `MAX_TARGET_DEPTH`, pop an empty stack, leave targets unclosed at program end, or reference an unknown/active/not-yet-created source are rejected loudly at validation (`IrError::InvalidOpV2`) and at execution (`BackendError::V2State`).
+
+- **`PushTarget`** — saves the previously active canvas and switches to a fresh, transparent-black offscreen target of canvas dimensions with its own cleared depth buffers. Pushing at depth `d` assigns/initializes target id `d + 1`; reusing an id clears its previous contents.
+- **`PopTarget`** — restores the previously saved canvas target; the popped offscreen target's contents are retained (addressable by `CompositeTarget` by id) until the same id is pushed again.
+- **`CompositeTarget`** — composites the retained source target onto the active canvas using the specified blend mode, opacity (`0..=255`), and matte mode. The source and destination are handled as non-premultiplied RGBA8 pixels; the blend math matches `DrawQuad3D` (all `BlendMode` variants supported). The effective source alpha is `opacity/255 * matte_factor`, where `matte_factor` is:
+  - `alpha`: `src_alpha`
+  - `luminance`: `luma(straight_src_rgb) * src_alpha`
+  - `alpha_inverted`: `1 - src_alpha`
+  - `luminance_inverted`: `(1 - luma(straight_src_rgb)) * src_alpha`
+
+  Compositing is a 2D display-space operation: it does not modify the destination depth buffers. Display `PostOp` instructions are permitted on a pushed offscreen target while a shutter accumulation is active, but still rejected on the root canvas inside `BeginShutter`.
 
 ### Post-process / optics operations (`post_op`, `begin_shutter`, `end_shutter_sample`)
 
@@ -293,4 +301,6 @@ dst_in
 # Matte mode tokens (lowercase, one per line in .rir):
 alpha
 luminance
+alpha_inverted
+luminance_inverted
 ```

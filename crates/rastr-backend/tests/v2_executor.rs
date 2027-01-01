@@ -264,17 +264,23 @@ fn executor_reports_explicit_errors_for_invalid_use() -> Result<(), Box<dyn std:
         Err(BackendError::MissingCamera { op_index: 0 })
     );
 
-    let unsupported = ProgramV2 {
+    let unbalanced_push = ProgramV2 {
         header: header(8, 8),
         ops: vec![OpV2::PushTarget],
     };
-    assert_eq!(
-        execute_frame_v2(&unsupported, &pool),
-        Err(BackendError::UnsupportedV2Op {
-            op_index: 0,
-            op: "push_target"
-        })
-    );
+    assert!(matches!(
+        execute_frame_v2(&unbalanced_push, &pool),
+        Err(BackendError::Ir(IrError::InvalidOpV2 { op_index: 0, .. }))
+    ));
+
+    let underflow_pop = ProgramV2 {
+        header: header(8, 8),
+        ops: vec![OpV2::PopTarget],
+    };
+    assert!(matches!(
+        execute_frame_v2(&underflow_pop, &pool),
+        Err(BackendError::Ir(IrError::InvalidOpV2 { op_index: 0, .. }))
+    ));
 
     let difference = ProgramV2 {
         header: header(8, 8),

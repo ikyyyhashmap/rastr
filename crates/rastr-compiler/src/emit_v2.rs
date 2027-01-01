@@ -11,8 +11,8 @@
 
 use rastr_ir::FrameHeader;
 use rastr_ir::v2::{
-    BlendMode as BlendModeV2, CameraV2, ColorSpace, DrawQuad3DV2, MaskMode as MaskModeV2, OpV2,
-    PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
+    BlendMode as BlendModeV2, CameraV2, ColorSpace, DrawQuad3DV2, MaskMode as MaskModeV2,
+    MatteMode, OpV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -241,10 +241,8 @@ impl V2SceneCompiler {
                 let simulated = evaluate_scene_simulated(&self.expanded, sample_time, &self.baked)?;
                 let worlds =
                     resolve_world_matrices(&self.scene, &self.expanded, &simulated, sample_time)?;
-                ops.push(OpV2::SetCamera(resolve_camera_v2(
-                    &self.scene,
-                    sample_time,
-                )?));
+                let sample_camera = resolve_camera_v2(&self.scene, sample_time)?;
+                ops.push(OpV2::SetCamera(sample_camera));
                 for (index, ((meta, item), cached_quad)) in self
                     .expanded
                     .iter()
@@ -263,7 +261,15 @@ impl V2SceneCompiler {
                     let Some(world_s) = worlds.get(resolved.id.as_str()).copied() else {
                         continue;
                     };
-                    emit_draw_quad(&mut ops, meta, resolved, quad, world_s)?;
+                    emit_draw_quad(
+                        &mut ops,
+                        meta,
+                        resolved,
+                        quad,
+                        world_s,
+                        &sample_camera,
+                        self.scene.height,
+                    )?;
                 }
                 ops.push(OpV2::EndShutterSample);
             }
@@ -306,7 +312,8 @@ impl V2SceneCompiler {
             ops.push(OpV2::Clear {
                 rgb: self.scene.background.0,
             });
-            ops.push(OpV2::SetCamera(resolve_camera_v2(&self.scene, frame_time)?));
+            let frame_camera = resolve_camera_v2(&self.scene, frame_time)?;
+            ops.push(OpV2::SetCamera(frame_camera));
             for ((meta, item), cached_quad) in self
                 .expanded
                 .iter()
@@ -320,7 +327,15 @@ impl V2SceneCompiler {
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
                     continue;
                 };
-                emit_draw_quad(&mut ops, meta, resolved, quad, world)?;
+                emit_draw_quad(
+                    &mut ops,
+                    meta,
+                    resolved,
+                    quad,
+                    world,
+                    &frame_camera,
+                    self.scene.height,
+                )?;
             }
         }
 
@@ -505,7 +520,7 @@ fn source_cache_key(
     hasher.update((dim[0].to_bits()).to_le_bytes());
     hasher.update((dim[1].to_bits()).to_le_bytes());
     hasher.update(resolved.rgb.0);
-    hasher.update(format!("{:?}", meta.effects).as_bytes());
+    hasher.update(format!("{:?}", baked_effects(meta)).as_bytes());
     hasher.update(format!("{:?}", meta.sampling).as_bytes());
     hasher.update(max_source_dim.to_le_bytes());
     if let Some(mask) = &meta.mask {
@@ -557,10 +572,8 @@ fn build_element_texture(
     ];
     let local_time = meta.time_remap.local_time_f64(time);
     let base = build_unpadded_source(scene, assets, meta, resolved, time, dim, scaled_dim, factor)?;
-    let scaled_effects: Vec<EffectSpec> = meta
-        .effects
+    let scaled_effects: Vec<EffectSpec> = baked_effects(meta)
         .iter()
-        .filter(|effect| !matches!(effect, EffectSpec::MotionBlur { .. }))
         .map(|effect| scale_effect(effect, factor))
         .collect();
     let mut source = base;
@@ -659,6 +672,8 @@ fn emit_draw_quad(
     resolved: &ResolvedElement,
     quad: &CachedQuad,
     world: crate::scene3d::Mat4,
+    camera: &CameraV2,
+    frame_height: u32,
 ) -> Result<(), CompileError> {
     let dim = resolved.dim;
     let rx = if quad.center_dim[0] > 0.0 {
@@ -684,6 +699,44 @@ fn emit_draw_quad(
         return Ok(());
     }
     let blend = map_blend(&resolved.id, meta.blend)?;
+    if let Some(deferred) = deferred_effects(meta) {
+        let local_width = local_max[0] - local_min[0];
+        let local_height = local_max[1] - local_min[1];
+        let screen_scale = deferred_screen_scale(
+            &corners,
+            local_width,
+            local_height,
+            camera,
+            frame_height,
+            &resolved.id,
+        )?;
+        let mut post_ops = Vec::with_capacity(deferred.len());
+        for effect in deferred {
+            post_ops.push(scaled_deferred_post_op(effect, screen_scale, &resolved.id)?);
+        }
+        ops.push(OpV2::PushTarget);
+        ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
+            corners,
+            texture: Some(quad.texture_id),
+            tint: [255, 255, 255, 255],
+            opacity: 255,
+            blend: BlendModeV2::SrcOver,
+            mask: None,
+            mask_mode: MaskModeV2::Alpha,
+            depth_test: false,
+        }));
+        for post_op in post_ops {
+            ops.push(OpV2::PostOp(post_op));
+        }
+        ops.push(OpV2::PopTarget);
+        ops.push(OpV2::CompositeTarget {
+            source: 1,
+            blend,
+            opacity,
+            matte: MatteMode::Alpha,
+        });
+        return Ok(());
+    }
     ops.push(OpV2::DrawQuad3D(DrawQuad3DV2 {
         corners,
         texture: Some(quad.texture_id),
@@ -695,6 +748,198 @@ fn emit_draw_quad(
         depth_test: meta.depth_test,
     }));
     Ok(())
+}
+
+fn is_deferred_effect(effect: &EffectSpec) -> bool {
+    matches!(
+        effect,
+        EffectSpec::Glow { .. } | EffectSpec::GaussianBlur { .. }
+    )
+}
+
+fn deferred_effects(meta: &ExpandedElement) -> Option<Vec<&EffectSpec>> {
+    let mut deferred = Vec::new();
+    for effect in &meta.effects {
+        if matches!(effect, EffectSpec::MotionBlur { .. }) {
+            continue;
+        }
+        if is_deferred_effect(effect) {
+            deferred.push(effect);
+        } else {
+            return None;
+        }
+    }
+    if deferred.is_empty() {
+        None
+    } else {
+        Some(deferred)
+    }
+}
+
+fn baked_effects(meta: &ExpandedElement) -> Vec<EffectSpec> {
+    let defer = deferred_effects(meta).is_some();
+    meta.effects
+        .iter()
+        .filter(|effect| !matches!(effect, EffectSpec::MotionBlur { .. }))
+        .filter(|effect| !(defer && is_deferred_effect(effect)))
+        .cloned()
+        .collect()
+}
+
+fn deferred_screen_scale(
+    corners: &[[f64; 3]; 4],
+    local_width: f64,
+    local_height: f64,
+    camera: &CameraV2,
+    frame_height: u32,
+    id: &str,
+) -> Result<f64, CompileError> {
+    let err = |message: String| CompileError::InvalidGeometry {
+        id: id.to_string(),
+        message,
+    };
+    if !local_width.is_finite()
+        || !local_height.is_finite()
+        || local_width <= 0.0
+        || local_height <= 0.0
+    {
+        return Err(err(format!(
+            "deferred effect quad has degenerate local extent {local_width}x{local_height}"
+        )));
+    }
+    for (index, corner) in corners.iter().enumerate() {
+        if corner.iter().any(|value| !value.is_finite()) {
+            return Err(err(format!(
+                "deferred effect quad corner {index} has a non-finite coordinate"
+            )));
+        }
+    }
+    let edge_width = distance3(corners[0], corners[1]);
+    let edge_height = distance3(corners[0], corners[3]);
+    if !edge_width.is_finite() || !edge_height.is_finite() {
+        return Err(err(
+            "deferred effect quad edge length is not finite".to_string()
+        ));
+    }
+    let world_scale = ((edge_width / local_width) * (edge_height / local_height)).sqrt();
+    if !world_scale.is_finite() {
+        return Err(err("deferred effect world scale is not finite".to_string()));
+    }
+    let direction = [
+        camera.target[0] - camera.pos[0],
+        camera.target[1] - camera.pos[1],
+        camera.target[2] - camera.pos[2],
+    ];
+    let direction_len = dot3(direction, direction).sqrt();
+    if !direction_len.is_finite() || direction_len <= 1.0e-12 {
+        return Err(err("camera view direction is degenerate".to_string()));
+    }
+    let forward = [
+        direction[0] / direction_len,
+        direction[1] / direction_len,
+        direction[2] / direction_len,
+    ];
+    let center = [
+        (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) * 0.25,
+        (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) * 0.25,
+        (corners[0][2] + corners[1][2] + corners[2][2] + corners[3][2]) * 0.25,
+    ];
+    let relative = [
+        center[0] - camera.pos[0],
+        center[1] - camera.pos[1],
+        center[2] - camera.pos[2],
+    ];
+    let cam_z = dot3(relative, forward);
+    if !cam_z.is_finite() || cam_z <= 0.0 {
+        return Err(err(format!(
+            "deferred effect camera depth must be finite and positive, found {cam_z}"
+        )));
+    }
+    let (sin_half, cos_half) = sin_cos_deg(camera.fov_deg * 0.5);
+    if sin_half.abs() <= 1.0e-12 {
+        return Err(err(format!(
+            "camera fov_deg {} is degenerate",
+            camera.fov_deg
+        )));
+    }
+    let focal = cos_half / sin_half;
+    if !focal.is_finite() || focal <= 0.0 {
+        return Err(err(format!(
+            "camera fov_deg {} yields a degenerate focal length",
+            camera.fov_deg
+        )));
+    }
+    let px_per_world = focal * f64::from(frame_height) * 0.5 / cam_z;
+    if !px_per_world.is_finite() || px_per_world <= 0.0 {
+        return Err(err(format!(
+            "deferred effect perspective scale must be finite and positive, found {px_per_world}"
+        )));
+    }
+    let screen_scale = world_scale * px_per_world;
+    if !screen_scale.is_finite() {
+        return Err(err(
+            "deferred effect local-to-pixel scale is not finite".to_string()
+        ));
+    }
+    Ok(screen_scale.max(0.0))
+}
+
+fn scaled_deferred_post_op(
+    effect: &EffectSpec,
+    screen_scale: f64,
+    id: &str,
+) -> Result<PostOpV2, CompileError> {
+    let scaled = match effect {
+        EffectSpec::GaussianBlur { radius } => EffectSpec::GaussianBlur {
+            radius: scaled_effect_radius(*radius, screen_scale, id)?,
+        },
+        EffectSpec::Glow {
+            threshold,
+            softness,
+            radius,
+            intensity,
+            color,
+        } => EffectSpec::Glow {
+            threshold: *threshold,
+            softness: *softness,
+            radius: scaled_effect_radius(*radius, screen_scale, id)?,
+            intensity: *intensity,
+            color: *color,
+        },
+        other => {
+            return Err(CompileError::InvalidEffect {
+                id: id.to_string(),
+                message: format!(
+                    "deferred element effect `{other:?}` is not glow or gaussian_blur"
+                ),
+            });
+        }
+    };
+    map_post_effect(&scaled)
+}
+
+fn scaled_effect_radius(radius: f64, screen_scale: f64, id: &str) -> Result<f64, CompileError> {
+    let effective = radius * screen_scale;
+    if !effective.is_finite() {
+        return Err(CompileError::InvalidEffect {
+            id: id.to_string(),
+            message: format!(
+                "deferred effect radius {radius} scaled by {screen_scale} is not finite"
+            ),
+        });
+    }
+    Ok(effective.max(0.0))
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn distance3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 fn resolve_camera_v2(scene: &NormalizedScene, time: f64) -> Result<CameraV2, CompileError> {
@@ -1293,6 +1538,165 @@ post_effects:
         let (program, pool) = compile_frame_to_v2(&scene, 0)?;
         let rgba = execute_frame_v2(&program, &pool)?;
         assert_eq!(rgba.len(), 32 * 32 * 4);
+        Ok(())
+    }
+
+    fn require_op(program: &ProgramV2, name: &str, predicate: impl Fn(&OpV2) -> bool) -> usize {
+        match program.ops.iter().position(predicate) {
+            Some(index) => index,
+            None => panic!("expected {name} in frame program: {:#?}", program.ops),
+        }
+    }
+
+    #[test]
+    fn glow_element_emits_deferred_target_chain() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 1, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 35.489
+  near: 1
+  far: 1000
+elements:
+  - id: glow_card
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [16, 16]
+    dim: [32, 32]
+    fill: "#ffffff"
+    effects:
+      - type: glow
+        threshold: 0.5
+        softness: 0.2
+        radius: 3.0
+        intensity: 1.0
+        color: "#ffcc00"
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, _pool) = compile_frame_to_v2(&scene, 0)?;
+        let push = require_op(&program, "PushTarget", |op| matches!(op, OpV2::PushTarget));
+        let draw = require_op(&program, "DrawQuad3D", |op| {
+            matches!(op, OpV2::DrawQuad3D(_))
+        });
+        let post = require_op(&program, "PostOp(Glow)", |op| {
+            matches!(op, OpV2::PostOp(PostOpV2::Glow { .. }))
+        });
+        let pop = require_op(&program, "PopTarget", |op| matches!(op, OpV2::PopTarget));
+        let composite = require_op(&program, "CompositeTarget", |op| {
+            matches!(
+                op,
+                OpV2::CompositeTarget {
+                    source: 1,
+                    blend: BlendModeV2::SrcOver,
+                    opacity: 255,
+                    matte: MatteMode::Alpha,
+                }
+            )
+        });
+        assert!(
+            push < draw && draw < post && post < pop && pop < composite,
+            "unexpected glow op order: {:#?}",
+            program.ops
+        );
+        if let OpV2::DrawQuad3D(quad) = &program.ops[draw] {
+            assert_eq!(quad.opacity, 255);
+            assert_eq!(quad.tint, [255, 255, 255, 255]);
+            assert_eq!(quad.blend, BlendModeV2::SrcOver);
+            assert!(!quad.depth_test);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gaussian_blur_element_emits_deferred_target_chain() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 1, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 35.489
+  near: 1
+  far: 1000
+elements:
+  - id: blurred_card
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [16, 16]
+    dim: [32, 32]
+    fill: "#ffffff"
+    effects:
+      - type: gaussian_blur
+        radius: 4.0
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, _pool) = compile_frame_to_v2(&scene, 0)?;
+        let push = require_op(&program, "PushTarget", |op| matches!(op, OpV2::PushTarget));
+        let draw = require_op(&program, "DrawQuad3D", |op| {
+            matches!(op, OpV2::DrawQuad3D(_))
+        });
+        let post = require_op(&program, "PostOp(GaussianBlur)", |op| {
+            matches!(op, OpV2::PostOp(PostOpV2::GaussianBlur { .. }))
+        });
+        let pop = require_op(&program, "PopTarget", |op| matches!(op, OpV2::PopTarget));
+        let composite = require_op(&program, "CompositeTarget", |op| {
+            matches!(
+                op,
+                OpV2::CompositeTarget {
+                    source: 1,
+                    blend: BlendModeV2::SrcOver,
+                    opacity: 255,
+                    matte: MatteMode::Alpha,
+                }
+            )
+        });
+        assert!(
+            push < draw && draw < post && post < pop && pop < composite,
+            "unexpected gaussian_blur op order: {:#?}",
+            program.ops
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plain_element_emits_only_draw_quad3d() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = r##"
+canvas: {width: 64, height: 64, fps: 30/1, frames: 1, background: "#000000"}
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 35.489
+  near: 1
+  far: 1000
+elements:
+  - id: plain_card
+    range: [0, 1]
+    is_3d: true
+    pos: [32, 32]
+    anchor: [16, 16]
+    dim: [32, 32]
+    fill: "#ffffff"
+"##;
+        let scene = compile_scene(yaml)?;
+        let (program, _pool) = compile_frame_to_v2(&scene, 0)?;
+        assert_eq!(
+            program
+                .ops
+                .iter()
+                .filter(|op| matches!(op, OpV2::DrawQuad3D(_)))
+                .count(),
+            1
+        );
+        assert!(!program.ops.iter().any(|op| matches!(
+            op,
+            OpV2::PushTarget | OpV2::PopTarget | OpV2::CompositeTarget { .. } | OpV2::PostOp(_)
+        )));
         Ok(())
     }
 }

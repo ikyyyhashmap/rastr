@@ -3,8 +3,8 @@
 
 use rastr_backend::{execute_frame_v2, execute_frame_v2_gpu, probe_gpu_adapter};
 use rastr_ir::v2::{
-    BlendMode, CameraV2, DrawQuad3DV2, MaskMode, OpV2, PixelFormat, ProgramV2, ResourcePoolV2,
-    TextureV2,
+    BlendMode, CameraV2, DrawQuad3DV2, MaskMode, MatteMode, OpV2, PixelFormat, ProgramV2,
+    ResourcePoolV2, TextureV2,
 };
 use rastr_ir::{FrameHeader, Rational};
 
@@ -458,6 +458,192 @@ fn gpu_v2_blend_mask_depth_and_persistent_cache_match_cpu() -> Result<(), Box<dy
             .sum::<f64>()
             / cpu.len() as f64;
         assert!(mae <= 1.0, "MAE {mae} > 1.0");
+    }
+    Ok(())
+}
+
+fn assert_gpu_parity(
+    label: &str,
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cpu = execute_frame_v2(program, pool)?;
+    let gpu = execute_frame_v2_gpu(program, pool)?;
+    assert_eq!(cpu.len(), gpu.len(), "{label}: buffer length mismatch");
+    let mut total_diff = 0_u64;
+    let mut max_diff = 0_u64;
+    for (cpu_channel, gpu_channel) in cpu.iter().zip(gpu.iter()) {
+        let diff = u64::from(cpu_channel.abs_diff(*gpu_channel));
+        total_diff += diff;
+        max_diff = max_diff.max(diff);
+    }
+    let mae = total_diff as f64 / cpu.len() as f64;
+    println!("target-stack parity `{label}`: MAE={mae:.6} max_diff={max_diff}");
+    assert!(
+        mae <= 1.0,
+        "{label}: target-stack GPU parity MAE must be <= 1.0 code value, got {mae:.6} (max_diff={max_diff})"
+    );
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_target_stack_nested_targets_blends_opacity_and_matte_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let texture = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..16)
+            .flat_map(|i| {
+                let x = (i % 4) as u8;
+                let y = (i / 4) as u8;
+                [
+                    40 + x * 55,
+                    30 + y * 60,
+                    200 - x * 35 - y * 15,
+                    if (x + y) % 2 == 0 { 235 } else { 140 },
+                ]
+            })
+            .collect(),
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 20.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let header = FrameHeader {
+        width: 40,
+        height: 40,
+        frame_index: 0,
+        rate: Rational { num: 24, den: 1 },
+    };
+    let quad = |cx: f64, cy: f64, half: f64, tint: [u8; 4], opacity: u8| DrawQuad3DV2 {
+        corners: [
+            [cx - half, cy + half, 0.0],
+            [cx + half, cy + half, 0.0],
+            [cx + half, cy - half, 0.0],
+            [cx - half, cy - half, 0.0],
+        ],
+        texture: None,
+        tint,
+        opacity,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: false,
+    };
+    let textured_quad = |cx: f64, cy: f64, half: f64, opacity: u8| DrawQuad3DV2 {
+        corners: [
+            [cx - half, cy + half, 0.0],
+            [cx + half, cy + half, 0.0],
+            [cx + half, cy - half, 0.0],
+            [cx - half, cy - half, 0.0],
+        ],
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: false,
+    };
+
+    // Nested targets: target 2 composites into target 1, then target 1 onto root.
+    let nested = ProgramV2 {
+        header,
+        ops: vec![
+            OpV2::Clear { rgb: [30, 45, 60] },
+            OpV2::SetCamera(camera),
+            OpV2::PushTarget,
+            OpV2::DrawQuad3D(quad(-1.5, 1.5, 4.0, [220, 80, 50, 200], 230)),
+            OpV2::PushTarget,
+            OpV2::DrawQuad3D(textured_quad(2.0, -1.0, 4.5, 210)),
+            OpV2::PopTarget,
+            OpV2::CompositeTarget {
+                source: 2,
+                blend: BlendMode::Multiply,
+                opacity: 180,
+                matte: MatteMode::Luminance,
+            },
+            OpV2::PopTarget,
+            OpV2::CompositeTarget {
+                source: 1,
+                blend: BlendMode::Screen,
+                opacity: 220,
+                matte: MatteMode::LuminanceInverted,
+            },
+        ],
+    };
+    assert_gpu_parity("nested-targets", &nested, &pool)?;
+
+    for blend in [
+        BlendMode::SrcOver,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::SrcIn,
+        BlendMode::SrcOut,
+        BlendMode::DstIn,
+        BlendMode::Difference,
+        BlendMode::Add,
+    ] {
+        let program = ProgramV2 {
+            header,
+            ops: vec![
+                OpV2::Clear {
+                    rgb: [70, 110, 150],
+                },
+                OpV2::SetCamera(camera),
+                OpV2::PushTarget,
+                OpV2::DrawQuad3D(textured_quad(0.5, 0.5, 5.0, 205)),
+                OpV2::PopTarget,
+                OpV2::CompositeTarget {
+                    source: 1,
+                    blend,
+                    opacity: 170,
+                    matte: MatteMode::Alpha,
+                },
+            ],
+        };
+        assert_gpu_parity(&format!("blend-{}", blend.token()), &program, &pool)?;
+    }
+
+    for matte in [
+        MatteMode::Alpha,
+        MatteMode::Luminance,
+        MatteMode::AlphaInverted,
+        MatteMode::LuminanceInverted,
+    ] {
+        let program = ProgramV2 {
+            header,
+            ops: vec![
+                OpV2::Clear { rgb: [20, 90, 40] },
+                OpV2::SetCamera(camera),
+                OpV2::PushTarget,
+                OpV2::DrawQuad3D(textured_quad(1.0, -0.5, 5.5, 220)),
+                OpV2::PopTarget,
+                OpV2::CompositeTarget {
+                    source: 1,
+                    blend: BlendMode::SrcOver,
+                    opacity: 190,
+                    matte,
+                },
+            ],
+        };
+        assert_gpu_parity(&format!("matte-{}", matte.token()), &program, &pool)?;
     }
     Ok(())
 }

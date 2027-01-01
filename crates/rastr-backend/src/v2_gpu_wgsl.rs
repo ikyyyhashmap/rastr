@@ -239,6 +239,94 @@ fn fs_main(in: VsOut) -> FsOut {
 }
 "#;
 
+pub(crate) const COMPOSITE_TARGET_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // opacity, matte_mode, blend_mode, 0
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_dst: texture_2d<f32>;
+
+fn composite_blend_channel(mode: i32, src: f32, dst: f32) -> f32 {
+    if (mode == 1) {
+        return src * dst;
+    }
+    if (mode == 2) {
+        return 1.0 - (1.0 - src) * (1.0 - dst);
+    }
+    if (mode == 3) {
+        if (dst < 0.5) {
+            return 2.0 * src * dst;
+        }
+        return 1.0 - 2.0 * (1.0 - src) * (1.0 - dst);
+    }
+    if (mode == 7) {
+        return abs(src - dst);
+    }
+    if (mode == 8) {
+        return min(src + dst, 1.0);
+    }
+    return src;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_dst));
+    let c = pixel_coord(pos, dims);
+    let src = textureLoad(t_src, c, 0);
+    let dst = textureLoad(t_dst, c, 0);
+    let opacity = p.x;
+    let matte_mode = i32(p.y + 0.5);
+    let blend_mode = i32(p.z + 0.5);
+    let src_alpha = clamp(src.a, 0.0, 1.0);
+    var src_straight = vec3<f32>(0.0);
+    if (src_alpha > 1.0e-12) {
+        src_straight = clamp(src.rgb / src_alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let luma = 0.2126 * src_straight.r + 0.7152 * src_straight.g + 0.0722 * src_straight.b;
+    var matte_factor = src_alpha;
+    if (matte_mode == 1) {
+        matte_factor = luma * src_alpha;
+    } else if (matte_mode == 2) {
+        matte_factor = 1.0 - src_alpha;
+    } else if (matte_mode == 3) {
+        matte_factor = (1.0 - luma) * src_alpha;
+    }
+    let src_eff_a = clamp(opacity * matte_factor, 0.0, 1.0);
+    if (src_eff_a <= 0.0) {
+        discard;
+    }
+    let dst_a = clamp(dst.a, 0.0, 1.0);
+    var dst_straight = vec3<f32>(0.0);
+    if (dst_a > 1.0e-12) {
+        dst_straight = dst.rgb / dst_a;
+    }
+    var out_premul = vec3<f32>(0.0);
+    var out_a = 0.0;
+    if (blend_mode == 4) {
+        out_premul = src_straight * src_eff_a * dst_a;
+        out_a = src_eff_a * dst_a;
+    } else if (blend_mode == 5) {
+        out_premul = src_straight * src_eff_a * (1.0 - dst_a);
+        out_a = src_eff_a * (1.0 - dst_a);
+    } else if (blend_mode == 6) {
+        out_premul = dst.rgb * src_eff_a;
+        out_a = dst_a * src_eff_a;
+    } else {
+        for (var ch = 0; ch < 3; ch = ch + 1) {
+            let blended = composite_blend_channel(blend_mode, src_straight[ch], dst_straight[ch]);
+            out_premul[ch] = src_eff_a * (1.0 - dst_a) * src_straight[ch]
+                + src_eff_a * dst_a * blended
+                + (1.0 - src_eff_a) * dst.rgb[ch];
+        }
+        out_a = clamp(src_eff_a + dst_a * (1.0 - src_eff_a), 0.0, 1.0);
+    }
+    return vec4<f32>(
+        clamp(out_premul.r, 0.0, 1.0),
+        clamp(out_premul.g, 0.0, 1.0),
+        clamp(out_premul.b, 0.0, 1.0),
+        clamp(out_a, 0.0, 1.0),
+    );
+}
+"#;
+
 pub(crate) const COPY_SHADER: &str = r#"
 @group(0) @binding(0) var<uniform> p: vec4<f32>;
 @group(0) @binding(1) var t0: texture_2d<f32>;

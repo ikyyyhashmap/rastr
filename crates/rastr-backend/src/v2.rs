@@ -19,8 +19,8 @@ use rastr_ir::post::{
     display_rgba_to_hdr, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
-    BlendMode, CameraV2, DrawQuad3DV2, MaskMode, OpV2, PixelFormat, PostOpV2, ProgramV2,
-    ResourcePoolV2, TextureV2,
+    BlendMode, CameraV2, DrawQuad3DV2, MAX_TARGET_DEPTH, MaskMode, MatteMode, OpV2, PixelFormat,
+    PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
 };
 use rastr_ir::{FrameHeader, IrError};
 use std::collections::BTreeMap;
@@ -74,6 +74,9 @@ fn execute_frame_v2_inner(
         })?;
 
     let mut canvas = Canvas::new(width, height, total_bytes, pixels);
+    let mut suspended: Vec<Canvas> = Vec::new();
+    let mut retained: Vec<Option<Canvas>> = (0..=MAX_TARGET_DEPTH).map(|_| None).collect();
+    let mut max_created_target: usize = 0;
     let mut camera: Option<CameraFrame> = None;
     let mut accum: Option<Accum> = None;
     let mut texture_opaque: BTreeMap<u32, bool> = BTreeMap::new();
@@ -284,10 +287,10 @@ fn execute_frame_v2_inner(
                     canvas.reset_depth();
                 }
                 _ => {
-                    if accum.is_some() {
+                    if accum.is_some() && suspended.is_empty() {
                         return Err(BackendError::V2State {
                             op_index,
-                            message: "display post op cannot run inside shutter accumulation"
+                            message: "display post op on the root canvas cannot run inside shutter accumulation"
                                 .to_string(),
                         });
                     }
@@ -364,23 +367,78 @@ fn execute_frame_v2_inner(
                 state.count += 1;
                 canvas.clear_transparent();
             }
-            OpV2::CompositeTarget { .. } => {
-                return Err(BackendError::UnsupportedV2Op {
-                    op_index,
-                    op: "composite_target",
-                });
+            OpV2::CompositeTarget {
+                source,
+                blend,
+                opacity,
+                matte,
+            } => {
+                let active_id = suspended.len();
+                let source_id = *source as usize;
+                if source_id == 0 || source_id > MAX_TARGET_DEPTH {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!("composite_target references unknown target id {source}"),
+                    });
+                }
+                if source_id <= active_id {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "composite_target source {source} is an active target on the stack"
+                        ),
+                    });
+                }
+                if source_id > max_created_target {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "composite_target references never-pushed target id {source}"
+                        ),
+                    });
+                }
+                let Some(source_canvas) = retained[source_id].as_ref() else {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "composite_target source target {source} is no longer retained"
+                        ),
+                    });
+                };
+                composite_target_canvas(&mut canvas, source_canvas, *blend, *opacity, *matte);
             }
             OpV2::PushTarget => {
-                return Err(BackendError::UnsupportedV2Op {
-                    op_index,
-                    op: "push_target",
-                });
+                let depth = suspended.len();
+                if depth >= MAX_TARGET_DEPTH {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "push_target exceeds maximum render-target depth {MAX_TARGET_DEPTH}"
+                        ),
+                    });
+                }
+                let new_id = depth + 1;
+                let mut new_canvas = match retained[new_id].take() {
+                    Some(mut existing) => {
+                        existing.clear_transparent();
+                        existing
+                    }
+                    None => Canvas::new(width, height, total_bytes, pixels),
+                };
+                std::mem::swap(&mut canvas, &mut new_canvas);
+                suspended.push(new_canvas);
+                max_created_target = max_created_target.max(new_id);
             }
             OpV2::PopTarget => {
-                return Err(BackendError::UnsupportedV2Op {
-                    op_index,
-                    op: "pop_target",
-                });
+                let Some(mut previous) = suspended.pop() else {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: "pop_target underflows the render-target stack".to_string(),
+                    });
+                };
+                let finished_id = suspended.len() + 1;
+                std::mem::swap(&mut canvas, &mut previous);
+                retained[finished_id] = Some(previous);
             }
         }
     }
@@ -952,6 +1010,93 @@ fn rasterize_triangle(
                 }
             }
         }
+    }
+}
+
+fn matte_value(matte: MatteMode, straight: [f64; 3], alpha: f64) -> f64 {
+    let luma = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+    match matte {
+        MatteMode::Alpha => alpha,
+        MatteMode::Luminance => luma * alpha,
+        MatteMode::AlphaInverted => 1.0 - alpha,
+        MatteMode::LuminanceInverted => (1.0 - luma) * alpha,
+    }
+}
+
+fn composite_target_canvas(
+    dst_canvas: &mut Canvas,
+    src_canvas: &Canvas,
+    blend: BlendMode,
+    opacity: u8,
+    matte: MatteMode,
+) {
+    let opacity_f = f64::from(opacity) / 255.0;
+    for (dst_pixel, src_pixel) in dst_canvas
+        .framebuffer
+        .chunks_exact_mut(4)
+        .zip(src_canvas.framebuffer.chunks_exact(4))
+    {
+        let src_a = f64::from(src_pixel[3]) / 255.0;
+        let src_straight = [
+            f64::from(src_pixel[0]) / 255.0,
+            f64::from(src_pixel[1]) / 255.0,
+            f64::from(src_pixel[2]) / 255.0,
+        ];
+        let matte_factor = matte_value(matte, src_straight, src_a);
+        let src_eff_a = (opacity_f * matte_factor).clamp(0.0, 1.0);
+        if src_eff_a <= 0.0 {
+            continue;
+        }
+        let dst_a = f64::from(dst_pixel[3]) / 255.0;
+        let dst_straight = [
+            f64::from(dst_pixel[0]) / 255.0,
+            f64::from(dst_pixel[1]) / 255.0,
+            f64::from(dst_pixel[2]) / 255.0,
+        ];
+        let dst_premul = [
+            dst_straight[0] * dst_a,
+            dst_straight[1] * dst_a,
+            dst_straight[2] * dst_a,
+        ];
+        let (out_premul, out_a) = if opaque_like(blend) {
+            let mut out = [0.0_f64; 3];
+            for channel in 0..3 {
+                let blended = blend_channel(blend, src_straight[channel], dst_straight[channel]);
+                out[channel] = src_eff_a * (1.0 - dst_a) * src_straight[channel]
+                    + src_eff_a * dst_a * blended
+                    + (1.0 - src_eff_a) * dst_premul[channel];
+            }
+            let out_a = (src_eff_a + dst_a * (1.0 - src_eff_a)).clamp(0.0, 1.0);
+            (out, out_a)
+        } else {
+            coalesce_porter_duff(
+                blend,
+                [
+                    src_straight[0] * src_eff_a,
+                    src_straight[1] * src_eff_a,
+                    src_straight[2] * src_eff_a,
+                ],
+                src_eff_a,
+                dst_premul,
+                dst_a,
+            )
+        };
+        let (out_r, out_g, out_b) = if out_a <= 0.0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let inv = 1.0 / out_a;
+            (
+                (out_premul[0] * inv).clamp(0.0, 1.0),
+                (out_premul[1] * inv).clamp(0.0, 1.0),
+                (out_premul[2] * inv).clamp(0.0, 1.0),
+            )
+        };
+        dst_pixel.copy_from_slice(&[
+            to_u8(out_r),
+            to_u8(out_g),
+            to_u8(out_b),
+            to_u8(out_a.clamp(0.0, 1.0)),
+        ]);
     }
 }
 
