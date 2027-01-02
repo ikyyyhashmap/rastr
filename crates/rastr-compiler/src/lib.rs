@@ -45,6 +45,7 @@ pub mod sim;
 pub mod skeletal;
 pub mod spec;
 pub mod text;
+pub mod text3d;
 pub mod transform;
 
 pub use assets::{
@@ -97,6 +98,7 @@ pub use spec::{
     AnimScalar, AnimVec2, CanvasSpec, CompileError, Ease, ElementSpec, NormalizedElement,
     NormalizedScene, PhysicsSpec, RepeatSpec, SceneSpec,
 };
+pub use text3d::{Text3dMesh, Text3dSpec};
 pub use transform::{
     Affine2D, SceneNode, Transform2D, resolve_world_matrices, validate_parent_graph,
 };

@@ -294,14 +294,22 @@ camera3d:
   pyramid where downsample uses exact box-overlap resampling and each level is
   normalized Gaussian-blurred, then normalized weighted bilinear upsample and
   additive mix.
+- **Opt-in `hdr_bloom`:** `camera3d.hdr_bloom: {threshold, intensity, radius}`
+  (default off) emits `PostOpV2::HdrBloom` after `Exposure`/`Bloom` and before
+  `ToneMap`. Hard bright pass only fires strictly above `threshold > 1.0`
+  (`max(r,g,b) > threshold`), separable Gaussian blur (`sigma = radius / 2`,
+  half-width `ceil(3 * sigma)` clamped to 192, clamped edges), additive
+  `rgb + bloom * intensity` preserving alpha; SDR content at or below `1.0`
+  never blooms. Validation rejects `threshold <= 1.0`, `intensity` outside
+  `[0, 16]`, and `radius` outside `(0, 64]`.
 - **Tone maps:** `none` (linear clamp), `reinhard` (`x/(1+x)`), `aces_filmic`
   (Narkowicz 2015 fitted curve), `agx` (log encoding + inset/outset matrices +
   smooth sigmoid).
 - Physical `shutter.samples > 1` conflicts explicitly with global
   `post_effects` `motion_blur`, and `lens` conflicts with legacy `dof`.
 - `plan_summary` prints `camera_optics` exposure/tone_map plus `shutter`,
-  `shutter_adaptive`, `lens`, `lens_distortion` (when active), and `bloom`
-  lines when active.
+  `shutter_adaptive`, `lens`, `lens_distortion` (when active), `bloom`, and
+  `hdr_bloom` lines when active.
 - Resampling / sub-range rendering: `compile_scene_at_times(scene, times,
   fps)` evaluates full keyframe tracks at exact continuous times without
   slicing/clamping outer keys. `tools/convert_keyflow.py
@@ -435,4 +443,42 @@ elements:
 - **Color pipeline**: `.cube` `lut3d` accepts `interpolation: trilinear | tetrahedral` (default trilinear). `curves` accepts optional `hue_vs_sat` (hue fraction -> saturation multiplier in `[0, 2]`, identity `1.0`) and `hue_vs_hue` (hue fraction -> offset turns in `[-1, 1]`, identity `0.0`) baked with the monotone cubic spline at 1024 samples. Global `hsl_qualifier` (aliases `hsl_key`/`chroma_key`) builds a display-space chroma-key matte with `matte_mode: alpha | alpha_inverted | luma | luma_inverted`. Scene-level `working_space: linear_rec709 | acescg` (default `linear_rec709`) converts the linear-HDR buffer to ACEScg around grading and back to Rec.709 before tone mapping using explicit matrices. **PQ/HLG are not implemented.**
 - **Vector DrawPath**: `ShapeSpec::SvgPath` accepts `data` as a string or morph keyframe list `[{frame, data}]` (compatible topology required; incompatible command topology fails loudly), `stroke.join`, `stroke.cap`, `dash`, `dash_offset`, and existing trim channels. For plain 2D `svg_path` elements (no camera3d/parent/mask/effects, Normal blend), the emitter lowers `PathV2` (content-addressed in `ResourcePoolV2.paths`) + `OpV2::DrawPath` instead of rasterizing a texture; complex/3D cases keep the texture fallback. Trim offset wrapping emits up to two disjoint `DrawPath` ops; CPU and GPU share 4x4 supersampled nonzero-winding fill/stroke coverage (`MAE <= 1.0`).
 - **Plan accuracy**: `--plan` prints light `range`/spot cone fields, `working_space` conversion when opted in, `svg_path` static/morph/dash/join/cap/trim lines, `lut3d` interpolation token, hue-curve identity/control points, and the `hsl_qualifier` matte formula.
-- **Ecosystem**: `rastr schema [--kind scene|plan|scopes|all]` exports deterministic JSON Schema (draft 2020-12) documents; Python/TypeScript thin CLI JSON wrappers live under `bindings/`; library entry points are documented in `docs/library-api.md`. `.rseq` v2 format version is 7 (adds `paths` and `hue_curves` pools); IR v0.2 binary format version is 3.
+- **Ecosystem**: `rastr schema [--kind scene|plan|scopes|all]` exports deterministic JSON Schema (draft 2020-12) documents; Python/TypeScript thin CLI JSON wrappers live under `bindings/`; library entry points are documented in `docs/library-api.md`. `.rseq` v2 format version is 8 (adds `paths`, `hue_curves`, and `instances` pools); IR v0.2 binary format version is 3.
+
+## Wave C — instanced DrawMesh3D, AOV export, hdr_bloom, 3D extruded text
+
+- **Instanced `model3d`:** `shape.instances` accepts exactly one of an explicit
+  `list` or a deterministic procedural `grid` (`count: [nx, ny, nz]`,
+  `spacing`, optional `origin`, `seed`, `jitter`, `scale`, `tint`). Grid cells
+  are enumerated `z` outer, `y`, `x` inner as `origin + index * spacing` plus
+  deterministic `SplitMix64(seed)` per-axis jitter in `[-jitter, jitter]`.
+  Each placement carries a local affine matrix
+  `T(pos) * Rx(rot_x) * Ry(rot_y) * Rz(rot_z) * S(scale)` multiplied by the
+  element's resolved 3D world matrix, and a linear RGBA tint multiplier
+  (RGB scales `base_color` and `emissive`, including HDR values `> 1.0`;
+  alpha scales op opacity). The emitter interns one content-addressed
+  `InstanceBufferV2` per frame into `ResourcePoolV2.instances` (deduplicated
+  by SHA-256) and lowers the element to a single `OpV2::DrawMesh3DInstanced`
+  replacing `N` separate `DrawMesh3D` ops, keeping `.rseq` tiny for hundreds
+  or thousands of identical blocks. Invalid/zero/negative counts, overflowing
+  products, zero/degenerate scales, negative tint RGB, tint alpha outside
+  `[0, 1]`, empty lists, both/neither `list`/`grid`, and unknown keys all fail
+  loudly. CPU golden and `wgpu` hardware-instanced rendering (including
+  shadows, PBR, point/spot lights, and per-instance opacity runs) assert
+  `MAE <= 1.0`.
+- **3D extruded block text (`shape.type: text3d`):** deterministic voxel
+  rasterization of the built-in `font8x8` font extruded into a watertight mesh
+  with outward per-face normals, centered at the local origin (`x` occupied
+  glyph columns, `y` `-4..+4`, `z` `[-extrude/2, +extrude/2]`). `text` is
+  single-line `1..=64` chars (unknown glyphs/newlines fail loudly), `extrude`
+  integer `1..=16` (default `1`), `letter_spacing` integer `0..=8` (default
+  `1`), `material` required (emissive supplies the glowing face color). The
+  generated mesh interns into `ResourcePoolV2.meshes` and renders through the
+  real Z-buffer as `DrawMesh3D` with shadows, lights, and bloom; requires IR
+  v0.2 (the v0.1 lowerer rejects `text3d` and instanced `model3d` loudly).
+- **AOV breakdown export (`--aov`):** opt-in `depth,normal,albedo,emission,velocity`
+  export from a dedicated deterministic linear pass over `DrawMesh3D` /
+  `DrawMesh3DInstanced` draws without changing the beauty framebuffer
+  (`MAE == 0`). AOV buffers are linear `f32` RGBA planes (`AovBuffersV2`) with
+  canonical visualization mapping; CPU and GPU visualizations assert
+  `MAE <= 1.0` and non-trivial output for every pass.

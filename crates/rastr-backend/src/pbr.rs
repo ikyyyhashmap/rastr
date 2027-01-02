@@ -1231,6 +1231,33 @@ impl ShadowFrame {
 ///
 /// Returns `Ok(None)` when the directional light is absent, `cast_shadow` is
 /// disabled, or the program contains no mesh geometry.
+fn accumulate_shadow_bounds(
+    mesh: &MeshV2,
+    transform: &[[f64; 4]; 4],
+    basis: &LightBasis,
+    min: &mut [f64; 3],
+    max: &mut [f64; 3],
+) -> bool {
+    let mut any = false;
+    for vertex in &mesh.vertices {
+        let world = transform_point(transform, *vertex);
+        let x = dot(world, basis.right);
+        let y = dot(world, basis.up);
+        let z = dot(world, basis.forward);
+        min[0] = min[0].min(x);
+        min[1] = min[1].min(y);
+        min[2] = min[2].min(z);
+        max[0] = max[0].max(x);
+        max[1] = max[1].max(y);
+        max[2] = max[2].max(z);
+        any = true;
+    }
+    any
+}
+
+/// Computes the tight orthographic light-space shadow volume covering every
+/// [`OpV2::DrawMesh3D`] and [`OpV2::DrawMesh3DInstanced`] mesh vertex in the
+/// program. Returns `Ok(None)` when shadow casting is disabled or empty.
 pub fn compute_shadow_volume(
     program: &ProgramV2,
     pool: &ResourcePoolV2,
@@ -1249,24 +1276,30 @@ pub fn compute_shadow_volume(
     let mut max = [f64::NEG_INFINITY; 3];
     let mut any = false;
     for op in &program.ops {
-        let OpV2::DrawMesh3D(draw) = op else {
-            continue;
-        };
-        let Some(mesh) = pool.mesh(draw.mesh) else {
-            continue;
-        };
-        for vertex in &mesh.vertices {
-            let world = transform_point(&draw.transform, *vertex);
-            let x = dot(world, basis.right);
-            let y = dot(world, basis.up);
-            let z = dot(world, basis.forward);
-            min[0] = min[0].min(x);
-            min[1] = min[1].min(y);
-            min[2] = min[2].min(z);
-            max[0] = max[0].max(x);
-            max[1] = max[1].max(y);
-            max[2] = max[2].max(z);
-            any = true;
+        match op {
+            OpV2::DrawMesh3D(draw) => {
+                let Some(mesh) = pool.mesh(draw.mesh) else {
+                    continue;
+                };
+                any |= accumulate_shadow_bounds(mesh, &draw.transform, &basis, &mut min, &mut max);
+            }
+            OpV2::DrawMesh3DInstanced(draw) => {
+                let (Some(mesh), Some(buffer)) =
+                    (pool.mesh(draw.mesh), pool.instance_buffer(draw.instances))
+                else {
+                    continue;
+                };
+                for instance in &buffer.instances {
+                    any |= accumulate_shadow_bounds(
+                        mesh,
+                        &instance.transform,
+                        &basis,
+                        &mut min,
+                        &mut max,
+                    );
+                }
+            }
+            _ => {}
         }
     }
     if !any {
@@ -1286,109 +1319,141 @@ pub fn compute_shadow_volume(
     }))
 }
 
-/// Rasterizes all [`OpV2::DrawMesh3D`] triangles into normalized shadow depth
-/// at `volume.size` texel resolution (closest occluder wins per texel).
+fn rasterize_shadow_mesh(
+    mesh: &MeshV2,
+    transform: &[[f64; 4]; 4],
+    volume: &ShadowVolume,
+    depths: &mut [f64],
+) -> Result<(), BackendError> {
+    let size = volume.size;
+    let size_usize = size as usize;
+    let span_x = volume.max_x - volume.min_x;
+    let span_y = volume.max_y - volume.min_y;
+    let span_z = volume.max_z - volume.min_z;
+    if span_x <= 1.0e-12 || span_y <= 1.0e-12 || span_z <= 1.0e-12 {
+        return Ok(());
+    }
+    if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
+        return Err(BackendError::V2State {
+            op_index: 0,
+            message: format!(
+                "mesh {} indices length {} must be a non-empty multiple of 3",
+                mesh.id,
+                mesh.indices.len()
+            ),
+        });
+    }
+    for triangle in mesh.indices.chunks_exact(3) {
+        let mut points = [[0.0_f64; 3]; 3];
+        for (corner, index) in triangle.iter().enumerate() {
+            let vertex = mesh.vertices.get(*index as usize).copied().ok_or_else(|| {
+                BackendError::V2State {
+                    op_index: 0,
+                    message: format!("mesh {} index {index} out of range", mesh.id),
+                }
+            })?;
+            let world = transform_point(transform, vertex);
+            points[corner] = [
+                dot(world, volume.basis.right),
+                dot(world, volume.basis.up),
+                dot(world, volume.basis.forward),
+            ];
+        }
+        let p0 = [
+            (points[0][0] - volume.min_x) / span_x * f64::from(size),
+            (volume.max_y - points[0][1]) / span_y * f64::from(size),
+        ];
+        let p1 = [
+            (points[1][0] - volume.min_x) / span_x * f64::from(size),
+            (volume.max_y - points[1][1]) / span_y * f64::from(size),
+        ];
+        let p2 = [
+            (points[2][0] - volume.min_x) / span_x * f64::from(size),
+            (volume.max_y - points[2][1]) / span_y * f64::from(size),
+        ];
+        let min_x_i = (p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as usize).min(size_usize);
+        let max_x_i = (p0[0].max(p1[0]).max(p2[0]).ceil().max(0.0) as usize).min(size_usize);
+        let min_y_i = (p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize).min(size_usize);
+        let max_y_i = (p0[1].max(p1[1]).max(p2[1]).ceil().max(0.0) as usize).min(size_usize);
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        if area.abs() <= 1.0e-12 || !area.is_finite() {
+            continue;
+        }
+        let (a, b, c, za, zb, zc) = if area > 0.0 {
+            (p0, p1, p2, points[0][2], points[1][2], points[2][2])
+        } else {
+            (p0, p2, p1, points[0][2], points[2][2], points[1][2])
+        };
+        let area = area.abs();
+        for py in min_y_i..max_y_i {
+            for px in min_x_i..max_x_i {
+                let sample = [px as f64 + 0.5, py as f64 + 0.5];
+                let e0 = (c[0] - b[0]) * (sample[1] - b[1]) - (c[1] - b[1]) * (sample[0] - b[0]);
+                let e1 = (a[0] - c[0]) * (sample[1] - c[1]) - (a[1] - c[1]) * (sample[0] - c[0]);
+                let e2 = (b[0] - a[0]) * (sample[1] - a[1]) - (b[1] - a[1]) * (sample[0] - a[0]);
+                if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
+                    continue;
+                }
+                let w0 = e0 / area;
+                let w1 = e1 / area;
+                let w2 = e2 / area;
+                let z = w0 * za + w1 * zb + w2 * zc;
+                let depth = ((z - volume.min_z) / span_z).clamp(0.0, 1.0);
+                let slot = py * size_usize + px;
+                if let Some(existing) = depths.get_mut(slot) {
+                    if depth < *existing {
+                        *existing = depth;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rasterizes all [`OpV2::DrawMesh3D`] and [`OpV2::DrawMesh3DInstanced`]
+/// triangles into normalized shadow depth at `volume.size` texel resolution
+/// (closest occluder wins per texel).
 pub fn rasterize_shadow_depths(
     program: &ProgramV2,
     pool: &ResourcePoolV2,
     volume: &ShadowVolume,
 ) -> Result<Vec<f64>, BackendError> {
-    let size = volume.size;
-    let size_usize = size as usize;
+    let size_usize = volume.size as usize;
     let mut depths = vec![1.0_f64; size_usize * size_usize];
-    let span_x = volume.max_x - volume.min_x;
-    let span_y = volume.max_y - volume.min_y;
-    let span_z = volume.max_z - volume.min_z;
-    if span_x <= 1.0e-12 || span_y <= 1.0e-12 || span_z <= 1.0e-12 {
-        return Ok(depths);
-    }
     for op in &program.ops {
-        let OpV2::DrawMesh3D(draw) = op else {
-            continue;
-        };
-        let Some(mesh) = pool.mesh(draw.mesh) else {
-            return Err(BackendError::V2State {
-                op_index: 0,
-                message: format!("draw_mesh3d references missing mesh slot {}", draw.mesh),
-            });
-        };
-        if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
-            return Err(BackendError::V2State {
-                op_index: 0,
-                message: format!(
-                    "mesh {} indices length {} must be a non-empty multiple of 3",
-                    mesh.id,
-                    mesh.indices.len()
-                ),
-            });
-        }
-        for triangle in mesh.indices.chunks_exact(3) {
-            let mut points = [[0.0_f64; 3]; 3];
-            for (corner, index) in triangle.iter().enumerate() {
-                let vertex = mesh.vertices.get(*index as usize).copied().ok_or_else(|| {
-                    BackendError::V2State {
+        match op {
+            OpV2::DrawMesh3D(draw) => {
+                let Some(mesh) = pool.mesh(draw.mesh) else {
+                    return Err(BackendError::V2State {
                         op_index: 0,
-                        message: format!("mesh {} index {index} out of range", mesh.id),
-                    }
+                        message: format!("draw_mesh3d references missing mesh slot {}", draw.mesh),
+                    });
+                };
+                rasterize_shadow_mesh(mesh, &draw.transform, volume, &mut depths)?;
+            }
+            OpV2::DrawMesh3DInstanced(draw) => {
+                let mesh = pool.mesh(draw.mesh).ok_or_else(|| BackendError::V2State {
+                    op_index: 0,
+                    message: format!(
+                        "draw_mesh3d_instanced references missing mesh slot {}",
+                        draw.mesh
+                    ),
                 })?;
-                let world = transform_point(&draw.transform, vertex);
-                points[corner] = [
-                    dot(world, volume.basis.right),
-                    dot(world, volume.basis.up),
-                    dot(world, volume.basis.forward),
-                ];
-            }
-            let p0 = [
-                (points[0][0] - volume.min_x) / span_x * f64::from(size),
-                (volume.max_y - points[0][1]) / span_y * f64::from(size),
-            ];
-            let p1 = [
-                (points[1][0] - volume.min_x) / span_x * f64::from(size),
-                (volume.max_y - points[1][1]) / span_y * f64::from(size),
-            ];
-            let p2 = [
-                (points[2][0] - volume.min_x) / span_x * f64::from(size),
-                (volume.max_y - points[2][1]) / span_y * f64::from(size),
-            ];
-            let min_x_i = (p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as usize).min(size_usize);
-            let max_x_i = (p0[0].max(p1[0]).max(p2[0]).ceil().max(0.0) as usize).min(size_usize);
-            let min_y_i = (p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize).min(size_usize);
-            let max_y_i = (p0[1].max(p1[1]).max(p2[1]).ceil().max(0.0) as usize).min(size_usize);
-            let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-            if area.abs() <= 1.0e-12 || !area.is_finite() {
-                continue;
-            }
-            let (a, b, c, za, zb, zc) = if area > 0.0 {
-                (p0, p1, p2, points[0][2], points[1][2], points[2][2])
-            } else {
-                (p0, p2, p1, points[0][2], points[2][2], points[1][2])
-            };
-            let area = area.abs();
-            for py in min_y_i..max_y_i {
-                for px in min_x_i..max_x_i {
-                    let sample = [px as f64 + 0.5, py as f64 + 0.5];
-                    let e0 =
-                        (c[0] - b[0]) * (sample[1] - b[1]) - (c[1] - b[1]) * (sample[0] - b[0]);
-                    let e1 =
-                        (a[0] - c[0]) * (sample[1] - c[1]) - (a[1] - c[1]) * (sample[0] - c[0]);
-                    let e2 =
-                        (b[0] - a[0]) * (sample[1] - a[1]) - (b[1] - a[1]) * (sample[0] - a[0]);
-                    if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
-                        continue;
-                    }
-                    let w0 = e0 / area;
-                    let w1 = e1 / area;
-                    let w2 = e2 / area;
-                    let z = w0 * za + w1 * zb + w2 * zc;
-                    let depth = ((z - volume.min_z) / span_z).clamp(0.0, 1.0);
-                    let slot = py * size_usize + px;
-                    if let Some(existing) = depths.get_mut(slot) {
-                        if depth < *existing {
-                            *existing = depth;
-                        }
-                    }
+                let buffer =
+                    pool.instance_buffer(draw.instances)
+                        .ok_or_else(|| BackendError::V2State {
+                            op_index: 0,
+                            message: format!(
+                                "draw_mesh3d_instanced references missing instance buffer slot {}",
+                                draw.instances
+                            ),
+                        })?;
+                for instance in &buffer.instances {
+                    rasterize_shadow_mesh(mesh, &instance.transform, volume, &mut depths)?;
                 }
             }
+            _ => {}
         }
     }
     Ok(depths)

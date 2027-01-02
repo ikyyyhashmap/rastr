@@ -14,20 +14,23 @@
 //! - `BeginShutter` / `EndShutterSample` temporal accumulation
 
 use crate::BackendError;
+use crate::aov::{AovBuffersV2, AovPassV2};
 use crate::pbr::{self, SHADOW_BIAS, SHADOW_NORMAL_OFFSET, ShadowFrame};
 use rastr_ir::color::WorkingSpace;
 use rastr_ir::post::{
     HdrBuffer, apply_bloom_hdr, apply_color_grade_hdr, apply_curves_hdr, apply_display_post_op,
-    apply_dof_hdr, apply_exposure, apply_hue_curves_hdr, apply_lens_distortion_hdr,
-    apply_lut3d_hdr_with_interpolation, apply_velocity_motion_blur_hdr, display_rgba_to_hdr,
-    linear_to_srgb, srgb_rgb_to_linear, tonemap_hdr_to_srgb,
+    apply_dof_hdr, apply_exposure, apply_hdr_bloom_hdr, apply_hue_curves_hdr,
+    apply_lens_distortion_hdr, apply_lut3d_hdr_with_interpolation, apply_velocity_motion_blur_hdr,
+    display_rgba_to_hdr, linear_to_srgb, srgb_rgb_to_linear, srgb_to_linear, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
-    BlendMode, CameraV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, MAX_TARGET_DEPTH, MaskMode,
-    MatteMode, MeshV2, OpV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
+    BlendMode, CameraV2, DrawMesh3DInstancedV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2,
+    MAX_TARGET_DEPTH, MaskMode, MatteMode, MeshInstanceV2, MeshV2, OpV2, PixelFormat, PostOpV2,
+    ProgramV2, ResourcePoolV2, TextureV2,
 };
 use rastr_ir::{FrameHeader, IrError};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const QUAD_UVS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
@@ -54,6 +57,35 @@ pub fn execute_frame_v2_with_validated_pool(
 ) -> Result<Vec<u8>, BackendError> {
     program.validate_references(pool)?;
     execute_frame_v2_inner(program, pool)
+}
+
+/// Executes a validated v0.2 frame program and renders the requested AOV
+/// breakdown passes from a deterministic linear pass over the same geometry.
+///
+/// The beauty framebuffer is bit-identical to [`execute_frame_v2`] (`MAE == 0`
+/// impact); AOV data is collected in a separate deterministic pass.
+pub fn execute_frame_v2_aov(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+    passes: &[AovPassV2],
+) -> Result<(Vec<u8>, AovBuffersV2), BackendError> {
+    program.validate_with_pool(pool)?;
+    let beauty = execute_frame_v2_inner(program, pool)?;
+    let aov = render_aov_cpu(program, pool, passes)?;
+    Ok((beauty, aov))
+}
+
+/// Executes a v0.2 program whose pool has already been content-validated once
+/// and renders the requested AOV breakdown passes.
+pub fn execute_frame_v2_with_validated_pool_aov(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+    passes: &[AovPassV2],
+) -> Result<(Vec<u8>, AovBuffersV2), BackendError> {
+    program.validate_references(pool)?;
+    let beauty = execute_frame_v2_inner(program, pool)?;
+    let aov = render_aov_cpu(program, pool, passes)?;
+    Ok((beauty, aov))
 }
 
 fn execute_frame_v2_inner(
@@ -261,6 +293,64 @@ fn execute_frame_v2_inner(
                     active_lighting,
                     shadow_frame.as_ref(),
                     accum.is_some(),
+                    f64::from(draw.opacity) / 255.0,
+                    pool,
+                    &mut canvas,
+                )?;
+            }
+            OpV2::DrawMesh3DInstanced(draw) => {
+                let Some(active_camera) = camera.as_ref() else {
+                    return Err(BackendError::MissingCamera { op_index });
+                };
+                let Some(active_lighting) = lighting.as_ref() else {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message:
+                            "draw_mesh3d_instanced requires a preceding set_lighting instruction"
+                                .to_string(),
+                    });
+                };
+                let mesh = pool.mesh(draw.mesh).ok_or_else(|| BackendError::V2State {
+                    op_index,
+                    message: format!(
+                        "draw_mesh3d_instanced references missing mesh slot {}",
+                        draw.mesh
+                    ),
+                })?;
+                if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!(
+                            "mesh {} indices length {} must be a non-empty multiple of 3",
+                            mesh.id,
+                            mesh.indices.len()
+                        ),
+                    });
+                }
+                if !mesh.normals.is_empty() && mesh.normals.len() != mesh.vertices.len() {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} normal count must match vertex count", mesh.id),
+                    });
+                }
+                let buffer =
+                    pool.instance_buffer(draw.instances)
+                        .ok_or_else(|| BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "draw_mesh3d_instanced references missing instance buffer slot {}",
+                                draw.instances
+                            ),
+                        })?;
+                draw_mesh_instanced(
+                    op_index,
+                    active_camera,
+                    draw,
+                    buffer.instances.as_slice(),
+                    mesh,
+                    active_lighting,
+                    shadow_frame.as_ref(),
+                    accum.is_some(),
                     pool,
                     &mut canvas,
                 )?;
@@ -374,6 +464,26 @@ fn execute_frame_v2_inner(
                         });
                     }
                     apply_bloom_hdr(&mut state.hdr, *threshold, *soft_knee, *intensity, *octaves);
+                }
+                PostOpV2::HdrBloom {
+                    threshold,
+                    intensity,
+                    radius,
+                } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "hdr_bloom requires an active shutter accumulation"
+                                .to_string(),
+                        });
+                    };
+                    if state.count == 0 {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "hdr_bloom requires at least one shutter sample".to_string(),
+                        });
+                    }
+                    apply_hdr_bloom_hdr(&mut state.hdr, *threshold, *intensity, *radius);
                 }
                 PostOpV2::LensDistortion {
                     k1,
@@ -700,6 +810,459 @@ fn execute_frame_v2_inner(
     }
 
     Ok(canvas.framebuffer)
+}
+
+struct AovTargets {
+    camera_pos: [f64; 3],
+    width: usize,
+    height: usize,
+    depth: Vec<f64>,
+    requested: BTreeSet<AovPassV2>,
+    out: AovBuffersV2,
+}
+
+impl AovTargets {
+    fn new(width: usize, height: usize, passes: &[AovPassV2], camera_pos: [f64; 3]) -> Self {
+        let pixels = width.saturating_mul(height);
+        let mut requested = BTreeSet::new();
+        for pass in passes {
+            requested.insert(*pass);
+        }
+        let mut out = AovBuffersV2::new(width as u32, height as u32);
+        for pass in &requested {
+            out.passes.insert(*pass, vec![0.0_f32; pixels * 4]);
+        }
+        Self {
+            camera_pos,
+            width,
+            height,
+            depth: vec![f64::INFINITY; pixels],
+            requested,
+            out,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_pixel(
+        &mut self,
+        index: usize,
+        z: f64,
+        world: [f64; 3],
+        normal: [f64; 3],
+        albedo: [f64; 3],
+        emission: [f64; 3],
+        alpha: f64,
+        velocity: [f64; 2],
+    ) {
+        let Some(existing) = self.depth.get(index).copied() else {
+            return;
+        };
+        if z > existing + 1.0e-9 {
+            return;
+        }
+        if let Some(slot) = self.depth.get_mut(index) {
+            *slot = if z < existing { z } else { existing };
+        }
+        let base = index * 4;
+        let mut flipped = normal;
+        let to_camera = sub3(self.camera_pos, world);
+        if dot3(flipped, to_camera) < 0.0 {
+            flipped = [-flipped[0], -flipped[1], -flipped[2]];
+        }
+        if self.requested.contains(&AovPassV2::Depth) {
+            if let Some(plane) = self.out.passes.get_mut(&AovPassV2::Depth) {
+                if let Some(slot) = plane.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[z as f32, 0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        if self.requested.contains(&AovPassV2::Normal) {
+            if let Some(plane) = self.out.passes.get_mut(&AovPassV2::Normal) {
+                if let Some(slot) = plane.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[
+                        flipped[0] as f32,
+                        flipped[1] as f32,
+                        flipped[2] as f32,
+                        1.0,
+                    ]);
+                }
+            }
+        }
+        if self.requested.contains(&AovPassV2::Albedo) {
+            if let Some(plane) = self.out.passes.get_mut(&AovPassV2::Albedo) {
+                if let Some(slot) = plane.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[
+                        albedo[0] as f32,
+                        albedo[1] as f32,
+                        albedo[2] as f32,
+                        alpha as f32,
+                    ]);
+                }
+            }
+        }
+        if self.requested.contains(&AovPassV2::Emission) {
+            if let Some(plane) = self.out.passes.get_mut(&AovPassV2::Emission) {
+                if let Some(slot) = plane.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[
+                        emission[0] as f32,
+                        emission[1] as f32,
+                        emission[2] as f32,
+                        1.0,
+                    ]);
+                }
+            }
+        }
+        if self.requested.contains(&AovPassV2::Velocity) {
+            if let Some(plane) = self.out.passes.get_mut(&AovPassV2::Velocity) {
+                if let Some(slot) = plane.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&[velocity[0] as f32, velocity[1] as f32, 0.0, 1.0]);
+                }
+            }
+        }
+    }
+
+    fn resolve_albedo(
+        material: &rastr_ir::v2::PbrMaterialV2,
+        uv: Option<[f64; 2]>,
+        pool: &ResourcePoolV2,
+        tint: [f64; 4],
+    ) -> [f64; 3] {
+        let mut albedo = [
+            material.base_color[0] * tint[0],
+            material.base_color[1] * tint[1],
+            material.base_color[2] * tint[2],
+        ];
+        if let (Some(texture_id), Some(uv)) = (material.base_color_texture, uv) {
+            if let Some(texture) = pool.texture(texture_id) {
+                let texel = pbr::sample_texture(texture, uv);
+                let rgb = if texture.color_space == rastr_ir::v2::ColorSpace::Srgb {
+                    [
+                        srgb_to_linear(texel[0]),
+                        srgb_to_linear(texel[1]),
+                        srgb_to_linear(texel[2]),
+                    ]
+                } else {
+                    [texel[0], texel[1], texel[2]]
+                };
+                for channel in 0..3 {
+                    albedo[channel] *= rgb[channel];
+                }
+            }
+        }
+        albedo
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_aov_mesh(
+    op_index: usize,
+    camera: &CameraFrame,
+    mesh: &MeshV2,
+    transform: &[[f64; 4]; 4],
+    material: &rastr_ir::v2::PbrMaterialV2,
+    tint: [f64; 4],
+    opacity: f64,
+    velocity: [f64; 2],
+    pool: &ResourcePoolV2,
+    targets: &mut AovTargets,
+) -> Result<(), BackendError> {
+    if opacity <= 0.0 {
+        return Ok(());
+    }
+    let normal_matrix = pbr::normal_matrix(transform).ok_or_else(|| BackendError::V2State {
+        op_index,
+        message: format!("aov mesh transform is singular for mesh {}", mesh.id),
+    })?;
+    let albedo_base = AovTargets::resolve_albedo(material, None, pool, tint);
+    let emission = [
+        material.emissive[0] * tint[0],
+        material.emissive[1] * tint[1],
+        material.emissive[2] * tint[2],
+    ];
+    for triangle in mesh.indices.chunks_exact(3) {
+        let mut polygon: Vec<MeshVertex> = Vec::with_capacity(3);
+        for &index in triangle {
+            let vertex_index = index as usize;
+            let vertex =
+                mesh.vertices
+                    .get(vertex_index)
+                    .copied()
+                    .ok_or_else(|| BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} index {index} out of range", mesh.id),
+                    })?;
+            let world = pbr::transform_point(transform, vertex);
+            let normal = if mesh.normals.is_empty() {
+                [0.0, 0.0, 0.0]
+            } else {
+                let raw = mesh.normals.get(vertex_index).copied().ok_or_else(|| {
+                    BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} normal index {index} out of range", mesh.id),
+                    }
+                })?;
+                pbr::transform_normal(&normal_matrix, raw).unwrap_or([0.0, 0.0, 1.0])
+            };
+            let uv = mesh.texcoords.get(vertex_index).copied();
+            polygon.push(MeshVertex {
+                cam: camera.to_camera(world),
+                world,
+                normal,
+                uv,
+                tangent: None,
+            });
+        }
+        if mesh.normals.is_empty() {
+            let [a, b, c] = [polygon[0].world, polygon[1].world, polygon[2].world];
+            let face = normalize3(cross3(sub3(b, a), sub3(c, a))).unwrap_or([0.0, 0.0, 1.0]);
+            for vertex in &mut polygon {
+                vertex.normal = face;
+            }
+        }
+        polygon = clip_mesh_polygon(&polygon, camera.near, true);
+        if polygon.len() < 3 {
+            continue;
+        }
+        polygon = clip_mesh_polygon(&polygon, camera.far, false);
+        if polygon.len() < 3 {
+            continue;
+        }
+        let mut screen: Vec<MeshScreenVertex> = Vec::with_capacity(polygon.len());
+        for vertex in &polygon {
+            let Some((pos, z)) = camera.project(vertex.cam) else {
+                return Err(BackendError::Ir(IrError::InvalidOpV2 {
+                    op_index,
+                    message: "aov mesh projected a non-finite screen position".to_string(),
+                }));
+            };
+            screen.push(MeshScreenVertex {
+                pos,
+                inv_z: 1.0 / z,
+                world: vertex.world,
+                normal: vertex.normal,
+                uv: vertex.uv,
+                tangent: None,
+            });
+        }
+        for index in 1..screen.len() - 1 {
+            rasterize_aov_triangle(
+                screen[0],
+                screen[index],
+                screen[index + 1],
+                material,
+                &albedo_base,
+                emission,
+                opacity,
+                velocity,
+                pool,
+                targets,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_aov_triangle(
+    v0: MeshScreenVertex,
+    v1: MeshScreenVertex,
+    v2: MeshScreenVertex,
+    material: &rastr_ir::v2::PbrMaterialV2,
+    albedo_base: &[f64; 3],
+    emission: [f64; 3],
+    opacity: f64,
+    velocity: [f64; 2],
+    pool: &ResourcePoolV2,
+    targets: &mut AovTargets,
+) {
+    let a = v0;
+    let mut b = v1;
+    let mut c = v2;
+    let mut area = edge(a.pos, b.pos, c.pos);
+    if !area.is_finite() || area == 0.0 {
+        return;
+    }
+    if area < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+        area = -area;
+    }
+    let min_x = a.pos[0].min(b.pos[0]).min(c.pos[0]);
+    let max_x = a.pos[0].max(b.pos[0]).max(c.pos[0]);
+    let min_y = a.pos[1].min(b.pos[1]).min(c.pos[1]);
+    let max_y = a.pos[1].max(b.pos[1]).max(c.pos[1]);
+    let width_f = targets.width as f64;
+    let height_f = targets.height as f64;
+    let x_begin = min_x.floor().max(0.0).min(width_f) as usize;
+    let x_end = max_x.ceil().max(0.0).min(width_f) as usize;
+    let y_begin = min_y.floor().max(0.0).min(height_f) as usize;
+    let y_end = max_y.ceil().max(0.0).min(height_f) as usize;
+    for y in y_begin..y_end {
+        let py = y as f64 + 0.5;
+        for x in x_begin..x_end {
+            let p = [x as f64 + 0.5, py];
+            let e0 = edge(b.pos, c.pos, p);
+            let e1 = edge(c.pos, a.pos, p);
+            let e2 = edge(a.pos, b.pos, p);
+            if !edge_inside(e0, b.pos, c.pos)
+                || !edge_inside(e1, c.pos, a.pos)
+                || !edge_inside(e2, a.pos, b.pos)
+            {
+                continue;
+            }
+            let w0 = e0 / area;
+            let w1 = e1 / area;
+            let w2 = e2 / area;
+            let denom = w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z;
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            let z = 1.0 / denom;
+            let world = [
+                (w0 * a.inv_z * a.world[0] + w1 * b.inv_z * b.world[0] + w2 * c.inv_z * c.world[0])
+                    / denom,
+                (w0 * a.inv_z * a.world[1] + w1 * b.inv_z * b.world[1] + w2 * c.inv_z * c.world[1])
+                    / denom,
+                (w0 * a.inv_z * a.world[2] + w1 * b.inv_z * b.world[2] + w2 * c.inv_z * c.world[2])
+                    / denom,
+            ];
+            let normal = [
+                (w0 * a.inv_z * a.normal[0]
+                    + w1 * b.inv_z * b.normal[0]
+                    + w2 * c.inv_z * c.normal[0])
+                    / denom,
+                (w0 * a.inv_z * a.normal[1]
+                    + w1 * b.inv_z * b.normal[1]
+                    + w2 * c.inv_z * c.normal[1])
+                    / denom,
+                (w0 * a.inv_z * a.normal[2]
+                    + w1 * b.inv_z * b.normal[2]
+                    + w2 * c.inv_z * c.normal[2])
+                    / denom,
+            ];
+            let normal = normalize3(normal).unwrap_or([0.0, 0.0, 1.0]);
+            let uv = match (a.uv, b.uv, c.uv) {
+                (Some(ua), Some(ub), Some(uc)) => Some([
+                    (w0 * a.inv_z * ua[0] + w1 * b.inv_z * ub[0] + w2 * c.inv_z * uc[0]) / denom,
+                    (w0 * a.inv_z * ua[1] + w1 * b.inv_z * ub[1] + w2 * c.inv_z * uc[1]) / denom,
+                ]),
+                _ => None,
+            };
+            let mut albedo = *albedo_base;
+            if let (Some(texture_id), Some(uv)) = (material.base_color_texture, uv) {
+                if let Some(texture) = pool.texture(texture_id) {
+                    let texel = pbr::sample_texture(texture, uv);
+                    let rgb = if texture.color_space == rastr_ir::v2::ColorSpace::Srgb {
+                        [
+                            srgb_to_linear(texel[0]),
+                            srgb_to_linear(texel[1]),
+                            srgb_to_linear(texel[2]),
+                        ]
+                    } else {
+                        [texel[0], texel[1], texel[2]]
+                    };
+                    for channel in 0..3 {
+                        albedo[channel] *= rgb[channel];
+                    }
+                }
+            }
+            targets.write_pixel(
+                y * targets.width + x,
+                z,
+                world,
+                normal,
+                albedo,
+                emission,
+                opacity,
+                velocity,
+            );
+        }
+    }
+}
+
+fn render_aov_cpu(
+    program: &ProgramV2,
+    pool: &ResourcePoolV2,
+    passes: &[AovPassV2],
+) -> Result<AovBuffersV2, BackendError> {
+    let width = program.header.width as usize;
+    let height = program.header.height as usize;
+    if width == 0 || height == 0 {
+        return Err(BackendError::FramebufferOverflow {
+            width: program.header.width,
+            height: program.header.height,
+        });
+    }
+    let mut camera: Option<CameraFrame> = None;
+    let mut targets = AovTargets::new(width, height, passes, [0.0; 3]);
+    for (op_index, op) in program.ops.iter().enumerate() {
+        match op {
+            OpV2::SetCamera(cam) => {
+                camera = Some(CameraFrame::from_camera(cam, width, height)?);
+                if let Some(active) = &camera {
+                    targets.camera_pos = active.pos;
+                }
+            }
+            OpV2::DrawMesh3D(draw) => {
+                let Some(active_camera) = camera.as_ref() else {
+                    return Err(BackendError::MissingCamera { op_index });
+                };
+                let mesh = pool.mesh(draw.mesh).ok_or_else(|| BackendError::V2State {
+                    op_index,
+                    message: format!("draw_mesh3d references missing mesh slot {}", draw.mesh),
+                })?;
+                rasterize_aov_mesh(
+                    op_index,
+                    active_camera,
+                    mesh,
+                    &draw.transform,
+                    &draw.material,
+                    [1.0, 1.0, 1.0, 1.0],
+                    f64::from(draw.opacity) / 255.0,
+                    draw.velocity.unwrap_or([0.0, 0.0]),
+                    pool,
+                    &mut targets,
+                )?;
+            }
+            OpV2::DrawMesh3DInstanced(draw) => {
+                let Some(active_camera) = camera.as_ref() else {
+                    return Err(BackendError::MissingCamera { op_index });
+                };
+                let mesh = pool.mesh(draw.mesh).ok_or_else(|| BackendError::V2State {
+                    op_index,
+                    message: format!(
+                        "draw_mesh3d_instanced references missing mesh slot {}",
+                        draw.mesh
+                    ),
+                })?;
+                let buffer =
+                    pool.instance_buffer(draw.instances)
+                        .ok_or_else(|| BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "draw_mesh3d_instanced references missing instance buffer slot {}",
+                                draw.instances
+                            ),
+                        })?;
+                let base_opacity = f64::from(draw.opacity) / 255.0;
+                for instance in &buffer.instances {
+                    rasterize_aov_mesh(
+                        op_index,
+                        active_camera,
+                        mesh,
+                        &instance.transform,
+                        &draw.material,
+                        instance.tint,
+                        base_opacity * instance.tint[3],
+                        draw.velocity.unwrap_or([0.0, 0.0]),
+                        pool,
+                        &mut targets,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(targets.out)
 }
 
 /// Decodes canonical `.rbc` v0.2 bytes and executes the program.
@@ -1577,6 +2140,55 @@ fn clip_mesh_polygon(poly: &[MeshVertex], plane_z: f64, keep_greater: bool) -> V
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_mesh_instanced(
+    op_index: usize,
+    camera: &CameraFrame,
+    draw: &DrawMesh3DInstancedV2,
+    instances: &[MeshInstanceV2],
+    mesh: &MeshV2,
+    lighting: &LightingV2,
+    shadow_frame: Option<&ShadowFrame>,
+    hdr_active: bool,
+    pool: &ResourcePoolV2,
+    canvas: &mut Canvas,
+) -> Result<(), BackendError> {
+    let base_opacity = f64::from(draw.opacity) / 255.0;
+    for instance in instances {
+        let tint = instance.tint;
+        let mut material = draw.material.clone();
+        for channel in 0..3 {
+            material.base_color[channel] *= tint[channel];
+            material.emissive[channel] *= tint[channel];
+        }
+        let opacity = (base_opacity * tint[3]).clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            continue;
+        }
+        let per_instance = DrawMesh3DV2 {
+            mesh: draw.mesh,
+            transform: instance.transform,
+            material,
+            opacity: draw.opacity,
+            depth_test: draw.depth_test,
+            velocity: draw.velocity,
+        };
+        draw_mesh(
+            op_index,
+            camera,
+            &per_instance,
+            mesh,
+            lighting,
+            shadow_frame,
+            hdr_active,
+            opacity,
+            pool,
+            canvas,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_mesh(
     op_index: usize,
     camera: &CameraFrame,
@@ -1585,6 +2197,7 @@ fn draw_mesh(
     lighting: &LightingV2,
     shadow_frame: Option<&ShadowFrame>,
     hdr_active: bool,
+    opacity: f64,
     pool: &ResourcePoolV2,
     canvas: &mut Canvas,
 ) -> Result<(), BackendError> {
@@ -1611,11 +2224,10 @@ fn draw_mesh(
     } else {
         None
     };
-    let opacity = f64::from(draw.opacity) / 255.0;
     if opacity <= 0.0 {
         return Ok(());
     }
-    let opaque = draw.opacity == 255 && draw.depth_test;
+    let opaque = opacity >= 1.0 && draw.depth_test;
     let point_lights: Vec<pbr::PointLightPbr> = lighting
         .point_lights
         .iter()

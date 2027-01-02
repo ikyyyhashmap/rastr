@@ -1,0 +1,25 @@
+# Wave C split-world stress-test demo: a multi-group project linked by the
+# Wave B `main.yaml` linker. The `world` group renders the instanced voxel
+# environment (525 blocks in one compact draw call plus instanced pillars/bookshelves), 460 depth-tested glowing
+# purple ender particles, the FPV camera flythrough, point lights, soft
+# shadows, opt-in hdr_bloom, and ACES Filmic tone mapping. The `heroes` group
+# shares the identical animated camera and adds the floating extruded 3D
+# emissive `text3d` title and a simple `model3d` character silhouette with
+# additive compositing over the world.
+canvas:
+  width: 320
+  height: 180
+  fps: 24/1
+  frames: 24
+  background: "#04050a"
+groups:
+  - name: world
+    path: groups/world/group.yaml
+    start_frame: 0
+    blend: normal
+    opacity: 1.0
+  - name: heroes
+    path: groups/heroes/group.yaml
+    start_frame: 0
+    blend: add
+    opacity: 1.0

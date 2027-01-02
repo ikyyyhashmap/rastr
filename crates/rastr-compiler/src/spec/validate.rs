@@ -407,7 +407,9 @@ fn normalize_element_list(
         };
         let is_3d_shape = matches!(
             element.shape,
-            Some(ShapeSpec::Model3d { .. }) | Some(ShapeSpec::CustomShader3d { .. })
+            Some(ShapeSpec::Model3d { .. })
+                | Some(ShapeSpec::Text3d { .. })
+                | Some(ShapeSpec::CustomShader3d { .. })
         );
         let pos_inline = resolve_vec_channel(
             id,
@@ -517,7 +519,8 @@ fn normalize_element_list(
             Some(ShapeSpec::Model3d {
                 material: Some(material),
                 ..
-            }) => Some(material.base_color),
+            })
+            | Some(ShapeSpec::Text3d { material, .. }) => Some(material.base_color),
             Some(ShapeSpec::Model3d { material: None, .. })
             | Some(ShapeSpec::CustomShader3d { .. })
             | Some(ShapeSpec::Image { .. })

@@ -615,6 +615,79 @@ impl BloomSpec {
     }
 }
 
+/// Opt-in linear-HDR `hdr_bloom` declaration in YAML (`camera3d.hdr_bloom`).
+///
+/// Unlike the soft-knee optical `bloom`, `hdr_bloom` uses a hard HDR
+/// luminance threshold strictly above `1.0`, so ordinary SDR content never
+/// produces glare. Absent `camera3d.hdr_bloom` keeps the pass off.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HdrBloomSpec {
+    /// HDR luminance threshold in `(1.0, 64.0]` (default `1.5`).
+    #[serde(default = "default_hdr_bloom_threshold")]
+    pub threshold: f64,
+    /// Additive bloom intensity in `[0, 16]` (default `0.6`).
+    #[serde(default = "default_hdr_bloom_intensity")]
+    pub intensity: f64,
+    /// Gaussian blur radius in pixels in `(0, 64]` (default `8.0`).
+    #[serde(default = "default_hdr_bloom_radius")]
+    pub radius: f64,
+}
+
+fn default_hdr_bloom_threshold() -> f64 {
+    1.5
+}
+fn default_hdr_bloom_intensity() -> f64 {
+    0.6
+}
+fn default_hdr_bloom_radius() -> f64 {
+    8.0
+}
+
+/// Validated opt-in linear-HDR bloom settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormalizedHdrBloom {
+    /// HDR luminance threshold in `(1.0, 64.0]`.
+    pub threshold: f64,
+    /// Additive bloom intensity in `[0, 16]`.
+    pub intensity: f64,
+    /// Gaussian blur radius in pixels in `(0, 64]`.
+    pub radius: f64,
+}
+
+impl HdrBloomSpec {
+    /// Validates and normalizes `hdr_bloom` parameters.
+    pub fn normalize(&self) -> Result<NormalizedHdrBloom, CompileError> {
+        let err = |message: String| CompileError::InvalidGeometry {
+            id: "<camera3d.hdr_bloom>".to_string(),
+            message,
+        };
+        if !self.threshold.is_finite() || self.threshold <= 1.0 || self.threshold > 64.0 {
+            return Err(err(format!(
+                "hdr_bloom.threshold must be finite and within (1.0, 64.0], found {}",
+                self.threshold
+            )));
+        }
+        if !self.intensity.is_finite() || !(0.0..=16.0).contains(&self.intensity) {
+            return Err(err(format!(
+                "hdr_bloom.intensity must be finite and within [0, 16], found {}",
+                self.intensity
+            )));
+        }
+        if !self.radius.is_finite() || self.radius <= 0.0 || self.radius > 64.0 {
+            return Err(err(format!(
+                "hdr_bloom.radius must be finite and within (0, 64], found {}",
+                self.radius
+            )));
+        }
+        Ok(NormalizedHdrBloom {
+            threshold: self.threshold,
+            intensity: self.intensity,
+            radius: self.radius,
+        })
+    }
+}
+
 /// Linear HDR framebuffer with a per-pixel linear view-space depth buffer.
 ///
 /// `rgba` stores linear premultiplied RGBA. The physical camera pipeline keeps

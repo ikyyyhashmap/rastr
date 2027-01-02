@@ -16,11 +16,11 @@ use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::shader::{ShaderStageV2, ShaderV2};
 use rastr_ir::v2::{
     AmbientLightV2, BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2,
-    DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawCustom3DV2, DrawMesh3DV2, DrawQuad3DV2,
-    EnvironmentRefV2, EnvironmentV2, HueCurveLutV2, LightingV2, Lut3DV2, MAX_POINT_LIGHTS_V2,
-    MAX_SPOT_LIGHTS_V2, MaskMode as MaskModeV2, MatteMode, MeshV2, OpV2, PbrMaterialV2,
-    PixelFormat, PointLightV2, PostOpV2, ProgramV2, ResourcePoolV2, SpotLightV2, TextureV2,
-    ToneMapMode,
+    DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawCustom3DV2, DrawMesh3DInstancedV2,
+    DrawMesh3DV2, DrawQuad3DV2, EnvironmentRefV2, EnvironmentV2, HueCurveLutV2, InstanceBufferV2,
+    LightingV2, Lut3DV2, MAX_POINT_LIGHTS_V2, MAX_SPOT_LIGHTS_V2, MaskMode as MaskModeV2,
+    MatteMode, MeshInstanceV2, MeshV2, OpV2, PbrMaterialV2, PixelFormat, PointLightV2, PostOpV2,
+    ProgramV2, ResourcePoolV2, SpotLightV2, TextureV2, ToneMapMode,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ use crate::assets::{
 };
 use crate::camera_optics::{FocusMode, ShutterMode, ToneMap};
 use crate::composite::{
-    FitMode, RgbaBuffer, SamplingMode, ShapeSpec, effect_padding, shape_contains,
+    FitMode, ModelInstanceSpec, RgbaBuffer, SamplingMode, ShapeSpec, effect_padding, shape_contains,
 };
 use crate::effects::{
     BlendMode, CustomShaderStage, EffectSpec, apply_rgba_effect, effects_are_noop,
@@ -70,6 +70,7 @@ pub struct V2SceneCompiler {
     hue_curve_by_hash: BTreeMap<[u8; 32], u32>,
     path_by_hash: BTreeMap<[u8; 32], u32>,
     mesh_by_hash: BTreeMap<[u8; 32], u32>,
+    instance_by_hash: BTreeMap<[u8; 32], u32>,
     shader_by_hash: BTreeMap<[u8; 32], u32>,
     environment_by_hash: BTreeMap<[u8; 32], u32>,
     environment_by_path: BTreeMap<String, u32>,
@@ -95,6 +96,7 @@ impl V2SceneCompiler {
             hue_curve_by_hash: BTreeMap::new(),
             path_by_hash: BTreeMap::new(),
             mesh_by_hash: BTreeMap::new(),
+            instance_by_hash: BTreeMap::new(),
             shader_by_hash: BTreeMap::new(),
             environment_by_hash: BTreeMap::new(),
             environment_by_path: BTreeMap::new(),
@@ -190,6 +192,7 @@ impl V2SceneCompiler {
                 && camera.tone_map == ToneMap::None
                 && camera.lens.is_none()
                 && camera.bloom.is_none()
+                && camera.hdr_bloom.is_none()
         }) && !needs_linear_path;
         let velocity_shutter = camera
             .and_then(|camera| camera.shutter)
@@ -219,7 +222,9 @@ impl V2SceneCompiler {
             }
             if matches!(
                 meta.shape,
-                ShapeSpec::Model3d { .. } | ShapeSpec::CustomShader3d { .. }
+                ShapeSpec::Model3d { .. }
+                    | ShapeSpec::Text3d { .. }
+                    | ShapeSpec::CustomShader3d { .. }
             ) {
                 continue;
             }
@@ -312,20 +317,86 @@ impl V2SceneCompiler {
         let mut mesh_ids: Vec<Option<u32>> = vec![None; self.expanded.len()];
         let mut mesh_materials: Vec<Option<PbrMaterialV2>> = vec![None; self.expanded.len()];
         let mut mesh_centroids: Vec<Option<[f64; 3]>> = vec![None; self.expanded.len()];
-        let model_assets: Vec<(usize, String, String, Option<crate::scene3d::Material3d>)> = self
+        let mut mesh_instances: Vec<Option<Vec<ModelInstanceSpec>>> =
+            vec![None; self.expanded.len()];
+        struct ModelAssetEntry {
+            index: usize,
+            id: String,
+            path: String,
+            material: Option<crate::scene3d::Material3d>,
+            instances: Option<Vec<ModelInstanceSpec>>,
+        }
+        let model_assets: Vec<ModelAssetEntry> = self
             .expanded
             .iter()
             .enumerate()
             .filter_map(|(index, meta)| match &meta.shape {
-                ShapeSpec::Model3d { path, material } => {
-                    Some((index, meta.id.clone(), path.clone(), material.clone()))
-                }
+                ShapeSpec::Model3d {
+                    path,
+                    material,
+                    instances,
+                } => Some(ModelAssetEntry {
+                    index,
+                    id: meta.id.clone(),
+                    path: path.clone(),
+                    material: material.clone(),
+                    instances: instances.clone(),
+                }),
                 _ => None,
             })
             .collect();
-        for (index, id, path, material) in model_assets {
+        for ModelAssetEntry {
+            index,
+            id,
+            path,
+            material,
+            instances,
+        } in model_assets
+        {
             let (mesh_id, centroid) = self.intern_mesh3d(&id, &path, frame)?;
             let prepared = self.prepare_mesh_material(&id, &path, material.as_ref())?;
+            mesh_ids[index] = Some(mesh_id);
+            mesh_materials[index] = Some(prepared);
+            mesh_centroids[index] = Some(centroid);
+            mesh_instances[index] = instances;
+        }
+        let text3d_assets: Vec<(
+            usize,
+            String,
+            crate::text3d::Text3dSpec,
+            crate::scene3d::Material3d,
+        )> = self
+            .expanded
+            .iter()
+            .enumerate()
+            .filter_map(|(index, meta)| match &meta.shape {
+                ShapeSpec::Text3d {
+                    text,
+                    extrude,
+                    letter_spacing,
+                    material,
+                } => Some((
+                    index,
+                    meta.id.clone(),
+                    crate::text3d::Text3dSpec {
+                        text: text.clone(),
+                        extrude: *extrude,
+                        letter_spacing: *letter_spacing,
+                    },
+                    material.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        for (index, id, spec, material) in text3d_assets {
+            let generated = spec
+                .build_mesh()
+                .map_err(|message| CompileError::InvalidShape {
+                    id: id.clone(),
+                    message,
+                })?;
+            let (mesh_id, centroid) = self.intern_text3d_mesh(&id, &generated)?;
+            let prepared = self.prepare_material_direct(&id, &material)?;
             mesh_ids[index] = Some(mesh_id);
             mesh_materials[index] = Some(prepared);
             mesh_centroids[index] = Some(centroid);
@@ -482,6 +553,8 @@ impl V2SceneCompiler {
                     resolve_world_matrices(&self.scene, &self.expanded, &simulated, sample_time)?;
                 let sample_camera = resolve_camera_v2(&self.scene, sample_time)?;
                 ops.push(OpV2::SetCamera(sample_camera));
+                let sample_instance_ids =
+                    self.precompute_instance_buffers(&worlds, &mesh_instances)?;
                 for (element_index, ((meta, item), cached_quad)) in self
                     .expanded
                     .iter()
@@ -514,10 +587,13 @@ impl V2SceneCompiler {
                         }
                         continue;
                     }
-                    if let ShapeSpec::Model3d { .. } = &meta.shape {
+                    if matches!(
+                        &meta.shape,
+                        ShapeSpec::Model3d { .. } | ShapeSpec::Text3d { .. }
+                    ) {
                         if let (Some(mesh_id), Some(material)) = (
                             mesh_ids.get(element_index).copied().flatten(),
-                            mesh_materials.get(element_index).and_then(Option::as_ref),
+                            mesh_materials.get(element_index).cloned().flatten(),
                         ) {
                             let mesh_velocity = if emit_velocity {
                                 if let (Some(w_prev), Some(w_next), Some(c_prev), Some(c_next)) = (
@@ -567,14 +643,27 @@ impl V2SceneCompiler {
                             if mesh_velocity.is_some_and(|v| v[0] != 0.0 || v[1] != 0.0) {
                                 any_velocity = true;
                             }
-                            ops.push(OpV2::DrawMesh3D(build_mesh_draw(
-                                mesh_id,
-                                world_s,
-                                material,
-                                resolved.local.opacity,
-                                meta.depth_test,
-                                mesh_velocity,
-                            )?));
+                            if let Some(buffer_id) =
+                                sample_instance_ids.get(element_index).copied().flatten()
+                            {
+                                ops.push(OpV2::DrawMesh3DInstanced(build_instanced_draw(
+                                    mesh_id,
+                                    buffer_id,
+                                    &material,
+                                    resolved.local.opacity,
+                                    meta.depth_test,
+                                    mesh_velocity,
+                                )));
+                            } else {
+                                ops.push(OpV2::DrawMesh3D(build_mesh_draw(
+                                    mesh_id,
+                                    world_s,
+                                    &material,
+                                    resolved.local.opacity,
+                                    meta.depth_test,
+                                    mesh_velocity,
+                                )?));
+                            }
                         }
                         continue;
                     }
@@ -757,6 +846,13 @@ impl V2SceneCompiler {
                     octaves: bloom.octaves,
                 }));
             }
+            if let Some(hdr_bloom) = &camera_optics.hdr_bloom {
+                ops.push(OpV2::PostOp(PostOpV2::HdrBloom {
+                    threshold: hdr_bloom.threshold,
+                    intensity: hdr_bloom.intensity,
+                    radius: hdr_bloom.radius,
+                }));
+            }
             if self.scene.working_space != WorkingSpace::LinearRec709 {
                 ops.push(OpV2::SetWorkingSpace {
                     space: self.scene.working_space,
@@ -779,6 +875,8 @@ impl V2SceneCompiler {
             });
             let frame_camera = resolve_camera_v2(&self.scene, frame_time)?;
             ops.push(OpV2::SetCamera(frame_camera));
+            let instance_buffer_ids =
+                self.precompute_instance_buffers(&worlds_center, &mesh_instances)?;
             for (element_index, ((meta, item), cached_quad)) in self
                 .expanded
                 .iter()
@@ -808,20 +906,36 @@ impl V2SceneCompiler {
                     }
                     continue;
                 }
-                if let ShapeSpec::Model3d { .. } = &meta.shape {
+                if matches!(
+                    &meta.shape,
+                    ShapeSpec::Model3d { .. } | ShapeSpec::Text3d { .. }
+                ) {
                     if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
                         if let (Some(mesh_id), Some(material)) = (
                             mesh_ids.get(element_index).copied().flatten(),
-                            mesh_materials.get(element_index).and_then(Option::as_ref),
+                            mesh_materials.get(element_index).cloned().flatten(),
                         ) {
-                            ops.push(OpV2::DrawMesh3D(build_mesh_draw(
-                                mesh_id,
-                                world,
-                                material,
-                                resolved.local.opacity,
-                                meta.depth_test,
-                                None,
-                            )?));
+                            if let Some(buffer_id) =
+                                instance_buffer_ids.get(element_index).copied().flatten()
+                            {
+                                ops.push(OpV2::DrawMesh3DInstanced(build_instanced_draw(
+                                    mesh_id,
+                                    buffer_id,
+                                    &material,
+                                    resolved.local.opacity,
+                                    meta.depth_test,
+                                    None,
+                                )));
+                            } else {
+                                ops.push(OpV2::DrawMesh3D(build_mesh_draw(
+                                    mesh_id,
+                                    world,
+                                    &material,
+                                    resolved.local.opacity,
+                                    meta.depth_test,
+                                    None,
+                                )?));
+                            }
                         }
                     }
                     continue;
@@ -881,6 +995,8 @@ impl V2SceneCompiler {
             });
             let frame_camera = resolve_camera_v2(&self.scene, frame_time)?;
             ops.push(OpV2::SetCamera(frame_camera));
+            let instance_buffer_ids =
+                self.precompute_instance_buffers(&worlds_center, &mesh_instances)?;
             for (element_index, ((meta, item), cached_quad)) in self
                 .expanded
                 .iter()
@@ -910,20 +1026,36 @@ impl V2SceneCompiler {
                     }
                     continue;
                 }
-                if let ShapeSpec::Model3d { .. } = &meta.shape {
+                if matches!(
+                    &meta.shape,
+                    ShapeSpec::Model3d { .. } | ShapeSpec::Text3d { .. }
+                ) {
                     if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
                         if let (Some(mesh_id), Some(material)) = (
                             mesh_ids.get(element_index).copied().flatten(),
-                            mesh_materials.get(element_index).and_then(Option::as_ref),
+                            mesh_materials.get(element_index).cloned().flatten(),
                         ) {
-                            ops.push(OpV2::DrawMesh3D(build_mesh_draw(
-                                mesh_id,
-                                world,
-                                material,
-                                resolved.local.opacity,
-                                meta.depth_test,
-                                None,
-                            )?));
+                            if let Some(buffer_id) =
+                                instance_buffer_ids.get(element_index).copied().flatten()
+                            {
+                                ops.push(OpV2::DrawMesh3DInstanced(build_instanced_draw(
+                                    mesh_id,
+                                    buffer_id,
+                                    &material,
+                                    resolved.local.opacity,
+                                    meta.depth_test,
+                                    None,
+                                )));
+                            } else {
+                                ops.push(OpV2::DrawMesh3D(build_mesh_draw(
+                                    mesh_id,
+                                    world,
+                                    &material,
+                                    resolved.local.opacity,
+                                    meta.depth_test,
+                                    None,
+                                )?));
+                            }
                         }
                     }
                     continue;
@@ -1047,6 +1179,152 @@ impl V2SceneCompiler {
         self.pool.meshes.push(mesh);
         self.mesh_by_hash.insert(hash, pool_id);
         Ok((pool_id, centroid))
+    }
+
+    fn intern_text3d_mesh(
+        &mut self,
+        id: &str,
+        generated: &crate::text3d::Text3dMesh,
+    ) -> Result<(u32, [f64; 3]), CompileError> {
+        let mut centroid = [0.0_f64; 3];
+        let count = generated.vertices.len();
+        if count == 0 {
+            return Err(CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "text3d generated an empty mesh".to_string(),
+            });
+        }
+        for vertex in &generated.vertices {
+            centroid[0] += vertex[0];
+            centroid[1] += vertex[1];
+            centroid[2] += vertex[2];
+        }
+        let inv = 1.0 / count as f64;
+        centroid = [centroid[0] * inv, centroid[1] * inv, centroid[2] * inv];
+        let candidate = MeshV2::new(
+            0,
+            generated.vertices.clone(),
+            generated.indices.clone(),
+            generated.normals.clone(),
+            generated.texcoords.clone(),
+        )
+        .map_err(|error| CompileError::InvalidShape {
+            id: id.to_string(),
+            message: format!("failed to build text3d mesh: {error}"),
+        })?;
+        if let Some(existing) = self.mesh_by_hash.get(&candidate.sha256) {
+            return Ok((*existing, centroid));
+        }
+        let pool_id =
+            u32::try_from(self.pool.meshes.len()).map_err(|_| CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "IR v0.2 mesh pool exceeds u32 capacity".to_string(),
+            })?;
+        let mesh = MeshV2::new(
+            pool_id,
+            generated.vertices.clone(),
+            generated.indices.clone(),
+            generated.normals.clone(),
+            generated.texcoords.clone(),
+        )
+        .map_err(|error| CompileError::InvalidShape {
+            id: id.to_string(),
+            message: format!("failed to intern text3d mesh: {error}"),
+        })?;
+        let hash = mesh.sha256;
+        self.pool.meshes.push(mesh);
+        self.mesh_by_hash.insert(hash, pool_id);
+        Ok((pool_id, centroid))
+    }
+
+    fn intern_instance_buffer(
+        &mut self,
+        id: &str,
+        instances: Vec<MeshInstanceV2>,
+    ) -> Result<u32, CompileError> {
+        let candidate = InstanceBufferV2::new(0, instances.clone()).map_err(|error| {
+            CompileError::InvalidShape {
+                id: id.to_string(),
+                message: format!("failed to build model3d instance buffer: {error}"),
+            }
+        })?;
+        if let Some(existing) = self.instance_by_hash.get(&candidate.sha256) {
+            return Ok(*existing);
+        }
+        let pool_id =
+            u32::try_from(self.pool.instances.len()).map_err(|_| CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "IR v0.2 instance buffer pool exceeds u32 capacity".to_string(),
+            })?;
+        let buffer = InstanceBufferV2::new(pool_id, instances).map_err(|error| {
+            CompileError::InvalidShape {
+                id: id.to_string(),
+                message: format!("failed to intern model3d instance buffer: {error}"),
+            }
+        })?;
+        let hash = buffer.sha256;
+        self.pool.instances.push(buffer);
+        self.instance_by_hash.insert(hash, pool_id);
+        Ok(pool_id)
+    }
+
+    fn precompute_instance_buffers(
+        &mut self,
+        worlds: &BTreeMap<String, Mat4>,
+        mesh_instances: &[Option<Vec<ModelInstanceSpec>>],
+    ) -> Result<Vec<Option<u32>>, CompileError> {
+        let mut ids = vec![None; self.expanded.len()];
+        for index in 0..self.expanded.len() {
+            let Some(instances) = mesh_instances.get(index).and_then(|value| value.as_ref()) else {
+                continue;
+            };
+            let id = self.expanded[index].id.clone();
+            let Some(world) = worlds.get(id.as_str()).copied() else {
+                continue;
+            };
+            let records = build_instance_records(world, instances);
+            ids[index] = Some(self.intern_instance_buffer(&id, records)?);
+        }
+        Ok(ids)
+    }
+
+    fn prepare_material_direct(
+        &mut self,
+        id: &str,
+        material: &crate::scene3d::Material3d,
+    ) -> Result<PbrMaterialV2, CompileError> {
+        let base_color = srgb_rgb_to_linear([
+            f64::from(material.base_color.0[0]) / 255.0,
+            f64::from(material.base_color.0[1]) / 255.0,
+            f64::from(material.base_color.0[2]) / 255.0,
+        ]);
+        let emissive = srgb_rgb_to_linear([
+            f64::from(material.emissive.0[0]) / 255.0,
+            f64::from(material.emissive.0[1]) / 255.0,
+            f64::from(material.emissive.0[2]) / 255.0,
+        ]);
+        let base_color_texture = match &material.base_color_texture {
+            Some(path) => Some(self.intern_image_file(id, path, ColorSpace::Srgb, true)?),
+            None => None,
+        };
+        let metallic_roughness_texture = match &material.metallic_roughness_texture {
+            Some(path) => Some(self.intern_image_file(id, path, ColorSpace::LinearHdr, false)?),
+            None => None,
+        };
+        let normal_map = match &material.normal_map {
+            Some(path) => Some(self.intern_image_file(id, path, ColorSpace::LinearHdr, false)?),
+            None => None,
+        };
+        Ok(PbrMaterialV2 {
+            base_color,
+            metallic: material.metallic,
+            roughness: material.roughness,
+            emissive,
+            base_color_texture,
+            metallic_roughness_texture,
+            normal_map,
+            normal_scale: material.normal_scale,
+        })
     }
 
     fn intern_texture_pixels(
@@ -1918,6 +2196,41 @@ fn emit_svg_path_draw_ops(
     Ok(ops)
 }
 
+fn build_instance_records(world: Mat4, instances: &[ModelInstanceSpec]) -> Vec<MeshInstanceV2> {
+    let mut records = Vec::with_capacity(instances.len());
+    for instance in instances {
+        let local = Mat4::translation(instance.pos)
+            .mul(&Mat4::rotation_x(instance.rot_x_deg))
+            .mul(&Mat4::rotation_y(instance.rot_y_deg))
+            .mul(&Mat4::rotation_z(instance.rot_z_deg))
+            .mul(&Mat4::scale(instance.scale));
+        let composed = world.mul(&local);
+        records.push(MeshInstanceV2 {
+            transform: composed.m,
+            tint: instance.tint,
+        });
+    }
+    records
+}
+
+fn build_instanced_draw(
+    mesh_id: u32,
+    buffer_id: u32,
+    material: &PbrMaterialV2,
+    opacity: f64,
+    depth_test: bool,
+    velocity: Option<[f64; 2]>,
+) -> DrawMesh3DInstancedV2 {
+    DrawMesh3DInstancedV2 {
+        mesh: mesh_id,
+        instances: buffer_id,
+        material: material.clone(),
+        opacity: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+        depth_test,
+        velocity,
+    }
+}
+
 fn build_mesh_draw(
     mesh_id: u32,
     world: Mat4,
@@ -1945,7 +2258,7 @@ fn emit_lighting(
     if !expanded.iter().any(|element| {
         matches!(
             element.shape,
-            ShapeSpec::Model3d { .. } | ShapeSpec::CustomShader3d { .. }
+            ShapeSpec::Model3d { .. } | ShapeSpec::Text3d { .. } | ShapeSpec::CustomShader3d { .. }
         )
     }) {
         return Ok(());
@@ -3139,6 +3452,10 @@ fn build_unpadded_source(
         ShapeSpec::Model3d { .. } => Err(CompileError::InvalidShape {
             id: resolved.id.clone(),
             message: "IR v0.2 emitter does not support model3d shapes".to_string(),
+        }),
+        ShapeSpec::Text3d { .. } => Err(CompileError::InvalidShape {
+            id: resolved.id.clone(),
+            message: "text3d elements do not rasterize a 2D source texture".to_string(),
         }),
         ShapeSpec::CustomShader3d { .. } => Err(CompileError::InvalidShape {
             id: resolved.id.clone(),

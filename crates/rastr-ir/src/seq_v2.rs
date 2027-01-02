@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! 0      4   magic = b"RSV2"
-//! 4      2   version = 7
+//! 4      2   version = 8
 //! 6      4   width
 //! 10     4   height
 //! 14     4   fps numerator
@@ -33,8 +33,9 @@
 use crate::path::{PathSubpathV2, PathV2};
 use crate::shader::{ShaderStageV2, ShaderV2};
 use crate::v2::{
-    ColorSpace, CurveLutV2, EnvironmentV2, HueCurveLutV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2,
-    ResourcePoolV2, TextureV2, decode_op_v2, decode_rbc_v2, encode_op_v2, encode_rbc_v2,
+    ColorSpace, CurveLutV2, EnvironmentV2, HueCurveLutV2, InstanceBufferV2, Lut3DV2,
+    MeshInstanceV2, MeshV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2, decode_op_v2,
+    decode_rbc_v2, encode_op_v2, encode_rbc_v2,
 };
 use crate::{FrameHeader, IrError, Rational};
 use zstd_rs::{CompressionConfig, Compressor, Decompressor};
@@ -42,7 +43,7 @@ use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 /// Magic prefix of every `.rseq` v2 container.
 pub const RSEQ_V2_MAGIC: [u8; 4] = *b"RSV2";
 /// Current `.rseq` v2 format version.
-pub const RSEQ_V2_VERSION: u16 = 7;
+pub const RSEQ_V2_VERSION: u16 = 8;
 /// Default GOP checkpoint interval in frames for `.rseq` v2 delta encoding.
 pub const DEFAULT_RSEQ_V2_GOP_SIZE: u32 = 24;
 const FRAME_ENTRY_LEN: usize = 25;
@@ -486,6 +487,48 @@ pub fn encode_rseq_v2_with_gop_size(
             }
         }
         out.extend_from_slice(&path.sha256);
+    }
+
+    let instance_buffer_count =
+        u32::try_from(pool.instances.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "instance_buffer_count",
+        })?;
+    out.extend_from_slice(&instance_buffer_count.to_le_bytes());
+    for buffer in &pool.instances {
+        buffer.validate()?;
+        out.extend_from_slice(&buffer.id.to_le_bytes());
+        let mut raw = Vec::with_capacity(buffer.instances.len().saturating_mul(160));
+        let count =
+            u32::try_from(buffer.instances.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "instance buffer count",
+            })?;
+        raw.extend_from_slice(&count.to_le_bytes());
+        for instance in &buffer.instances {
+            for row in instance.transform {
+                for value in row {
+                    raw.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            for value in instance.tint {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let compressed = compress_bytes(&raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "instance buffer raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "instance buffer stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
     }
 
     // Build GOP keyframe + lossless delta payloads.
@@ -1133,6 +1176,75 @@ fn decode_prefix(bytes: &[u8]) -> Result<(PrefixInfo, ResourcePoolV2, usize), Ir
         })?;
         paths.push(path);
     }
+    let instance_buffer_count = cursor.read_u32("instance_buffer_count")?;
+    let mut instances = Vec::with_capacity(instance_buffer_count as usize);
+    for slot in 0..instance_buffer_count {
+        let id = cursor.read_u32("instance buffer id")?;
+        let raw_len = cursor.read_u64("instance buffer raw_len")? as usize;
+        let stored_len = cursor.read_u64("instance buffer stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "instance buffer slot {slot}: stored_len {stored_len} outside 1..={raw_len}"
+                ),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "instance buffer payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        if raw.len() < 4 {
+            return Err(IrError::SequenceFormat {
+                message: format!("instance buffer slot {slot}: truncated record count"),
+            });
+        }
+        let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        if count > crate::v2::MAX_MESH_INSTANCES_V2 {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "instance buffer slot {slot}: count {count} exceeds maximum {}",
+                    crate::v2::MAX_MESH_INSTANCES_V2
+                ),
+            });
+        }
+        let expected_len = 4 + count
+            .checked_mul(160)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: format!("instance buffer slot {slot}: byte length overflow"),
+            })?;
+        if raw.len() != expected_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "instance buffer slot {slot}: raw byte length {} does not match expected {expected_len}",
+                    raw.len()
+                ),
+            });
+        }
+        let mut pos = 4_usize;
+        let mut records = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut transform = [[0.0_f64; 4]; 4];
+            for row in &mut transform {
+                for value in row.iter_mut() {
+                    let mut bytes = [0_u8; 8];
+                    bytes.copy_from_slice(&raw[pos..pos + 8]);
+                    *value = f64::from_le_bytes(bytes);
+                    pos += 8;
+                }
+            }
+            let mut tint = [0.0_f64; 4];
+            for value in &mut tint {
+                let mut bytes = [0_u8; 8];
+                bytes.copy_from_slice(&raw[pos..pos + 8]);
+                *value = f64::from_le_bytes(bytes);
+                pos += 8;
+            }
+            records.push(MeshInstanceV2 { transform, tint });
+        }
+        instances.push(InstanceBufferV2::new(id, records)?);
+    }
     let pool = ResourcePoolV2 {
         textures,
         environments,
@@ -1142,6 +1254,7 @@ fn decode_prefix(bytes: &[u8]) -> Result<(PrefixInfo, ResourcePoolV2, usize), Ir
         shaders,
         paths,
         hue_curves,
+        instances,
         ..ResourcePoolV2::default()
     };
     pool.validate()?;
@@ -2254,6 +2367,51 @@ fn fs_main(
         assert_eq!(decoded.pool.paths, pool.paths);
         assert_eq!(decoded.pool.hue_curves, pool.hue_curves);
         assert_eq!(decoded.frames, programs);
+        Ok(())
+    }
+
+    #[test]
+    fn rseq_v2_round_trips_instance_buffers() -> Result<(), IrError> {
+        let buffer = InstanceBufferV2::new(
+            0,
+            vec![
+                MeshInstanceV2 {
+                    transform: [
+                        [1.0, 0.0, 0.0, 1.0],
+                        [0.0, 1.0, 0.0, 2.0],
+                        [0.0, 0.0, 1.0, 3.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    tint: [1.0, 2.0, 0.5, 1.0],
+                },
+                MeshInstanceV2 {
+                    transform: [
+                        [2.0, 0.0, 0.0, -4.0],
+                        [0.0, 2.0, 0.0, 0.0],
+                        [0.0, 0.0, 2.0, 5.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    tint: [0.25, 0.5, 0.75, 0.5],
+                },
+            ],
+        )?;
+        let pool = ResourcePoolV2 {
+            instances: vec![buffer],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 4,
+                height: 4,
+                frame_index: 0,
+                rate: Rational { num: 24, den: 1 },
+            },
+            ops: vec![OpV2::Clear { rgb: [1, 2, 3] }],
+        };
+        let bytes = encode_rseq_v2(std::slice::from_ref(&program), &pool, None)?;
+        let decoded = decode_rseq_v2(&bytes)?;
+        assert_eq!(decoded.pool, pool);
+        assert_eq!(decoded.frames, vec![program]);
         Ok(())
     }
 }

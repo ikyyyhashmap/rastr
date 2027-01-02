@@ -1695,6 +1695,10 @@ struct MeshUniforms {
     env_params: vec4<f32>,
     light_counts: vec4<f32>,
     mesh_velocity: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    cam_fwd: vec4<f32>,
+    cam_params: vec4<f32>,
     point_lights: array<vec4<f32>, 64>,
     spot_lights: array<vec4<f32>, 128>,
 };
@@ -1706,6 +1710,7 @@ struct VsOut {
     @location(2) view_z: f32,
     @location(3) uv: vec2<f32>,
     @location(4) tangent: vec4<f32>,
+    @location(5) tint: vec4<f32>,
 };
 
 @vertex
@@ -1723,6 +1728,54 @@ fn vs_mesh(
     out.view_z = clip.w;
     out.uv = uv;
     out.tangent = tangent;
+    out.tint = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    return out;
+}
+
+@vertex
+fn vs_mesh_inst(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+    @location(4) m0: vec4<f32>,
+    @location(5) m1: vec4<f32>,
+    @location(6) m2: vec4<f32>,
+    @location(7) m3: vec4<f32>,
+    @location(8) n0: vec4<f32>,
+    @location(9) n1: vec4<f32>,
+    @location(10) n2: vec4<f32>,
+    @location(11) tint: vec4<f32>,
+) -> VsOut {
+    var out: VsOut;
+    let world4 = m0 * pos.x + m1 * pos.y + m2 * pos.z + m3;
+    let world = world4.xyz;
+    let rel = world - u.camera_pos.xyz;
+    let cam = vec3<f32>(
+        dot(rel, u.cam_right.xyz),
+        dot(rel, u.cam_up.xyz),
+        dot(rel, u.cam_fwd.xyz),
+    );
+    let focal = u.cam_params.x;
+    let aspect = u.cam_params.y;
+    let near = u.cam_params.z;
+    let far = u.cam_params.w;
+    let safe_z = max(cam.z, 1.0e-6);
+    let ndc_x = (cam.x * focal / aspect) / safe_z;
+    let ndc_y = (cam.y * focal) / safe_z;
+    let clip_z = far * (cam.z - near) / (far - near);
+    out.position = vec4<f32>(ndc_x * cam.z, ndc_y * cam.z, clip_z, cam.z);
+    out.world = world;
+    out.normal = vec3<f32>(
+        dot(n0.xyz, normal),
+        dot(n1.xyz, normal),
+        dot(n2.xyz, normal),
+    );
+    out.view_z = cam.z;
+    out.uv = uv;
+    let t_dir = m0.xyz * tangent.x + m1.xyz * tangent.y + m2.xyz * tangent.z;
+    out.tangent = vec4<f32>(t_dir, tangent.w);
+    out.tint = tint;
     return out;
 }
 
@@ -2002,10 +2055,11 @@ fn fs_main(in: VsOut) -> FsOut {
         n = -n;
     }
     let shadow_n = n;
-    var base = u.base_color.rgb;
+    let tint = in.tint.rgb;
+    var base = u.base_color.rgb * tint;
     var metallic = clamp(u.base_color.w, 0.0, 1.0);
     var roughness = clamp(u.emissive.w, 0.02, 1.0);
-    var out_rgb = u.emissive.rgb;
+    var out_rgb = u.emissive.rgb * tint;
 
     if (u.tex_flags.x > 0.5) {
         let texel = textureSample(t_base_color, tex_sampler, in.uv);
@@ -2193,7 +2247,7 @@ fn fs_main(in: VsOut) -> FsOut {
         }
     }
 
-    let alpha = clamp(u.camera_pos.w, 0.0, 1.0);
+    let alpha = clamp(u.camera_pos.w, 0.0, 1.0) * in.tint.a;
     let srgb = vec3<f32>(
         pbr_linear_to_srgb(out_rgb[0]),
         pbr_linear_to_srgb(out_rgb[1]),
@@ -2606,5 +2660,230 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         current = vec4<f32>(blended.rgb, blended.a);
     }
     return vec4<f32>(current.rgb * current.a, current.a);
+}
+"#;
+
+pub(crate) const HDR_BLOOM_BRIGHT_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // threshold, 0, 0, 0
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let v = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let threshold = p.x;
+    let luma = max(max(v.r, v.g), max(v.b, 0.0));
+    if (luma > threshold) {
+        let scale = (luma - threshold) / max(luma, 1.0e-12);
+        return vec4<f32>(v.rgb * scale, 0.0);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+"#;
+
+pub(crate) const HDR_BLOOM_BLUR_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // radius, axis (0 horizontal, 1 vertical), 0, 0
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_src));
+    let c = pixel_coord(pos, dims);
+    let radius = p.x;
+    let sigma = max(radius * 0.5, 0.5);
+    let half = i32(min(ceil(3.0 * sigma), 192.0));
+    var acc = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var k = -half; k <= half; k = k + 1) {
+        var sample = c;
+        if (p.y < 0.5) {
+            sample.x = clamp(c.x + k, 0, dims.x - 1);
+        } else {
+            sample.y = clamp(c.y + k, 0, dims.y - 1);
+        }
+        let offset = f32(k) / sigma;
+        let weight = exp(-0.5 * offset * offset);
+        let px = textureLoad(t_src, sample, 0);
+        acc = acc + px.rgb * weight;
+        total = total + weight;
+    }
+    if (total > 0.0) {
+        acc = acc / total;
+    }
+    return vec4<f32>(acc, 0.0);
+}
+"#;
+
+pub(crate) const HDR_BLOOM_COMBINE_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // intensity, 0, 0, 0
+@group(0) @binding(1) var t_base: texture_2d<f32>;
+@group(0) @binding(2) var t_bloom: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_base));
+    let c = pixel_coord(pos, dims);
+    let base = textureLoad(t_base, c, 0);
+    let bloom = textureLoad(t_bloom, c, 0);
+    return vec4<f32>(base.rgb + bloom.rgb * p.x, base.a);
+}
+"#;
+
+pub(crate) const AOV_SHADER: &str = r#"
+struct AovUniforms {
+    albedo: vec4<f32>, // rgb linear albedo, w opacity
+    emissive: vec4<f32>, // rgb linear emissive, w unused
+    velocity: vec4<f32>, // xy screen-space velocity px/frame
+    camera_pos: vec4<f32>, // xyz camera position
+    cam_right: vec4<f32>, // xyz camera right
+    cam_up: vec4<f32>, // xyz camera up
+    cam_fwd: vec4<f32>, // xyz camera forward
+    cam_params: vec4<f32>, // focal, aspect, near, far
+    flags: vec4<f32>, // x base texture present, y base texture is sRGB
+};
+
+@group(0) @binding(0) var<uniform> u: AovUniforms;
+@group(0) @binding(1) var t_base_color: texture_2d<f32>;
+@group(0) @binding(2) var tex_sampler: sampler;
+
+fn aov_srgb_to_linear(c: f32) -> f32 {
+    let v = clamp(c, 0.0, 1.0);
+    if (v <= 0.04045) {
+        return v / 12.92;
+    }
+    return pow((v + 0.055) / 1.055, 2.4);
+}
+
+struct AovVsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) uv: vec2<f32>,
+    @location(4) tint: vec4<f32>,
+};
+
+@vertex
+fn vs_aov(
+    @location(0) clip: vec4<f32>,
+    @location(1) world: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+) -> AovVsOut {
+    var out: AovVsOut;
+    out.position = clip;
+    out.world = world;
+    out.normal = normal;
+    out.view_z = clip.w;
+    out.uv = uv;
+    out.tint = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    return out;
+}
+
+@vertex
+fn vs_aov_inst(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) n0: vec4<f32>,
+    @location(8) n1: vec4<f32>,
+    @location(9) n2: vec4<f32>,
+    @location(10) tint: vec4<f32>,
+) -> AovVsOut {
+    var out: AovVsOut;
+    let world4 = m0 * pos.x + m1 * pos.y + m2 * pos.z + m3;
+    let world = world4.xyz;
+    let rel = world - u.camera_pos.xyz;
+    let cam = vec3<f32>(
+        dot(rel, u.cam_right.xyz),
+        dot(rel, u.cam_up.xyz),
+        dot(rel, u.cam_fwd.xyz),
+    );
+    let focal = u.cam_params.x;
+    let aspect = u.cam_params.y;
+    let near = u.cam_params.z;
+    let far = u.cam_params.w;
+    let safe_z = max(cam.z, 1.0e-6);
+    let ndc_x = (cam.x * focal / aspect) / safe_z;
+    let ndc_y = (cam.y * focal) / safe_z;
+    let clip_z = far * (cam.z - near) / (far - near);
+    out.position = vec4<f32>(ndc_x * cam.z, ndc_y * cam.z, clip_z, cam.z);
+    out.world = world;
+    out.normal = vec3<f32>(
+        dot(n0.xyz, normal),
+        dot(n1.xyz, normal),
+        dot(n2.xyz, normal),
+    );
+    out.view_z = cam.z;
+    out.uv = uv;
+    out.tint = tint;
+    return out;
+}
+
+struct AovFsOutA {
+    @location(0) depth: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) albedo: vec4<f32>,
+};
+
+struct AovFsOutB {
+    @location(0) emission: vec4<f32>,
+    @location(1) velocity: vec4<f32>,
+};
+
+struct AovShaded {
+    albedo: vec4<f32>,
+    normal: vec4<f32>,
+    emission: vec4<f32>,
+};
+
+fn aov_shade(in: AovVsOut) -> AovShaded {
+    var n = normalize(in.normal);
+    let to_camera = u.camera_pos.xyz - in.world;
+    if (dot(n, to_camera) < 0.0) {
+        n = -n;
+    }
+    var albedo = u.albedo.rgb * in.tint.rgb;
+    if (u.flags.x > 0.5) {
+        let texel = textureSample(t_base_color, tex_sampler, in.uv);
+        var rgb = texel.rgb;
+        if (u.flags.y > 0.5) {
+            rgb = vec3<f32>(
+                aov_srgb_to_linear(rgb.r),
+                aov_srgb_to_linear(rgb.g),
+                aov_srgb_to_linear(rgb.b),
+            );
+        }
+        albedo = albedo * rgb;
+    }
+    let alpha = clamp(u.albedo.w, 0.0, 1.0) * in.tint.a;
+    var out: AovShaded;
+    out.albedo = vec4<f32>(albedo, alpha);
+    out.normal = vec4<f32>(n, 1.0);
+    out.emission = vec4<f32>(u.emissive.rgb * in.tint.rgb, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_aov_a(in: AovVsOut) -> AovFsOutA {
+    let shaded = aov_shade(in);
+    var out: AovFsOutA;
+    out.depth = vec4<f32>(in.view_z, 0.0, 0.0, 1.0);
+    out.normal = shaded.normal;
+    out.albedo = shaded.albedo;
+    return out;
+}
+
+@fragment
+fn fs_aov_b(in: AovVsOut) -> AovFsOutB {
+    let shaded = aov_shade(in);
+    var out: AovFsOutB;
+    out.emission = shaded.emission;
+    out.velocity = vec4<f32>(u.velocity.x, u.velocity.y, 0.0, 1.0);
+    return out;
 }
 "#;

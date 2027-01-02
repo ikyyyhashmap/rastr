@@ -367,6 +367,7 @@ struct CategoryRemaps {
     shaders: Vec<u32>,
     paths: Vec<u32>,
     hue_curves: Vec<u32>,
+    instances: Vec<u32>,
 }
 
 /// Computes the strict content-addressed cache key for one group.
@@ -1009,6 +1010,7 @@ fn merge_pools(
     let mut shader_index: BTreeMap<[u8; 32], u32> = BTreeMap::new();
     let mut path_index: BTreeMap<[u8; 32], u32> = BTreeMap::new();
     let mut hue_index: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+    let mut instance_index: BTreeMap<[u8; 32], u32> = BTreeMap::new();
     let mut remaps = Vec::with_capacity(containers.len());
     for (group, container) in groups.iter().zip(containers.iter()) {
         let source = &container.pool;
@@ -1101,6 +1103,15 @@ fn merge_pools(
                 &mut hue_index,
                 &source.hue_curves,
                 "hue_curve_lut",
+                &group.name,
+                |resource| resource.sha256,
+                |resource, id| resource.id = id,
+            )?,
+            instances: merge_category(
+                &mut pool.instances,
+                &mut instance_index,
+                &source.instances,
+                "instance_buffer",
                 &group.name,
                 |resource| resource.sha256,
                 |resource, id| resource.id = id,
@@ -1205,6 +1216,24 @@ fn remap_op(op: &OpV2, maps: &CategoryRemaps, group: &str) -> Result<OpV2, Proje
             mesh.material.normal_map =
                 remap_optional(mesh.material.normal_map, &maps.textures, "texture", group)?;
         }
+        OpV2::DrawMesh3DInstanced(mesh) => {
+            mesh.mesh = remap_slot(mesh.mesh, &maps.meshes, "mesh", group)?;
+            mesh.instances = remap_slot(mesh.instances, &maps.instances, "instance_buffer", group)?;
+            mesh.material.base_color_texture = remap_optional(
+                mesh.material.base_color_texture,
+                &maps.textures,
+                "texture",
+                group,
+            )?;
+            mesh.material.metallic_roughness_texture = remap_optional(
+                mesh.material.metallic_roughness_texture,
+                &maps.textures,
+                "texture",
+                group,
+            )?;
+            mesh.material.normal_map =
+                remap_optional(mesh.material.normal_map, &maps.textures, "texture", group)?;
+        }
         OpV2::DrawCustom3D(draw) => {
             draw.shader = remap_slot(draw.shader, &maps.shaders, "shader", group)?;
         }
@@ -1241,7 +1270,8 @@ fn remap_op(op: &OpV2, maps: &CategoryRemaps, group: &str) -> Result<OpV2, Proje
             | PostOpV2::FilmGrain { .. }
             | PostOpV2::ChromaticAberration { .. }
             | PostOpV2::LensDistortion { .. }
-            | PostOpV2::TurbulentDisplace { .. } => {}
+            | PostOpV2::TurbulentDisplace { .. }
+            | PostOpV2::HdrBloom { .. } => {}
         },
         OpV2::CompositeTarget { source, .. } => {
             *source = source

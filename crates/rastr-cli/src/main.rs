@@ -31,6 +31,7 @@
 mod schema;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use rastr_backend::{AovBuffersV2, AovPassV2, visualize_aov};
 use rastr_cache::{FrameCache, ImageFormat, encode_image};
 use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
@@ -147,6 +148,10 @@ enum Command {
         /// Execute IR v0.2 frames on the optional `wgpu` GPU backend (requires the `gpu` feature).
         #[arg(long)]
         gpu: bool,
+        /// Comma-separated AOV passes to export (`depth,normal,albedo,emission,velocity`;
+        /// requires `--emit-v2 --render`; writes `<out-dir>/aov/<pass>/frame_*.ppm`).
+        #[arg(long)]
+        aov: Option<String>,
     },
     /// Render a `.rseq` v2 container to an MP4 using the CPU golden or GPU executor.
     StitchV2 {
@@ -228,6 +233,10 @@ enum Command {
         /// `--render`). With no path, writes `<out-dir>/output.mp4`.
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "MP4")]
         stitch: Option<String>,
+        /// Comma-separated AOV passes to export (`depth,normal,albedo,emission,velocity`;
+        /// requires `--render`; writes `<out-dir>/aov/<pass>/frame_*.ppm`).
+        #[arg(long)]
+        aov: Option<String>,
     },
 }
 
@@ -293,6 +302,7 @@ fn run(command: Command) -> Result<(), String> {
             jobs,
             emit_v2,
             gpu,
+            aov,
         } => cmd_compile(CompileOptions {
             input: &input,
             out_dir: out_dir.as_deref(),
@@ -305,6 +315,7 @@ fn run(command: Command) -> Result<(), String> {
             jobs,
             emit_v2,
             gpu,
+            aov: aov.as_deref(),
         }),
         Command::StitchV2 {
             input,
@@ -339,6 +350,7 @@ fn run(command: Command) -> Result<(), String> {
             gpu,
             render,
             stitch,
+            aov,
         } => cmd_build(BuildOptions {
             input: &input,
             out_dir: out_dir.as_deref(),
@@ -346,6 +358,7 @@ fn run(command: Command) -> Result<(), String> {
             gpu,
             render,
             stitch: stitch.as_deref(),
+            aov: aov.as_deref(),
         }),
     }
 }
@@ -636,6 +649,7 @@ struct CompileOptions<'a> {
     jobs: Option<usize>,
     emit_v2: bool,
     gpu: bool,
+    aov: Option<&'a str>,
 }
 
 fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
@@ -647,6 +661,9 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
     }
     if options.gop_size.is_some() {
         return Err("`--gop-size` requires `--emit-v2 --emit-rseq`".to_string());
+    }
+    if options.aov.is_some() {
+        return Err("`--aov` requires `--emit-v2 --render`".to_string());
     }
     let CompileOptions {
         input,
@@ -660,6 +677,7 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
         jobs,
         emit_v2: _,
         gpu: _,
+        aov: _,
     } = options;
     let jobs = resolve_jobs(jobs)?;
     let yaml = read_text(input)?;
@@ -843,6 +861,68 @@ struct BuildOptions<'a> {
     gpu: bool,
     render: bool,
     stitch: Option<&'a str>,
+    aov: Option<&'a str>,
+}
+
+fn parse_aov_passes(raw: &str) -> Result<Vec<AovPassV2>, String> {
+    if raw.trim().is_empty() {
+        return Err(
+            "`--aov` requires a comma-separated list of passes: depth, normal, albedo, emission, velocity"
+                .to_string(),
+        );
+    }
+    let mut passes = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(format!("`--aov` contains an empty pass name in `{raw}`"));
+        }
+        let Some(pass) = AovPassV2::parse_token(token) else {
+            return Err(format!(
+                "unknown `--aov` pass `{token}`; expected depth, normal, albedo, emission, or velocity"
+            ));
+        };
+        if passes.contains(&pass) {
+            return Err(format!("duplicate `--aov` pass `{token}`"));
+        }
+        passes.push(pass);
+    }
+    Ok(passes)
+}
+
+fn write_aov_outputs(
+    out_dir: &Path,
+    frame_index: u64,
+    width_digits: usize,
+    buffers: &AovBuffersV2,
+) -> Result<(), String> {
+    for pass in AovPassV2::all() {
+        let Some(data) = buffers.get(pass) else {
+            continue;
+        };
+        let rgb = visualize_aov(pass, buffers.width, buffers.height, data);
+        let expected = (buffers.width as usize)
+            .checked_mul(buffers.height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or_else(|| "AOV buffer dimensions overflow".to_string())?;
+        if rgb.len() != expected {
+            return Err(format!(
+                "AOV pass `{}` plane length {} does not match {}x{}",
+                pass.token(),
+                data.len(),
+                buffers.width,
+                buffers.height
+            ));
+        }
+        let pass_dir = out_dir.join("aov").join(pass.token());
+        fs::create_dir_all(&pass_dir)
+            .map_err(|error| format!("failed to create `{}`: {error}", pass_dir.display()))?;
+        let mut ppm = format!("P6\n{} {}\n255\n", buffers.width, buffers.height).into_bytes();
+        ppm.extend_from_slice(&rgb);
+        let path = pass_dir.join(format!("frame_{frame_index:0width_digits$}.ppm"));
+        write_file(&path, &ppm)?;
+    }
+    Ok(())
 }
 
 /// Builds a multi-file project manifest, printing deterministic per-group
@@ -855,8 +935,18 @@ fn cmd_build(options: BuildOptions<'_>) -> Result<(), String> {
         gpu,
         render,
         stitch,
+        aov,
     } = options;
     ensure_v2_backend(gpu)?;
+    let aov_passes = match aov {
+        Some(raw) => {
+            if !render {
+                return Err("`--aov` requires `--render`".to_string());
+            }
+            parse_aov_passes(raw)?
+        }
+        None => Vec::new(),
+    };
     if gpu && !render {
         return Err("`--gpu` requires `--render`".to_string());
     }
@@ -912,26 +1002,80 @@ fn cmd_build(options: BuildOptions<'_>) -> Result<(), String> {
             write_file(&rbc_path, &rbc)?;
             if render {
                 #[cfg(feature = "gpu")]
-                let rgba = match gpu_executor.as_mut() {
-                    Some(executor) => executor
-                        .execute_with_validated_pool(program, &linked.pool)
-                        .map_err(|error| {
-                            format!("failed to render linked frame {frame_index}: {error}")
-                        })?,
+                let (rgba, aov_buffers) = match gpu_executor.as_mut() {
+                    Some(executor) => {
+                        if aov_passes.is_empty() {
+                            (
+                                executor
+                                    .execute_with_validated_pool(program, &linked.pool)
+                                    .map_err(|error| {
+                                        format!(
+                                            "failed to render linked frame {frame_index}: {error}"
+                                        )
+                                    })?,
+                                None,
+                            )
+                        } else {
+                            let (beauty, buffers) = executor
+                                .execute_with_validated_pool_aov(program, &linked.pool, &aov_passes)
+                                .map_err(|error| {
+                                    format!("failed to render linked frame {frame_index}: {error}")
+                                })?;
+                            (beauty, Some(buffers))
+                        }
+                    }
                     None => {
-                        rastr_backend::execute_frame_v2_with_validated_pool(program, &linked.pool)
-                            .map_err(|error| {
-                            format!("failed to render linked frame {frame_index}: {error}")
-                        })?
+                        if aov_passes.is_empty() {
+                            (
+                                rastr_backend::execute_frame_v2_with_validated_pool(
+                                    program,
+                                    &linked.pool,
+                                )
+                                .map_err(|error| {
+                                    format!("failed to render linked frame {frame_index}: {error}")
+                                })?,
+                                None,
+                            )
+                        } else {
+                            let (beauty, buffers) =
+                                rastr_backend::execute_frame_v2_with_validated_pool_aov(
+                                    program,
+                                    &linked.pool,
+                                    &aov_passes,
+                                )
+                                .map_err(|error| {
+                                    format!("failed to render linked frame {frame_index}: {error}")
+                                })?;
+                            (beauty, Some(buffers))
+                        }
                     }
                 };
                 #[cfg(not(feature = "gpu"))]
-                let rgba = {
+                let (rgba, aov_buffers) = {
                     let _ = &mut gpu_executor;
-                    rastr_backend::execute_frame_v2_with_validated_pool(program, &linked.pool)
-                        .map_err(|error| {
-                            format!("failed to render linked frame {frame_index}: {error}")
-                        })?
+                    if aov_passes.is_empty() {
+                        (
+                            rastr_backend::execute_frame_v2_with_validated_pool(
+                                program,
+                                &linked.pool,
+                            )
+                            .map_err(|error| {
+                                format!("failed to render linked frame {frame_index}: {error}")
+                            })?,
+                            None,
+                        )
+                    } else {
+                        let (beauty, buffers) =
+                            rastr_backend::execute_frame_v2_with_validated_pool_aov(
+                                program,
+                                &linked.pool,
+                                &aov_passes,
+                            )
+                            .map_err(|error| {
+                                format!("failed to render linked frame {frame_index}: {error}")
+                            })?;
+                        (beauty, Some(buffers))
+                    }
                 };
                 let mut ppm = format!("P6\n{} {}\n255\n", linked.width, linked.height).into_bytes();
                 for pixel in rgba.chunks_exact(4) {
@@ -939,6 +1083,11 @@ fn cmd_build(options: BuildOptions<'_>) -> Result<(), String> {
                 }
                 let ppm_path = out_dir.join(format!("frame_{frame_index:0width_digits$}.ppm"));
                 write_file(&ppm_path, &ppm)?;
+                if let Some(buffers) = aov_buffers {
+                    let frame_index_u64 = u64::try_from(frame_index)
+                        .map_err(|_| "linked frame index does not fit u64".to_string())?;
+                    write_aov_outputs(out_dir, frame_index_u64, width_digits, &buffers)?;
+                }
             }
         }
         if render {
@@ -957,6 +1106,16 @@ fn cmd_build(options: BuildOptions<'_>) -> Result<(), String> {
     } else {
         "none"
     };
+    if let Some(out_dir) = out_dir {
+        if render && !aov_passes.is_empty() {
+            let tokens: Vec<&str> = aov_passes.iter().map(|pass| pass.token()).collect();
+            write_stdout(&format!(
+                "aov passes {} dir {}\n",
+                tokens.join(","),
+                out_dir.join("aov").display()
+            ))?;
+        }
+    }
     write_stdout(&format!(
         "summary groups {} compiled {} cached {} linked_frames {} frames_compiled {} pool_textures {} backend {}\n",
         report.groups.len(),
@@ -992,8 +1151,21 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
         jobs,
         emit_v2: _,
         gpu,
+        aov,
     } = options;
     ensure_v2_backend(gpu)?;
+    let aov_passes = match aov {
+        Some(raw) => {
+            if plan {
+                return Err("`--plan` cannot be combined with `--aov`".to_string());
+            }
+            if !render {
+                return Err("`--aov` requires `--render`".to_string());
+            }
+            parse_aov_passes(raw)?
+        }
+        None => Vec::new(),
+    };
     if gop_size == Some(0) {
         return Err("`--gop-size` must be > 0".to_string());
     }
@@ -1032,7 +1204,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             .compile_frame(0)
             .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
         let mut summary = format!(
-            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_environment {}\nframe0_meshes {}\nframe0_luts {}\nframe0_curves {}\nframe0_shaders {}\npost_effects {}\n",
+            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_environment {}\nframe0_meshes {}\nframe0_instances {}\nframe0_luts {}\nframe0_curves {}\nframe0_shaders {}\npost_effects {}\n",
             scene.width,
             scene.height,
             scene.fps.num,
@@ -1048,6 +1220,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             compiler.pool().textures.len(),
             compiler.pool().environments.len(),
             compiler.pool().meshes.len(),
+            compiler.pool().instances.len(),
             compiler.pool().luts.len(),
             compiler.pool().curves.len(),
             compiler.pool().shaders.len(),
@@ -1057,7 +1230,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
         let has_pbr_mesh = program
             .ops
             .iter()
-            .any(|op| matches!(op, OpV2::DrawMesh3D(_)));
+            .any(|op| matches!(op, OpV2::DrawMesh3D(_) | OpV2::DrawMesh3DInstanced(_)));
         for op in &program.ops {
             match op {
                 OpV2::SetLighting(lighting) => {
@@ -1095,6 +1268,29 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                         mesh.depth_test
                     ));
                 }
+                OpV2::DrawMesh3DInstanced(mesh) => {
+                    let instance_count = compiler
+                        .pool()
+                        .instance_buffer(mesh.instances)
+                        .map(|buffer| buffer.instances.len())
+                        .unwrap_or(0);
+                    summary.push_str(&format!(
+                        "pbr_mesh_instanced slot={} instance_buffer={} instances={} base_color={:?} metallic={:?} roughness={:?} emissive={:?} base_color_texture={:?} metallic_roughness_texture={:?} normal_map={:?} normal_scale={:?} opacity={} depth_test={} transform=world*T(pos)*Rx(rot_x)*Ry(rot_y)*Rz(rot_z)*S(scale) tint=per_instance_linear_rgba(base_color,emissive,opacity)\n",
+                        mesh.mesh,
+                        mesh.instances,
+                        instance_count,
+                        mesh.material.base_color,
+                        mesh.material.metallic,
+                        mesh.material.roughness,
+                        mesh.material.emissive,
+                        mesh.material.base_color_texture,
+                        mesh.material.metallic_roughness_texture,
+                        mesh.material.normal_map,
+                        mesh.material.normal_scale,
+                        mesh.opacity,
+                        mesh.depth_test
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1117,6 +1313,15 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                         draw.speed,
                         draw.params,
                         draw.depth_test
+                    ));
+                }
+                OpV2::PostOp(PostOpV2::HdrBloom {
+                    threshold,
+                    intensity,
+                    radius,
+                }) => {
+                    summary.push_str(&format!(
+                        "hdr_bloom threshold={threshold:?} intensity={intensity:?} radius={radius:?} bright_pass=max(r,g,b)>(threshold>1.0) kernel=separable_gaussian(sigma=radius/2,half=ceil(3*sigma),clamped) combine=linear_rgb+bloom*intensity\n"
                     ));
                 }
                 OpV2::PostOp(PostOpV2::CustomShader { shader_id, params }) => {
@@ -1232,23 +1437,73 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             write_file(&rbc_path, &rbc)?;
             if render {
                 #[cfg(feature = "gpu")]
-                let rgba = match gpu_executor.as_mut() {
+                let (rgba, aov_buffers) = match gpu_executor.as_mut() {
                     Some(executor) => {
-                        executor
-                            .execute(&program, compiler.pool())
+                        if aov_passes.is_empty() {
+                            (
+                                executor
+                                    .execute(&program, compiler.pool())
+                                    .map_err(|error| {
+                                        format!("failed to render frame {frame_index}: {error}")
+                                    })?,
+                                None,
+                            )
+                        } else {
+                            let (beauty, buffers) = executor
+                                .execute_aov(&program, compiler.pool(), &aov_passes)
+                                .map_err(|error| {
+                                    format!("failed to render frame {frame_index}: {error}")
+                                })?;
+                            (beauty, Some(buffers))
+                        }
+                    }
+                    None => {
+                        if aov_passes.is_empty() {
+                            (
+                                rastr_backend::execute_frame_v2(&program, compiler.pool())
+                                    .map_err(|error| {
+                                        format!("failed to render frame {frame_index}: {error}")
+                                    })?,
+                                None,
+                            )
+                        } else {
+                            let (beauty, buffers) = rastr_backend::execute_frame_v2_aov(
+                                &program,
+                                compiler.pool(),
+                                &aov_passes,
+                            )
                             .map_err(|error| {
                                 format!("failed to render frame {frame_index}: {error}")
-                            })?
+                            })?;
+                            (beauty, Some(buffers))
+                        }
                     }
-                    None => rastr_backend::execute_frame_v2(&program, compiler.pool()).map_err(
-                        |error| format!("failed to render frame {frame_index}: {error}"),
-                    )?,
                 };
                 #[cfg(not(feature = "gpu"))]
-                let rgba = {
+                let (rgba, aov_buffers) = {
                     let _ = &mut gpu_executor;
-                    rastr_backend::execute_frame_v2_with_validated_pool(&program, compiler.pool())
-                        .map_err(|error| format!("failed to render frame {frame_index}: {error}"))?
+                    if aov_passes.is_empty() {
+                        (
+                            rastr_backend::execute_frame_v2_with_validated_pool(
+                                &program,
+                                compiler.pool(),
+                            )
+                            .map_err(|error| {
+                                format!("failed to render frame {frame_index}: {error}")
+                            })?,
+                            None,
+                        )
+                    } else {
+                        let (beauty, buffers) = rastr_backend::execute_frame_v2_aov(
+                            &program,
+                            compiler.pool(),
+                            &aov_passes,
+                        )
+                        .map_err(|error| {
+                            format!("failed to render frame {frame_index}: {error}")
+                        })?;
+                        (beauty, Some(buffers))
+                    }
                 };
                 let mut ppm = format!("P6\n{} {}\n255\n", scene.width, scene.height).into_bytes();
                 for pixel in rgba.chunks_exact(4) {
@@ -1256,6 +1511,9 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                 }
                 let ppm_path = out_dir.join(format!("frame_{frame_index:0width_digits$}.ppm"));
                 write_file(&ppm_path, &ppm)?;
+                if let Some(buffers) = aov_buffers {
+                    write_aov_outputs(out_dir, frame_index, width_digits, &buffers)?;
+                }
             }
         }
         if let Some(list) = programs_for_rseq.as_mut() {
@@ -1301,6 +1559,14 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             if let Some(output) = stitch {
                 let fps = format!("{}/{}", scene.fps.num, scene.fps.den);
                 cmd_stitch(None, Some(out_dir), Some(&fps), output, None, None)?;
+            }
+            if !aov_passes.is_empty() {
+                let tokens: Vec<&str> = aov_passes.iter().map(|pass| pass.token()).collect();
+                write_stdout(&format!(
+                    "aov passes {} dir {}\n",
+                    tokens.join(","),
+                    out_dir.join("aov").display()
+                ))?;
             }
         }
     }
@@ -1930,6 +2196,7 @@ elements:
             jobs: Some(1),
             emit_v2: true,
             gpu: false,
+            aov: None,
         })?;
         assert!(out_dir.join("frame_000000.ppm").is_file());
         assert!(out_dir.join("frame_000001.rbc").is_file());

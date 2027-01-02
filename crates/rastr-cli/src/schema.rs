@@ -553,13 +553,77 @@ pub(crate) fn scene_schema() -> Value {
         }),
         &["type", "data"],
     );
+    let instance_tint = json!({
+        "description": "Linear RGBA tint multiplier: `#rrggbb` (sRGB decoded to linear RGB, alpha 1) or `[r, g, b]` / `[r, g, b, a]` linear floats (RGB >= 0, alpha in [0, 1]).",
+        "oneOf": [
+            { "$ref": "#/$defs/color" },
+            { "type": "array", "items": { "type": "number", "minimum": 0 }, "minItems": 3, "maxItems": 3 },
+            { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+        ]
+    });
+    let instance_scale = json!({
+        "oneOf": [
+            { "type": "number" },
+            { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+        ]
+    });
+    let instance_item = object(
+        json!({
+            "pos": { "$ref": "#/$defs/vec3" },
+            "scale": instance_scale,
+            "rot_x": { "type": "number" },
+            "rot_y": { "type": "number" },
+            "rot_z": { "type": "number" },
+            "tint": instance_tint
+        }),
+        &["pos"],
+    );
+    let model_instances = json!({
+        "description": "Per-instance placements for `model3d`: exactly one of an explicit `list` or a deterministic procedural `grid` (with optional seeded jitter).",
+        "oneOf": [
+            object(
+                json!({
+                    "list": { "type": "array", "items": { "$ref": "#/$defs/instanceItem" }, "minItems": 1, "maxItems": 100000 }
+                }),
+                &["list"],
+            ),
+            object(
+                json!({
+                    "grid": object(
+                        json!({
+                            "count": { "type": "array", "items": { "$ref": "#/$defs/u64" }, "minItems": 3, "maxItems": 3 },
+                            "spacing": { "$ref": "#/$defs/vec3" },
+                            "origin": { "$ref": "#/$defs/vec3" },
+                            "seed": { "$ref": "#/$defs/u64" },
+                            "jitter": { "type": "number", "minimum": 0 },
+                            "scale": instance_scale,
+                            "tint": instance_tint
+                        }),
+                        &["count", "spacing"],
+                    )
+                }),
+                &["grid"],
+            )
+        ]
+    });
     let model3d_shape = object(
         json!({
             "type": { "const": "model3d" },
             "path": { "type": "string", "minLength": 1 },
-            "material": { "$ref": "#/$defs/material3d" }
+            "material": { "$ref": "#/$defs/material3d" },
+            "instances": { "$ref": "#/$defs/modelInstances" }
         }),
         &["type", "path"],
+    );
+    let text3d_shape = object(
+        json!({
+            "type": { "const": "text3d" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "extrude": { "type": "integer", "minimum": 1, "maximum": 16 },
+            "letter_spacing": { "type": "integer", "minimum": 0, "maximum": 8 },
+            "material": { "$ref": "#/$defs/material3d" }
+        }),
+        &["type", "text", "material"],
     );
     let custom_shader_3d_shape = object(
         json!({
@@ -583,7 +647,7 @@ pub(crate) fn scene_schema() -> Value {
     );
 
     let shape = json!({
-        "description": "Shape shorthand string or typed mapping (rect, ellipse, circle, polygon, text, image, svg_path with dash/join/cap/morph, video, model3d, custom_shader_3d, gradients).",
+        "description": "Shape shorthand string or typed mapping (rect, ellipse, circle, polygon, text, image, svg_path with dash/join/cap/morph, video, model3d with optional instances, text3d, custom_shader_3d, gradients).",
         "oneOf": [
             { "type": "string", "enum": ["rect", "ellipse", "circle"] },
             { "$ref": "#/$defs/rectShape" },
@@ -598,6 +662,7 @@ pub(crate) fn scene_schema() -> Value {
             { "$ref": "#/$defs/videoShape" },
             { "$ref": "#/$defs/svgPathShape" },
             { "$ref": "#/$defs/model3dShape" },
+            { "$ref": "#/$defs/text3dShape" },
             { "$ref": "#/$defs/customShader3dShape" }
         ]
     });
@@ -903,6 +968,14 @@ pub(crate) fn scene_schema() -> Value {
         }),
         &[],
     );
+    let hdr_bloom = object(
+        json!({
+            "threshold": { "type": "number", "exclusiveMinimum": 1.0, "maximum": 64.0 },
+            "intensity": { "type": "number", "minimum": 0.0, "maximum": 16.0 },
+            "radius": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 64.0 }
+        }),
+        &[],
+    );
     let camera3d = object(
         json!({
             "pos": { "$ref": "#/$defs/animVec3" },
@@ -917,6 +990,7 @@ pub(crate) fn scene_schema() -> Value {
             "shutter": { "$ref": "#/$defs/shutter" },
             "lens": { "$ref": "#/$defs/lens" },
             "bloom": { "$ref": "#/$defs/bloom" },
+            "hdr_bloom": { "$ref": "#/$defs/hdr_bloom" },
             "environment": { "$ref": "#/$defs/environment" }
         }),
         &[],
@@ -1166,6 +1240,9 @@ pub(crate) fn scene_schema() -> Value {
         ("videoShape", video_shape),
         ("svgPathShape", svg_path_shape),
         ("model3dShape", model3d_shape),
+        ("text3dShape", text3d_shape),
+        ("modelInstances", model_instances),
+        ("instanceItem", instance_item),
         ("customShader3dShape", custom_shader_3d_shape),
         ("shape", shape),
         ("blendMode", blend_mode),
@@ -1181,6 +1258,7 @@ pub(crate) fn scene_schema() -> Value {
         ("lens_distortion", lens_distortion),
         ("lens", lens),
         ("bloom", bloom),
+        ("hdr_bloom", hdr_bloom),
         ("camera3d", camera3d),
         ("fog", fog),
         ("audioSource", audio_source),
@@ -1498,6 +1576,7 @@ pub(crate) fn plan_schema() -> Value {
     let frame0_textures = frame0_count("frame0_textures");
     let frame0_environment = frame0_count("frame0_environment");
     let frame0_meshes = frame0_count("frame0_meshes");
+    let frame0_instances = frame0_count("frame0_instances");
     let frame0_luts = frame0_count("frame0_luts");
     let frame0_curves = frame0_count("frame0_curves");
     let frame0_shaders = frame0_count("frame0_shaders");
@@ -1526,6 +1605,28 @@ pub(crate) fn plan_schema() -> Value {
         "^pbr_mesh slot=[0-9]+ .+$",
         json!({ "slot": { "type": "integer", "minimum": 0 } }),
         &["slot"],
+    );
+    let pbr_mesh_instanced = plan_line(
+        "pbr_mesh_instanced",
+        0,
+        "^pbr_mesh_instanced slot=[0-9]+ .+$",
+        json!({
+            "slot": { "type": "integer", "minimum": 0 },
+            "instance_buffer": { "type": "integer", "minimum": 0 },
+            "instances": { "type": "integer", "minimum": 1 }
+        }),
+        &["slot", "instance_buffer", "instances"],
+    );
+    let hdr_bloom_plan = plan_line(
+        "hdr_bloom",
+        0,
+        "^hdr_bloom threshold=.+ intensity=.+ radius=.+ bright_pass=.+$",
+        json!({
+            "threshold": { "type": "number" },
+            "intensity": { "type": "number" },
+            "radius": { "type": "number" }
+        }),
+        &["threshold", "intensity", "radius"],
     );
     let custom_shader_3d = plan_line(
         "custom_shader_3d",
@@ -1579,11 +1680,14 @@ pub(crate) fn plan_schema() -> Value {
         "frame0_textures",
         "frame0_environment",
         "frame0_meshes",
+        "frame0_instances",
         "frame0_luts",
         "frame0_curves",
         "frame0_shaders",
         "lighting",
         "pbr_mesh",
+        "pbr_mesh_instanced",
+        "hdr_bloom",
         "custom_shader_3d",
         "custom_shader_post",
         "pbr_ibl",
@@ -1628,11 +1732,14 @@ pub(crate) fn plan_schema() -> Value {
     defs.insert("frame0_textures".to_string(), frame0_textures);
     defs.insert("frame0_environment".to_string(), frame0_environment);
     defs.insert("frame0_meshes".to_string(), frame0_meshes);
+    defs.insert("frame0_instances".to_string(), frame0_instances);
     defs.insert("frame0_luts".to_string(), frame0_luts);
     defs.insert("frame0_curves".to_string(), frame0_curves);
     defs.insert("frame0_shaders".to_string(), frame0_shaders);
     defs.insert("lighting".to_string(), lighting);
     defs.insert("pbr_mesh".to_string(), pbr_mesh);
+    defs.insert("pbr_mesh_instanced".to_string(), pbr_mesh_instanced);
+    defs.insert("hdr_bloom".to_string(), hdr_bloom_plan);
     defs.insert("custom_shader_3d".to_string(), custom_shader_3d);
     defs.insert("custom_shader_post".to_string(), custom_shader_post);
     defs.insert("pbr_ibl".to_string(), pbr_ibl);

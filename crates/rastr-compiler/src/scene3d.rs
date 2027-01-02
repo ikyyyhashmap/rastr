@@ -8,7 +8,8 @@
 
 use crate::assets::{CompileAssets, load_obj_model};
 use crate::camera_optics::{
-    BloomSpec, LensSpec, NormalizedBloom, NormalizedLens, NormalizedShutter, ShutterSpec, ToneMap,
+    BloomSpec, HdrBloomSpec, LensSpec, NormalizedBloom, NormalizedHdrBloom, NormalizedLens,
+    NormalizedShutter, ShutterSpec, ToneMap,
 };
 use crate::composite::{RgbaBuffer, ShapeSpec};
 use crate::keyframes::{Curve, Keyframe, Track};
@@ -463,6 +464,9 @@ pub struct Camera3dSpec {
     /// Optional linear HDR optical bloom settings.
     #[serde(default)]
     pub bloom: Option<BloomSpec>,
+    /// Optional opt-in linear-HDR `hdr_bloom` settings (hard HDR threshold).
+    #[serde(default)]
+    pub hdr_bloom: Option<HdrBloomSpec>,
     /// Optional HDR environment map (Radiance `.hdr`) replacing studio IBL.
     #[serde(default)]
     pub environment: Option<EnvironmentSpec>,
@@ -566,6 +570,8 @@ pub struct NormalizedCamera3d {
     pub lens: Option<NormalizedLens>,
     /// Optional linear HDR optical bloom settings.
     pub bloom: Option<NormalizedBloom>,
+    /// Optional opt-in linear-HDR `hdr_bloom` settings.
+    pub hdr_bloom: Option<NormalizedHdrBloom>,
 }
 
 impl Default for NormalizedCamera3d {
@@ -583,6 +589,7 @@ impl Default for NormalizedCamera3d {
             shutter: None,
             lens: None,
             bloom: None,
+            hdr_bloom: None,
         }
     }
 }
@@ -600,6 +607,7 @@ impl NormalizedCamera3d {
                 .is_some_and(|shutter| shutter.samples > 1)
             || self.lens.is_some()
             || self.bloom.is_some()
+            || self.hdr_bloom.is_some()
     }
 }
 
@@ -645,6 +653,10 @@ impl Camera3dSpec {
             },
             bloom: match &self.bloom {
                 Some(bloom) => Some(bloom.normalize()?),
+                None => None,
+            },
+            hdr_bloom: match &self.hdr_bloom {
+                Some(hdr_bloom) => Some(hdr_bloom.normalize()?),
                 None => None,
             },
         };

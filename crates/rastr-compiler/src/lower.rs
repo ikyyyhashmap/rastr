@@ -527,6 +527,44 @@ fn render_base(
             message: "custom_shader_3d (stage: scene_3d) requires the IR v0.2 GPU pipeline; use `--emit-v2 --gpu`".to_string(),
         });
     }
+    if let Some(element) = expanded
+        .iter()
+        .find(|element| matches!(element.shape, ShapeSpec::Text3d { .. }))
+    {
+        return Err(CompileError::InvalidShape {
+            id: element.id.clone(),
+            message: "text3d requires the IR v0.2 emitter; use `rastr compile --emit-v2`"
+                .to_string(),
+        });
+    }
+    if let Some(element) = expanded.iter().find(|element| {
+        matches!(
+            &element.shape,
+            ShapeSpec::Model3d {
+                instances: Some(_),
+                ..
+            }
+        )
+    }) {
+        return Err(CompileError::InvalidShape {
+            id: element.id.clone(),
+            message:
+                "model3d `instances` requires the IR v0.2 emitter; use `rastr compile --emit-v2`"
+                    .to_string(),
+        });
+    }
+    if scene
+        .camera3d
+        .as_ref()
+        .is_some_and(|camera| camera.hdr_bloom.is_some())
+    {
+        return Err(CompileError::InvalidGeometry {
+            id: "<camera3d.hdr_bloom>".to_string(),
+            message:
+                "camera3d.hdr_bloom requires the IR v0.2 emitter; use `rastr compile --emit-v2`"
+                    .to_string(),
+        });
+    }
     let width = usize::try_from(scene.width).map_err(|_| CompileError::InvalidGeometry {
         id: "<scene>".to_string(),
         message: "canvas width does not fit usize".to_string(),
@@ -553,6 +591,7 @@ fn render_base(
                 && camera.tone_map == crate::camera_optics::ToneMap::None
                 && camera.lens.is_none()
                 && camera.bloom.is_none()
+                && camera.hdr_bloom.is_none()
         });
         let rendered = if uses_physical && !(only_shutter_optics && adaptive_samples == 1) {
             render_3d_physical(
@@ -1003,7 +1042,7 @@ fn render_base(
                         trim,
                     )?)
                 }
-                ShapeSpec::Model3d { path, material } => {
+                ShapeSpec::Model3d { path, material, .. } => {
                     let local_time = meta.time_remap.local_time_f64(*sample_time);
                     let resolved_material = crate::scene3d::resolve_material3d(
                         assets,
@@ -1091,7 +1130,10 @@ fn scene_uses_3d(scene: &NormalizedScene, expanded: &[ExpandedElement]) -> bool 
     }
     expanded.iter().any(|element| {
         element.is_3d
-            || matches!(element.shape, ShapeSpec::Model3d { .. })
+            || matches!(
+                element.shape,
+                ShapeSpec::Model3d { .. } | ShapeSpec::Text3d { .. }
+            )
             || !anim_scalar_is_constant(&element.z, 0.0)
             || !anim_scalar_is_constant(&element.rotate_x, 0.0)
             || !anim_scalar_is_constant(&element.rotate_y, 0.0)
@@ -1296,6 +1338,11 @@ pub(crate) fn build_local_rgba_source(
             dim, *start, *end, *angle,
         ))),
         ShapeSpec::Model3d { .. } => Ok(None),
+        ShapeSpec::Text3d { .. } => Err(CompileError::InvalidShape {
+            id: resolved.id.clone(),
+            message: "text3d requires the IR v0.2 emitter; use `rastr compile --emit-v2`"
+                .to_string(),
+        }),
         ShapeSpec::CustomShader3d { .. } => Err(CompileError::InvalidShape {
             id: resolved.id.clone(),
             message: "custom_shader_3d (stage: scene_3d) requires the IR v0.2 GPU pipeline; use `--emit-v2 --gpu`".to_string(),
@@ -1650,7 +1697,7 @@ fn build_3d_objects(
                 .ok_or_else(|| CompileError::WorldMatrixMissing {
                     id: resolved.id.clone(),
                 })?;
-        if let ShapeSpec::Model3d { path, material } = &meta.shape {
+        if let ShapeSpec::Model3d { path, material, .. } = &meta.shape {
             let mesh = crate::scene3d::load_mesh(assets, &resolved.id, path)?;
             let resolved_material =
                 crate::scene3d::resolve_material3d(assets, &resolved.id, path, material.as_ref())?;
@@ -2348,11 +2395,13 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
             }
         }
     }
-    if scene
-        .elements
-        .iter()
-        .any(|element| matches!(element.shape, crate::composite::ShapeSpec::Model3d { .. }))
-    {
+    if scene.elements.iter().any(|element| {
+        matches!(
+            element.shape,
+            crate::composite::ShapeSpec::Model3d { .. }
+                | crate::composite::ShapeSpec::Text3d { .. }
+        )
+    }) {
         out.push_str(
             "pbr shading=ggx_metallic_roughness normals=per_vertex_interpolated_renormalized shadows=3x3_pcf hdr=linear_unclamped_before_grade_and_tonemap\n",
         );
@@ -2407,6 +2456,12 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
                 out.push_str(&format!(
                     "  bloom threshold {:.4} soft_knee {:.4} intensity {:.4} octaves {}\n",
                     bloom.threshold, bloom.soft_knee, bloom.intensity, bloom.octaves
+                ));
+            }
+            if let Some(hdr_bloom) = &camera.hdr_bloom {
+                out.push_str(&format!(
+                    "  hdr_bloom threshold {:.4} intensity {:.4} radius {:.4} hard_hdr_threshold=true\n",
+                    hdr_bloom.threshold, hdr_bloom.intensity, hdr_bloom.radius
                 ));
             }
         }

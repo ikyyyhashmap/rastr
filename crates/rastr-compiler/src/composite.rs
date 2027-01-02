@@ -103,6 +103,27 @@ pub enum TextAlign {
     Right,
 }
 
+/// One resolved `model3d` instance placement (explicit list entry or
+/// deterministic procedural grid cell). The local matrix is
+/// `T(pos) * Rx(rot_x) * Ry(rot_y) * Rz(rot_z) * S(scale)`, multiplied by the
+/// element's resolved 3D world transform before emission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInstanceSpec {
+    /// Local translation in world units.
+    pub pos: [f64; 3],
+    /// Rotation around X in degrees.
+    pub rot_x_deg: f64,
+    /// Rotation around Y in degrees.
+    pub rot_y_deg: f64,
+    /// Rotation around Z in degrees.
+    pub rot_z_deg: f64,
+    /// Per-axis scale (all components finite and non-zero).
+    pub scale: [f64; 3],
+    /// Linear RGBA multiplier: RGB scales `base_color` and `emissive`, alpha
+    /// scales the op-level opacity.
+    pub tint: [f64; 4],
+}
+
 /// Vector shape primitive (plus first-class text, image, SVG, video, and 3D shapes).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShapeSpec {
@@ -231,6 +252,25 @@ pub enum ShapeSpec {
         /// Optional material override; required for `.obj`, optional for glTF
         /// models (which use their embedded PBR material when omitted).
         material: Option<crate::scene3d::Material3d>,
+        /// Optional resolved per-instance placements (explicit `list` or
+        /// deterministic procedural `grid`). When present the IR v0.2 emitter
+        /// lowers to a single `DrawMesh3DInstanced` op backed by a
+        /// content-addressed instance buffer instead of one op per copy.
+        instances: Option<Vec<ModelInstanceSpec>>,
+    },
+    /// Deterministic procedural 3D extruded block text (`text3d`).
+    ///
+    /// The built-in bitmap font is voxelized and extruded into a watertight
+    /// mesh with outward normals (see `crate::text3d`). Requires IR v0.2.
+    Text3d {
+        /// Single-line text content.
+        text: String,
+        /// Extrusion depth in voxel layers (`1..=16`).
+        extrude: u32,
+        /// Blank voxel columns inserted between glyphs (`0..=8`).
+        letter_spacing: u32,
+        /// PBR material (required; supplies base color and emissive radiance).
+        material: crate::scene3d::Material3d,
     },
     /// External video clip sampled by `ffmpeg` at the matching source frame.
     Video {
@@ -627,7 +667,11 @@ impl ShapeSpec {
                 }
                 Ok(())
             }
-            Self::Model3d { path, material } => {
+            Self::Model3d {
+                path,
+                material,
+                instances,
+            } => {
                 if path.trim().is_empty() {
                     return Err(err("model3d path must not be empty".to_string()));
                 }
@@ -651,6 +695,83 @@ impl ShapeSpec {
                             "model3d `material` is required for non-glTF models".to_string()
                         ));
                     }
+                }
+                if let Some(instances) = instances {
+                    if instances.is_empty() {
+                        return Err(err(
+                            "model3d `instances` must contain at least one instance".to_string(),
+                        ));
+                    }
+                    if instances.len() > rastr_ir::v2::MAX_MESH_INSTANCES_V2 {
+                        return Err(err(format!(
+                            "model3d `instances` count {} exceeds maximum {}",
+                            instances.len(),
+                            rastr_ir::v2::MAX_MESH_INSTANCES_V2
+                        )));
+                    }
+                    for (index, instance) in instances.iter().enumerate() {
+                        if instance.pos.iter().any(|value| !value.is_finite()) {
+                            return Err(err(format!(
+                                "model3d instances[{index}] pos must be finite, found {:?}",
+                                instance.pos
+                            )));
+                        }
+                        for angle in [instance.rot_x_deg, instance.rot_y_deg, instance.rot_z_deg] {
+                            if !angle.is_finite() {
+                                return Err(err(format!(
+                                    "model3d instances[{index}] rotation must be finite, found {angle}"
+                                )));
+                            }
+                        }
+                        if instance
+                            .scale
+                            .iter()
+                            .any(|value| !value.is_finite() || *value == 0.0)
+                        {
+                            return Err(err(format!(
+                                "model3d instances[{index}] scale must be finite and non-zero, found {:?}",
+                                instance.scale
+                            )));
+                        }
+                        for (channel, value) in instance.tint.iter().enumerate() {
+                            if !value.is_finite()
+                                || (channel < 3 && *value < 0.0)
+                                || (channel == 3 && !(0.0..=1.0).contains(value))
+                            {
+                                return Err(err(format!(
+                                    "model3d instances[{index}] tint is invalid: {:?}",
+                                    instance.tint
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Text3d {
+                text,
+                extrude,
+                letter_spacing,
+                material,
+            } => {
+                crate::text3d::Text3dSpec {
+                    text: text.clone(),
+                    extrude: *extrude,
+                    letter_spacing: *letter_spacing,
+                }
+                .validate()
+                .map_err(&err)?;
+                if !material.shininess.is_finite() || material.shininess <= 0.0 {
+                    return Err(err(format!(
+                        "text3d shininess must be finite and > 0, found {}",
+                        material.shininess
+                    )));
+                }
+                if !material.normal_scale.is_finite() || material.normal_scale < 0.0 {
+                    return Err(err(format!(
+                        "text3d normal_scale must be finite and >= 0, found {}",
+                        material.normal_scale
+                    )));
                 }
                 Ok(())
             }
@@ -860,11 +981,12 @@ fn parse_shape(value: &serde_yaml_ng::Value) -> Result<ShapeSpec, String> {
             "svg_path" => parse_svg_path_shape(map),
             "video" => parse_video_shape(map),
             "model3d" => parse_model3d_shape(map),
+            "text3d" => parse_text3d_shape(map),
             "custom_shader_3d" | "custom_shader3d" | "particles3d" => {
                 parse_custom_shader_3d_shape(map)
             }
             other => Err(format!(
-                "unknown shape type `{other}`; expected rect, ellipse, circle, polygon, text, image, svg_path, video, model3d, or custom_shader_3d"
+                "unknown shape type `{other}`; expected rect, ellipse, circle, polygon, text, image, svg_path, video, model3d, text3d, or custom_shader_3d"
             )),
         }
     } else {
@@ -1495,7 +1617,7 @@ fn parse_custom_shader_3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpe
 }
 
 fn parse_model3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
-    reject_unknown_keys(map, &["type", "path", "material"])?;
+    reject_unknown_keys(map, &["type", "path", "material", "instances"])?;
     let path = map
         .get(serde_yaml_ng::Value::String("path".to_string()))
         .ok_or_else(|| "model3d shape requires `path`".to_string())?
@@ -1514,7 +1636,319 @@ fn parse_model3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String
         }
         Some(value) => Some(crate::scene3d::parse_material3d(value)?),
     };
-    Ok(ShapeSpec::Model3d { path, material })
+    let instances = match map.get(serde_yaml_ng::Value::String("instances".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(parse_model_instances(value)?),
+    };
+    Ok(ShapeSpec::Model3d {
+        path,
+        material,
+        instances,
+    })
+}
+
+fn parse_text3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(
+        map,
+        &["type", "text", "extrude", "letter_spacing", "material"],
+    )?;
+    let text = map
+        .get(serde_yaml_ng::Value::String("text".to_string()))
+        .ok_or_else(|| "text3d shape requires `text`".to_string())?
+        .as_str()
+        .ok_or_else(|| "text3d `text` must be a string".to_string())?
+        .to_string();
+    let extrude = match map.get(serde_yaml_ng::Value::String("extrude".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 1,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "text3d `extrude` must be a non-negative integer".to_string())?
+            .try_into()
+            .map_err(|_| "text3d `extrude` does not fit u32".to_string())?,
+    };
+    let letter_spacing = match map.get(serde_yaml_ng::Value::String("letter_spacing".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 1,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "text3d `letter_spacing` must be a non-negative integer".to_string())?
+            .try_into()
+            .map_err(|_| "text3d `letter_spacing` does not fit u32".to_string())?,
+    };
+    let material_value = map
+        .get(serde_yaml_ng::Value::String("material".to_string()))
+        .ok_or_else(|| "text3d shape requires `material`".to_string())?;
+    let material = crate::scene3d::parse_material3d(material_value)?;
+    Ok(ShapeSpec::Text3d {
+        text,
+        extrude,
+        letter_spacing,
+        material,
+    })
+}
+
+fn parse_instance_f64(value: &serde_yaml_ng::Value, what: &str) -> Result<f64, String> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| format!("{what} must be a number"))?;
+    if !number.is_finite() {
+        return Err(format!("{what} must be finite, found {number}"));
+    }
+    Ok(number)
+}
+
+fn parse_instance_vec3(value: &serde_yaml_ng::Value, what: &str) -> Result<[f64; 3], String> {
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("{what} must be a [x, y, z] sequence"))?;
+    if items.len() != 3 {
+        return Err(format!("{what} must have exactly 3 numbers"));
+    }
+    Ok([
+        parse_instance_f64(&items[0], what)?,
+        parse_instance_f64(&items[1], what)?,
+        parse_instance_f64(&items[2], what)?,
+    ])
+}
+
+fn parse_instance_scale(value: &serde_yaml_ng::Value, what: &str) -> Result<[f64; 3], String> {
+    if value.is_sequence() {
+        let scale = parse_instance_vec3(value, what)?;
+        if scale.contains(&0.0) {
+            return Err(format!("{what} components must be non-zero"));
+        }
+        return Ok(scale);
+    }
+    let uniform = parse_instance_f64(value, what)?;
+    if uniform == 0.0 {
+        return Err(format!("{what} must be non-zero"));
+    }
+    Ok([uniform, uniform, uniform])
+}
+
+fn parse_instance_tint(value: &serde_yaml_ng::Value, what: &str) -> Result<[f64; 4], String> {
+    if let Some(text) = value.as_str() {
+        let rgb = parse_color(what, text).map_err(|error| format!("{what}: {error}"))?;
+        let linear = crate::camera_optics::srgb_rgb_to_linear([
+            f64::from(rgb.0[0]) / 255.0,
+            f64::from(rgb.0[1]) / 255.0,
+            f64::from(rgb.0[2]) / 255.0,
+        ]);
+        return Ok([linear[0], linear[1], linear[2], 1.0]);
+    }
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("{what} must be a `#rrggbb` string or [r, g, b] / [r, g, b, a]"))?;
+    if items.len() != 3 && items.len() != 4 {
+        return Err(format!("{what} must have 3 or 4 numbers"));
+    }
+    let r = parse_instance_f64(&items[0], what)?;
+    let g = parse_instance_f64(&items[1], what)?;
+    let b = parse_instance_f64(&items[2], what)?;
+    if r < 0.0 || g < 0.0 || b < 0.0 {
+        return Err(format!("{what} RGB components must be >= 0"));
+    }
+    let a = if items.len() == 4 {
+        let alpha = parse_instance_f64(&items[3], what)?;
+        if !(0.0..=1.0).contains(&alpha) {
+            return Err(format!("{what} alpha must be within [0, 1], found {alpha}"));
+        }
+        alpha
+    } else {
+        1.0
+    };
+    Ok([r, g, b, a])
+}
+
+fn parse_model_instance_item(
+    value: &serde_yaml_ng::Value,
+    index: usize,
+) -> Result<ModelInstanceSpec, String> {
+    let map = value
+        .as_mapping()
+        .ok_or_else(|| format!("instances.list[{index}] must be a mapping"))?;
+    reject_unknown_keys_in(
+        "instances.list item",
+        map,
+        &["pos", "scale", "rot_x", "rot_y", "rot_z", "tint"],
+    )?;
+    let key = |name: &str| map.get(serde_yaml_ng::Value::String(name.to_string()));
+    let pos = parse_instance_vec3(
+        key("pos").ok_or_else(|| format!("instances.list[{index}] requires `pos`"))?,
+        &format!("instances.list[{index}].pos"),
+    )?;
+    let scale = match key("scale") {
+        None | Some(serde_yaml_ng::Value::Null) => [1.0, 1.0, 1.0],
+        Some(value) => parse_instance_scale(value, &format!("instances.list[{index}].scale"))?,
+    };
+    let angle = |name: &str| -> Result<f64, String> {
+        match key(name) {
+            None | Some(serde_yaml_ng::Value::Null) => Ok(0.0),
+            Some(value) => parse_instance_f64(value, &format!("instances.list[{index}].{name}")),
+        }
+    };
+    let tint = match key("tint") {
+        None | Some(serde_yaml_ng::Value::Null) => [1.0, 1.0, 1.0, 1.0],
+        Some(value) => parse_instance_tint(value, &format!("instances.list[{index}].tint"))?,
+    };
+    Ok(ModelInstanceSpec {
+        pos,
+        rot_x_deg: angle("rot_x")?,
+        rot_y_deg: angle("rot_y")?,
+        rot_z_deg: angle("rot_z")?,
+        scale,
+        tint,
+    })
+}
+
+fn parse_model_instances(value: &serde_yaml_ng::Value) -> Result<Vec<ModelInstanceSpec>, String> {
+    let map = value
+        .as_mapping()
+        .ok_or_else(|| "model3d `instances` must be a mapping with `list` or `grid`".to_string())?;
+    reject_unknown_keys_in("instances", map, &["list", "grid"])?;
+    let list = map.get(serde_yaml_ng::Value::String("list".to_string()));
+    let grid = map.get(serde_yaml_ng::Value::String("grid".to_string()));
+    match (list, grid) {
+        (Some(_), Some(_)) => {
+            Err("model3d `instances` must specify exactly one of `list` or `grid`".to_string())
+        }
+        (Some(list), None) => {
+            let items = list
+                .as_sequence()
+                .ok_or_else(|| "instances.list must be a sequence".to_string())?;
+            if items.is_empty() {
+                return Err("instances.list must contain at least one instance".to_string());
+            }
+            if items.len() > rastr_ir::v2::MAX_MESH_INSTANCES_V2 {
+                return Err(format!(
+                    "instances.list count {} exceeds maximum {}",
+                    items.len(),
+                    rastr_ir::v2::MAX_MESH_INSTANCES_V2
+                ));
+            }
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| parse_model_instance_item(item, index))
+                .collect()
+        }
+        (None, Some(grid)) => parse_model_instance_grid(grid),
+        (None, None) => {
+            Err("model3d `instances` must specify exactly one of `list` or `grid`".to_string())
+        }
+    }
+}
+
+fn parse_model_instance_grid(
+    value: &serde_yaml_ng::Value,
+) -> Result<Vec<ModelInstanceSpec>, String> {
+    let map = value
+        .as_mapping()
+        .ok_or_else(|| "instances.grid must be a mapping".to_string())?;
+    reject_unknown_keys_in(
+        "instances.grid",
+        map,
+        &[
+            "count", "spacing", "origin", "seed", "jitter", "scale", "tint",
+        ],
+    )?;
+    let key = |name: &str| map.get(serde_yaml_ng::Value::String(name.to_string()));
+    let count_value = key("count").ok_or_else(|| "instances.grid requires `count`".to_string())?;
+    let count_items = count_value
+        .as_sequence()
+        .ok_or_else(|| "instances.grid `count` must be a [nx, ny, nz] sequence".to_string())?;
+    if count_items.len() != 3 {
+        return Err("instances.grid `count` must have exactly 3 integers".to_string());
+    }
+    let mut count = [0_u64; 3];
+    for (axis, item) in count_items.iter().enumerate() {
+        let n = item.as_u64().ok_or_else(|| {
+            format!("instances.grid `count`[{axis}] must be a non-negative integer")
+        })?;
+        if n == 0 {
+            return Err(format!(
+                "instances.grid `count`[{axis}] must be >= 1, found 0"
+            ));
+        }
+        count[axis] = n;
+    }
+    let total = count[0]
+        .checked_mul(count[1])
+        .and_then(|v| v.checked_mul(count[2]))
+        .ok_or_else(|| "instances.grid `count` product overflows".to_string())?;
+    let total_usize = usize::try_from(total)
+        .map_err(|_| "instances.grid `count` product does not fit usize".to_string())?;
+    if total_usize > rastr_ir::v2::MAX_MESH_INSTANCES_V2 {
+        return Err(format!(
+            "instances.grid count product {total_usize} exceeds maximum {}",
+            rastr_ir::v2::MAX_MESH_INSTANCES_V2
+        ));
+    }
+    let spacing = parse_instance_vec3(
+        key("spacing").ok_or_else(|| "instances.grid requires `spacing`".to_string())?,
+        "instances.grid.spacing",
+    )?;
+    let origin = match key("origin") {
+        None | Some(serde_yaml_ng::Value::Null) => [0.0, 0.0, 0.0],
+        Some(value) => parse_instance_vec3(value, "instances.grid.origin")?,
+    };
+    let seed = match key("seed") {
+        None | Some(serde_yaml_ng::Value::Null) => 0_u64,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "instances.grid `seed` must be a non-negative integer".to_string())?,
+    };
+    let jitter = match key("jitter") {
+        None | Some(serde_yaml_ng::Value::Null) => 0.0,
+        Some(value) => {
+            let amount = parse_instance_f64(value, "instances.grid.jitter")?;
+            if amount < 0.0 {
+                return Err(format!(
+                    "instances.grid `jitter` must be >= 0, found {amount}"
+                ));
+            }
+            amount
+        }
+    };
+    let scale = match key("scale") {
+        None | Some(serde_yaml_ng::Value::Null) => [1.0, 1.0, 1.0],
+        Some(value) => parse_instance_scale(value, "instances.grid.scale")?,
+    };
+    let tint = match key("tint") {
+        None | Some(serde_yaml_ng::Value::Null) => [1.0, 1.0, 1.0, 1.0],
+        Some(value) => parse_instance_tint(value, "instances.grid.tint")?,
+    };
+    let mut rng = crate::sim::SplitMix64::new(seed);
+    let mut instances = Vec::with_capacity(total_usize);
+    for iz in 0..count[2] {
+        for iy in 0..count[1] {
+            for ix in 0..count[0] {
+                let rx = rng.next_f64();
+                let ry = rng.next_f64();
+                let rz = rng.next_f64();
+                let jitter_axis = |draw: f64, base: f64, step: f64, index: u64| -> f64 {
+                    let jitter_offset = if jitter > 0.0 {
+                        (draw * 2.0 - 1.0) * jitter
+                    } else {
+                        0.0
+                    };
+                    base + index as f64 * step + jitter_offset
+                };
+                instances.push(ModelInstanceSpec {
+                    pos: [
+                        jitter_axis(rx, origin[0], spacing[0], ix),
+                        jitter_axis(ry, origin[1], spacing[1], iy),
+                        jitter_axis(rz, origin[2], spacing[2], iz),
+                    ],
+                    rot_x_deg: 0.0,
+                    rot_y_deg: 0.0,
+                    rot_z_deg: 0.0,
+                    scale,
+                    tint,
+                });
+            }
+        }
+    }
+    Ok(instances)
 }
 
 fn parse_video_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
@@ -2319,6 +2753,7 @@ pub fn shape_local_bounds(shape: &ShapeSpec, dim: [f64; 2]) -> ([f64; 2], [f64; 
         | ShapeSpec::SvgPath { .. }
         | ShapeSpec::CustomShader3d { .. }
         | ShapeSpec::Model3d { .. }
+        | ShapeSpec::Text3d { .. }
         | ShapeSpec::Video { .. } => ([0.0, 0.0], [w, h]),
         ShapeSpec::Circle => {
             let diameter = w.min(h);
@@ -2420,6 +2855,7 @@ pub fn shape_contains(shape: &ShapeSpec, local: [f64; 2], dim: [f64; 2]) -> bool
         | ShapeSpec::SvgPath { .. }
         | ShapeSpec::CustomShader3d { .. }
         | ShapeSpec::Model3d { .. }
+        | ShapeSpec::Text3d { .. }
         | ShapeSpec::Video { .. } => x >= 0.0 && y >= 0.0 && x <= w && y <= h,
     }
 }

@@ -37,6 +37,7 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | 0x10 | `draw_custom3d` | `shader: u32 LE, instances: u32 LE, seed: u64 LE, bounds_min: [f64;3] LE, bounds_max: [f64;3] LE, size_world: f64 LE, speed: f64 LE, params: [f64;16] LE, depth_test: u8` |
 | 0x11 | `draw_path` | `path: u32 LE`, `has_fill: u8` (+`fill: [u8;4]`), `has_stroke: u8` (+`stroke: [u8;4]`), `stroke_width: f64 LE`, `join: u8` (0 miter,1 round,2 bevel), `cap: u8` (0 butt,1 round,2 square), `dash_count: u32 LE`, `dash: [f64; dash_count] LE`, `dash_offset: f64 LE`, `trim_start: f64 LE`, `trim_end: f64 LE`, `opacity: u8` (straight-alpha 4x4 supersampled canvas fill+stroke, nonzero winding; see `specs/wave-a/track3.md`) |
 | 0x12 | `working_space` | `space: u8` (0 `linear_rec709`, 1 `acescg`); converts the active linear-HDR accumulation buffer from the current working space to `space` (multiple conversion ops are allowed and paired around grading) |
+| 0x13 | `draw_mesh3d_instanced` | `mesh: u32 LE, instances: u32 LE, base_color[3], metallic, roughness, emissive[3], opacity: u8, depth_test: u8, base_color_texture: Option<u32>, metallic_roughness_texture: Option<u32>, normal_map: Option<u32>, normal_scale: f64 LE, has_velocity: u8` (+ optional `velocity.x/y: f64 LE`) — rasterizes `ResourcePoolV2.meshes[mesh]` once per record of the content-addressed `ResourcePoolV2.instances[instances]` buffer (per-instance affine 4x4 transform + linear RGBA tint multiplier) |
 
 ### Validation at decode time
 
@@ -49,7 +50,9 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 - For `draw_quad3d`: all four corners must be finite f64; texture_id if present must fit in u32.
 - For `set_lighting`: all directional/ambient colors and intensities must be finite and `>= 0`; a present directional `dir` must be finite with `|dir|^2 > 1e-12`; `shadow_map_size` must be within `32..=2048`; optional environment intensity must be finite `>= 0` and the referenced environment slot must exist (`IrError::InvalidOpV2`).
 - For `draw_mesh3d`: a preceding `set_lighting` is required; all 16 transform entries must be finite, the bottom row must be exactly `[0, 0, 0, 1]`, the upper-left 3x3 block must have `|det| > 1e-12`; `base_color` channels and `metallic` must be within `[0, 1]`; `roughness` must be within `[0.02, 1]`; `emissive` channels must be finite and `>= 0`; `normal_scale` must be finite `>= 0`. The referenced mesh slot must exist in `ResourcePoolV2.meshes`; any texture slots must exist in `ResourcePoolV2.textures`; a `normal_map` requires the mesh to carry both per-vertex normals and texcoords (loud validation error otherwise).
+- For `draw_mesh3d_instanced`: same material/velocity validation as `draw_mesh3d`; the referenced mesh slot must exist in `ResourcePoolV2.meshes`, the instance buffer slot must exist in `ResourcePoolV2.instances`, and texture slots must exist in `ResourcePoolV2.textures`. Each instance record is validated at resource construction: affine bottom row `[0,0,0,1]`, invertible upper-left 3x3 (`|det| > 1e-12`), finite transform entries, finite tint RGB `>= 0` (unbounded above for HDR emissive multipliers) and tint alpha in `[0, 1]`. `MAX_MESH_INSTANCES_V2 = 100_000`.
 - For `draw_custom3d`: a preceding `set_lighting` is required; `instances` must be within `1..=4096`; `bounds_min[axis] < bounds_max[axis]` on all axes; `size_world` finite `> 0`; `speed` finite `>= 0`; all 16 `params` finite; the referenced shader slot must exist in `ResourcePoolV2.shaders` and have `stage == scene_3d`.
+- For post op `hdr_bloom` (tag 22: `threshold: f64, intensity: f64, radius: f64`): `threshold` must be finite and within `(1.0, 64.0]`, `intensity` finite in `[0, 16]`, `radius` finite in `(0, 64]`. Requires an active `begin_shutter` accumulation. `threshold <= 1.0` is rejected so SDR pixels never bloom.
 - For post op `custom_shader` (tag 17: `shader_id: u32 LE, params: [f64;16] LE`): all 16 params finite and the referenced shader slot must exist with `stage == camera`. It requires an active `begin_shutter` accumulation and a prior `set_camera`; CPU-only execution fails loudly with `BackendError::UnsupportedV2Op`.
 - Validate that no single operation writes beyond the framebuffer bounds implied by `width`/`height` (for clear/fill_span/blit_rect/blit_pixels). For `draw_quad3d`, corner projection must produce screen coordinates within `[0, width]` × `[0, height]`; overflow triggers `IrError::UnknownOpcode` with context "draw_quad3d projects out of bounds".
 - Encode `encode_rbc_v2` validates the program first; invalid programs are **never** encoded.
@@ -58,6 +61,8 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 
 - `MAX_V2_OPS = 4_194_304` (2^22): encoded as u32; exceeding triggers `IrError::TooManyOps`.
 - `MAX_V2_PROGRAM_BYTES = 1_073_741_824` (1 GiB): total encoded size must not exceed this; decoder rejects oversized inputs.
+- `MAX_MESH_INSTANCES_V2 = 100_000`: maximum records per content-addressed instance buffer.
+- `MAX_TEXT3D_CHARS = 64`: maximum glyph characters accepted by a `text3d` shape (compiler-side procedural mesh limit).
 
 ## 2. Content-Addressed Resource Tables
 
@@ -97,7 +102,7 @@ Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. 
 | `id`             | `u32`           | Pool slot index.                                                              |
 
 `.rseq` v2 containers serialize `ResourcePoolV2.meshes` and `ResourcePoolV2.shaders`
-(format version 7) as Zstd-compressed little-endian `u32`/`f64` streams
+(format version 8) as Zstd-compressed little-endian `u32`/`f64` streams
 (`vertex_count`, vertices, `index_count`, indices, `normal_count`, normals,
 `texcoord_count`, texcoords, `tangent_count`, tangents; then `shader_count`, per shader `id u32`, `stage u8`,
 `raw_len u64`, `stored_len u64`, WGSL UTF-8 bytes) alongside textures, 3D LUTs, and curve LUTs.
@@ -162,11 +167,24 @@ WGSL 4x4 supersampled path shader (see `specs/wave-a/track3.md`).
 is content-addressed over sample bits. `sat_multiplier` is validated in
 `[0, 2]` (identity 1.0) and `hue_offset_turns` in `[-1, 1]` (identity 0.0).
 
-### `.rseq` v2 resource serialization (format version 7)
+### Instance buffer resources (`ResourcePoolV2.instances`)
 
-`RSEQ_V2_VERSION` is 7. In addition to textures/environments/luts/curves/meshes/shaders,
-the container serializes `hue_curves` (Zstd little-endian `f64` pairs) and
-`paths` (subpath count, closed byte, point count, `f64 x/y` pairs, SHA-256).
+`InstanceBufferV2 { id: u32, instances: Vec<MeshInstanceV2>, sha256: [u8; 32] }` is
+content-addressed over the ordered records. Each `MeshInstanceV2` stores
+`transform: [[f64;4];4]` (row-major affine world matrix: bottom row `[0,0,0,1]`,
+invertible upper-left 3x3 with `|det| > 1e-12`) and `tint: [f64;4]` (linear
+multiplier: RGB scales both `base_color` and `emissive`, alpha scales the
+op-level opacity). Buffers must contain `1..=MAX_MESH_INSTANCES_V2` records and
+`id == slot index`. Thousands of identical blocks/props share one mesh slot
+plus one compact instance buffer in `.rseq`.
+
+### `.rseq` v2 resource serialization (format version 8)
+
+`RSEQ_V2_VERSION` is 8. In addition to textures/environments/luts/curves/meshes/shaders,
+the container serializes `hue_curves` (Zstd little-endian `f64` pairs),
+`paths` (subpath count, closed byte, point count, `f64 x/y` pairs, SHA-256), and
+`instances` (instance buffer count, per buffer `id u32`, Zstd little-endian
+`u32 count` followed by `count * 160` bytes of `f64` transform/tint records).
 
 ### WGSL shader resources (`ResourcePoolV2.shaders`)
 
@@ -347,6 +365,7 @@ The CPU golden executor and the WGSL GPU executor implement the same clean-room 
 ```text
 set_lighting <0|1> <dir x> <dir y> <dir z> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size> <env_id|none> <env_intensity> <point_count> <8 f64 per point> <spot_count> <13 f64 per spot>
 draw_mesh3d <mesh_id> <16 transform f64> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale> <velocity none|<dx> <dy>>
+draw_mesh3d_instanced <mesh_id> <instance_buffer_id> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale> <velocity none|<dx> <dy>>
 working_space <linear_rec709|acescg>
 draw_path <path_id> <fill|none> <stroke|none> <stroke_width> <join> <cap> <dash|none> <dash_offset> <trim_start> <trim_end> <opacity>
 ```
@@ -400,6 +419,7 @@ Post operations are explicit undrawn instructions in the frame stream. `BeginShu
 
 Display-space deterministic ops added in this phase:
 
+- `HdrBloom { threshold, intensity, radius }` — post-op tag 22, opt-in linear-HDR bloom that only fires strictly above an HDR threshold (`threshold > 1.0`). Bright pass keeps `rgb * ((max(r,g,b) - threshold) / max(r,g,b))` only where `max(r,g,b) > threshold` (SDR pixels at or below `1.0` contribute zero); a separable Gaussian blur (`sigma = radius / 2`, kernel half-width `ceil(3 * sigma)` clamped to 192, clamped edges, normalized weights) is added back as `rgb + bloom * intensity` on the linear-HDR accumulation buffer preserving alpha. `.rir`: `postop hdr_bloom <threshold> <intensity> <radius>`. CPU golden lives in `rastr_ir::post::apply_hdr_bloom_hdr`; WGSL mirrors it with `HDR_BLOOM_BRIGHT/BLUR/COMBINE` shaders (`MAE <= 1.0`).
 - `CustomShader { shader_id, params: [[f64;4];4] }` — linear-HDR `stage: camera` user WGSL shader pass (see WGSL shader resources). Requires an active shutter accumulation; CPU-only execution fails with `BackendError::UnsupportedV2Op`. `.rir`: `postop custom_shader <shader_id> <16 f64 params>`.
 - `FilmGrain { amount }` — stateless monochrome additive grain on straight RGB: `delta = (unit * 2 - 1) * amount` where `unit = mix32(...) & 0x00FFFFFF / 16777215` is a 32-bit integer avalanche hash of `(frame_seed, x, y)` and `frame_seed = low32(frame_index) ^ high32(frame_index) * 0x9e3779b9`. `amount` in `[0, 1]`; `0` is a bit-identical identity.
 - `ChromaticAberration { strength }` — radial lateral chromatic aberration: for each pixel center offset `d` from the frame center, `shift = strength * clamp(|d| / half_diagonal, 0, 1)`, red is bilinearly resampled at `center + d * (1 + shift)` and blue at `center + d * (1 - shift)`, green and alpha come from the center pixel. `strength` in `[0, 1]`; `0` is a bit-identical identity.
@@ -429,9 +449,9 @@ Display-space post operations (on the active display canvas) are:
 - `Sharpen { amount }`
 - `UnsharpMask { amount, radius, threshold }`
 
-The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`, `postop lens_distortion 0.12 -0.03 0.55 42.0`, `postop turbulent_displace 20261227 3.5 4 0.5 12.0 0.75`, `postop custom_shader <shader_id> <16 f64 params>`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass. `draw_custom3d <shader_id> <instances> <seed> <min x y z> <max x y z> <size_world> <speed> <16 params> <depth_on|depth_off>` encodes the scene_3d instanced pass.
+The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`, `postop lens_distortion 0.12 -0.03 0.55 42.0`, `postop turbulent_displace 20261227 3.5 4 0.5 12.0 0.75`, `postop custom_shader <shader_id> <16 f64 params>`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass. `draw_custom3d <shader_id> <instances> <seed> <min x y z> <max x y z> <size_world> <speed> <16 params> <depth_on|depth_off>` encodes the scene_3d instanced pass. `draw_mesh3d_instanced <mesh_id> <instance_buffer_id> ...` encodes the instanced PBR mesh op, and `postop hdr_bloom <threshold> <intensity> <radius>` encodes the opt-in linear-HDR bloom pass (post-op tag 22).
 
-### `.rseq` v2 GOP + delta encoding (format version 7)
+### `.rseq` v2 GOP + delta encoding (format version 8)
 
 Header after `frame_count` carries `gop_size: u32` (> 0) and `gop_count: u32`
 (`ceil(frame_count / gop_size)`), followed by pools (textures, environments,

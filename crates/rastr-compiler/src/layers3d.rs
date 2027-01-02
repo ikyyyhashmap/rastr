@@ -140,7 +140,10 @@ fn resolve_element_matrix(
         )?),
         None => None,
     };
-    let world = if matches!(meta.shape, crate::composite::ShapeSpec::Model3d { .. }) {
+    let world = if matches!(
+        meta.shape,
+        crate::composite::ShapeSpec::Model3d { .. } | crate::composite::ShapeSpec::Text3d { .. }
+    ) {
         let t3 = &meta.transform3d;
         let pos = sample_vec3(&t3.pos, local_time, range);
         let rx = sample_anim_scalar(&t3.rot_x, local_time, range, scene.fps)?;
@@ -268,6 +271,7 @@ fn resolve_camera(
                     shutter: None,
                     lens: None,
                     bloom: None,
+                    hdr_bloom: None,
                 }
             }
         }

@@ -49,7 +49,7 @@ optionally rendering PPM frames and stitching an MP4.
 | Argument / flag | Required | Description |
 | --- | --- | --- |
 | `<INPUT>` | yes | Path to the scene YAML file. |
-| `--plan` | no | Print the deterministic plan summary and exit. Cannot be combined with `--out-dir`, `--render`, `--cache-dir`, `--stitch`, or `--emit-rseq`. |
+| `--plan` | no | Print the deterministic plan summary and exit. Cannot be combined with `--out-dir`, `--render`, `--cache-dir`, `--stitch`, `--emit-rseq`, or `--aov`. |
 | `--out-dir <DIR>` | conditional | Directory for `frame_*.rbc` and (with `--render`) `frame_*.ppm`; created if missing. Required unless `--plan` or `--emit-rseq` is given. |
 | `--render` | no | Render every frame to PPM through the content-addressed frame cache. Requires `--out-dir`. Prints `rendered <hits> cache hits, <misses> cache misses`. |
 | `--cache-dir <DIR>` | no | Cache root for `--render`; defaults to `<out-dir>/cache`. Only used when `--render` is active. |
@@ -59,6 +59,7 @@ optionally rendering PPM frames and stitching an MP4.
 | `--jobs <N>` | no | Worker threads for parallel frame compilation and `.rseq` streaming (default: available parallelism). Must be `>= 1`; `--jobs 0` fails loudly. Output is byte-identical for every `N`. With `--emit-v2`, only `--jobs 1` is accepted. |
 | `--emit-v2` | no | Compile through the undrawn IR v0.2 emitter (`frame_*.rbc` with `RBV2` magic, `RSV2` `.rseq` v2 container, content-addressed `ResourcePoolV2`). |
 | `--gpu` | no | Execute IR v0.2 frames with the persistent `wgpu` GPU backend. Requires rebuilding the CLI with `--features gpu`; explicit error otherwise. |
+| `--aov <passes>` | no | Comma-separated AOV breakdown passes (`depth,normal,albedo,emission,velocity`) exported alongside the beauty frame. Requires `--emit-v2 --render`; writes `<out-dir>/aov/<pass>/frame_*.ppm` from the executor's linear buffers without changing the beauty framebuffer (`MAE == 0`). Unknown/empty/duplicate pass names fail loudly. |
 
 ### Frame naming
 
@@ -207,6 +208,7 @@ frames are linked into one canvas/fps timeline sharing a deduplicated
 | `--render` | no | Render each linked frame to PPM in `--out-dir`. Requires `--out-dir`. |
 | `--gpu` | no | Execute linked frames on the `wgpu` GPU backend (requires the `gpu` Cargo feature and `--render`, explicit error otherwise). |
 | `--stitch [MP4]` | no | Stitch rendered frames into an MP4 via `ffmpeg`; requires `--render`. With no path, writes `<out-dir>/output.mp4`. |
+| `--aov <passes>` | no | Comma-separated AOV breakdown passes (`depth,normal,albedo,emission,velocity`) exported alongside linked beauty frames. Requires `--render`; writes `<out-dir>/aov/<pass>/frame_*.ppm`. |
 
 For each group, stdout prints one deterministic cache line (name, SHA-256 key,
 and `cache hit` vs `cache miss (compiled)`), followed by a deterministic summary:
@@ -226,6 +228,27 @@ cache hits with unchanged `.rseq` bytes.
 rastr build examples/project_demo/main.yaml --out-dir out/project_demo --render --stitch
 rastr build examples/project_demo/main.yaml --out-dir out/project_demo_gpu --render --gpu
 ```
+
+### AOV breakdown export (`--aov`)
+
+`--aov` is opt-in and defaults to off, so normal renders stay zero-overhead.
+When enabled on `rastr compile --emit-v2 --render` or `rastr build --render`,
+each requested pass is written to `<out-dir>/aov/<pass>/frame_<index>.ppm`
+(same zero-padded frame naming as the beauty PPM files). Accepted pass tokens:
+
+| Pass | Linear buffer content | Deterministic visualization |
+| --- | --- | --- |
+| `depth` | linear camera-space view depth in the red channel (`alpha = 1` for written pixels) | normalized between the frame's written min/max depth and inverted (nearer = brighter), background black |
+| `normal` | world-space shading normal in RGB (`[-1, 1]`) | `n * 0.5 + 0.5` |
+| `albedo` | linear material base color × texture (sRGB-decoded) × per-instance tint | linear RGB encoded to display sRGB |
+| `emission` | linear emissive radiance × per-instance tint | `c / (1 + c)` then sRGB (HDR emitters stay readable) |
+| `velocity` | per-op/per-pixel screen-space velocity `(vx, vy)` px/frame | `(0.5 + vx/32, 0.5 + vy/32, 0.5)` clamped |
+
+AOV captures the depth-tested PBR mesh draws (`DrawMesh3D` and
+`DrawMesh3DInstanced`) in a dedicated deterministic pass over the same program
+and resource pool; the beauty framebuffer is bit-identical with or without
+AOV export (`MAE == 0`). CPU golden and `wgpu` GPU AOV visualizations assert
+`MAE <= 1.0`.
 
 ---
 
@@ -653,3 +676,18 @@ rastr schema --kind all > rastr-schemas.json
 - `rastr compile --emit-v2 --plan` includes accurate lines for point/spot
   light range/cone fields, `working_space`, `svg_path` morph/dash/stroke fields,
   and the exact linear/display grading math.
+
+### Wave C CLI notes
+
+- IR v0.2 adds opcode `0x13` `draw_mesh3d_instanced`, post-op tag `22`
+  `hdr_bloom`, and the content-addressed `ResourcePoolV2.instances` pool;
+  `.rseq` v2 format version is now `8` (adds the `instances` pool). `.rbc` v0.1
+  and the `.rseq` v0.1 formats remain frozen.
+- `--aov <passes>` exports Deterministic AOV visualization PPM files under
+  `<out-dir>/aov/<pass>/` for `depth`, `normal`, `albedo`, `emission`, and
+  `velocity`. It requires `--render` (and `--emit-v2` on `compile`) and is
+  rejected with `--plan`.
+- `rastr compile --emit-v2 --plan` now reports `frame0_instances <count>`,
+  `pbr_mesh_instanced slot=<mesh> instance_buffer=<id> instances=<n> ...`
+  with the exact transform/tint composition math, and
+  `hdr_bloom threshold=... intensity=... radius=... bright_pass=max(r,g,b)>(threshold>1.0) ...`.

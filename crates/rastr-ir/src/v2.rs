@@ -73,6 +73,8 @@ pub const OPCODE_V2_DRAW_CUSTOM3D: u8 = 0x10;
 pub const OPCODE_V2_DRAW_PATH: u8 = 0x11;
 /// Opcode tag for [`OpV2::SetWorkingSpace`].
 pub const OPCODE_V2_SET_WORKING_SPACE: u8 = 0x12;
+/// Opcode tag for [`OpV2::DrawMesh3DInstanced`].
+pub const OPCODE_V2_DRAW_MESH3D_INSTANCED: u8 = 0x13;
 
 /// Maximum number of point lights accepted by [`LightingV2`].
 pub const MAX_POINT_LIGHTS_V2: usize = 32;
@@ -81,6 +83,11 @@ pub const MAX_SPOT_LIGHTS_V2: usize = 32;
 
 /// Maximum number of instances allowed in one [`OpV2::DrawCustom3D`].
 pub const MAX_CUSTOM3D_INSTANCES: u32 = 4096;
+/// Maximum number of records allowed in one content-addressed
+/// [`InstanceBufferV2`].
+pub const MAX_MESH_INSTANCES_V2: usize = 100_000;
+/// Maximum number of glyph characters accepted by a `text3d` shape.
+pub const MAX_TEXT3D_CHARS: usize = 64;
 /// Maximum vertex count allowed in one [`OpV2::DrawCustom3D`].
 pub const MAX_CUSTOM3D_VERTICES: u32 = 4096;
 /// Number of `vec4<f32>` parameter slots exposed to custom shaders.
@@ -798,6 +805,21 @@ pub enum PostOpV2 {
         /// Evolution speed in noise cycles per second (finite).
         speed: f64,
     },
+    /// Opt-in linear-HDR bloom that only fires strictly above an HDR
+    /// luminance threshold (`threshold > 1.0`). A hard bright pass keeps
+    /// `max(r, g, b) * (1 - threshold / max)` above `threshold`, followed by a
+    /// separable Gaussian blur (`sigma = radius / 2`, kernel half-width
+    /// `ceil(3 * sigma)`, clamped edges) added back to the linear HDR buffer
+    /// scaled by `intensity`. SDR content at or below `1.0` never produces
+    /// glare. Binary post-op tag `22`.
+    HdrBloom {
+        /// HDR luminance threshold in `(1.0, 64.0]`.
+        threshold: f64,
+        /// Additive bloom intensity in `[0, 16]`.
+        intensity: f64,
+        /// Gaussian blur radius in pixels in `(0, 64]`.
+        radius: f64,
+    },
     /// User WGSL shader in the `camera` stage operating on the linear-HDR
     /// accumulation buffer with 3D-aware G-buffer inputs (`t_color`,
     /// `t_depth`, `t_velocity`, `s_input`, `uniforms`).
@@ -1006,6 +1028,131 @@ pub struct DrawMesh3DV2 {
     pub velocity: Option<[f64; 2]>,
 }
 
+/// One per-instance record in a content-addressed [`InstanceBufferV2`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshInstanceV2 {
+    /// Row-major affine world transform (`p_world = M * [p, 1]^T`). The bottom
+    /// row must be exactly `[0, 0, 0, 1]` and the upper-left 3x3 invertible.
+    pub transform: [[f64; 4]; 4],
+    /// Linear RGBA multiplier: RGB scales both `base_color` and `emissive`
+    /// (values `>= 0`, unbounded above for HDR emitters), alpha scales the
+    /// op-level opacity.
+    pub tint: [f64; 4],
+}
+
+/// Content-addressed instance buffer for [`OpV2::DrawMesh3DInstanced`].
+///
+/// A single mesh resource plus one compact `InstanceBufferV2` can describe
+/// thousands of identical blocks/props while keeping `.rseq` small.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceBufferV2 {
+    /// Pool slot index (must equal the position in
+    /// [`ResourcePoolV2::instances`]).
+    pub id: u32,
+    /// Per-instance transforms and linear RGBA tints.
+    pub instances: Vec<MeshInstanceV2>,
+    /// SHA-256 content address over the instance stream.
+    pub sha256: [u8; 32],
+}
+
+impl InstanceBufferV2 {
+    /// Constructs a validated instance buffer and computes its SHA-256 content
+    /// address.
+    pub fn new(id: u32, instances: Vec<MeshInstanceV2>) -> Result<Self, IrError> {
+        let buffer = Self {
+            id,
+            sha256: instance_hash(&instances),
+            instances,
+        };
+        buffer.validate()?;
+        Ok(buffer)
+    }
+
+    /// Validates non-empty bounded count, finite transforms with affine bottom
+    /// rows and invertible upper-left 3x3 blocks, finite non-negative RGB tint,
+    /// alpha within `[0, 1]`, and SHA-256 content address.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.instances.is_empty() {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("instance buffer {} has no instances", self.id),
+            });
+        }
+        if self.instances.len() > MAX_MESH_INSTANCES_V2 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "instance buffer {} has {} instances, maximum is {MAX_MESH_INSTANCES_V2}",
+                    self.id,
+                    self.instances.len()
+                ),
+            });
+        }
+        for (index, instance) in self.instances.iter().enumerate() {
+            validate_instance_transform(index, &instance.transform).map_err(|message| {
+                IrError::InvalidResourceV2 {
+                    message: format!("instance buffer {} record {index}: {message}", self.id),
+                }
+            })?;
+            for (channel, value) in instance.tint.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(IrError::InvalidResourceV2 {
+                        message: format!(
+                            "instance buffer {} record {index} tint channel {channel} must be finite, found {value}",
+                            self.id
+                        ),
+                    });
+                }
+                if channel < 3 && *value < 0.0 {
+                    return Err(IrError::InvalidResourceV2 {
+                        message: format!(
+                            "instance buffer {} record {index} tint channel {channel} must be >= 0, found {value}",
+                            self.id
+                        ),
+                    });
+                }
+                if channel == 3 && !(0.0..=1.0).contains(value) {
+                    return Err(IrError::InvalidResourceV2 {
+                        message: format!(
+                            "instance buffer {} record {index} tint alpha must be within [0, 1], found {value}",
+                            self.id
+                        ),
+                    });
+                }
+            }
+        }
+        let digest = instance_hash(&self.instances);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "instance buffer {} SHA-256 content address mismatch",
+                    self.id
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Rasterizes one content-addressed triangle mesh across every record of a
+/// content-addressed [`InstanceBufferV2`] with a GGX metallic/roughness PBR
+/// material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawMesh3DInstancedV2 {
+    /// Mesh pool slot in [`ResourcePoolV2::meshes`].
+    pub mesh: u32,
+    /// Instance buffer pool slot in [`ResourcePoolV2::instances`].
+    pub instances: u32,
+    /// Metallic/roughness PBR material (multiplied by each record's linear
+    /// RGBA tint).
+    pub material: PbrMaterialV2,
+    /// Global opacity multiplier `0..=255`.
+    pub opacity: u8,
+    /// When true, participate in the shared Z-buffer.
+    pub depth_test: bool,
+    /// Optional per-instance screen-space velocity in pixels per frame
+    /// (written to the velocity buffer for `VelocityMotionBlur`).
+    pub velocity: Option<[f64; 2]>,
+}
+
 /// A single undrawn instruction in a v0.2 frame program.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpV2 {
@@ -1066,6 +1213,9 @@ pub enum OpV2 {
     SetLighting(LightingV2),
     /// Rasterizes a triangle mesh with metallic/roughness PBR shading.
     DrawMesh3D(DrawMesh3DV2),
+    /// Rasterizes a triangle mesh once per record in a content-addressed
+    /// instance buffer with per-instance transform and linear RGBA tint.
+    DrawMesh3DInstanced(DrawMesh3DInstancedV2),
     /// Renders instanced depth-tested 3D billboards with a `scene_3d` custom
     /// WGSL shader.
     DrawCustom3D(DrawCustom3DV2),
@@ -1198,6 +1348,16 @@ impl ProgramV2 {
                         });
                     }
                     validate_mesh_draw(op_index, mesh)?;
+                }
+                OpV2::DrawMesh3DInstanced(mesh) => {
+                    if !lighting_set {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: "draw_mesh3d_instanced requires a preceding set_lighting instruction"
+                                .to_string(),
+                        });
+                    }
+                    validate_mesh_instanced_draw(op_index, mesh)?;
                 }
                 OpV2::DrawCustom3D(draw) => {
                     if !lighting_set {
@@ -1369,6 +1529,65 @@ impl ProgramV2 {
                             message: format!(
                                 "set_lighting references missing environment pool slot {}",
                                 environment.map
+                            ),
+                        });
+                    }
+                }
+            }
+            if let OpV2::DrawMesh3DInstanced(mesh) = op {
+                if pool.instance_buffer(mesh.instances).is_none() {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_mesh3d_instanced references missing instance buffer pool slot {}",
+                            mesh.instances
+                        ),
+                    });
+                }
+                let Some(mesh_resource) = pool.mesh(mesh.mesh) else {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_mesh3d_instanced references missing mesh pool slot {}",
+                            mesh.mesh
+                        ),
+                    });
+                };
+                for (label, texture_id) in [
+                    ("base_color_texture", mesh.material.base_color_texture),
+                    (
+                        "metallic_roughness_texture",
+                        mesh.material.metallic_roughness_texture,
+                    ),
+                    ("normal_map", mesh.material.normal_map),
+                ] {
+                    if let Some(texture_id) = texture_id {
+                        if pool.texture(texture_id).is_none() {
+                            return Err(IrError::InvalidOpV2 {
+                                op_index,
+                                message: format!(
+                                    "draw_mesh3d_instanced {label} references missing texture pool slot {texture_id}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                if mesh.material.normal_map.is_some() {
+                    if mesh_resource.texcoords.is_empty() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "draw_mesh3d_instanced normal_map requires mesh {} to have per-vertex texcoords",
+                                mesh.mesh
+                            ),
+                        });
+                    }
+                    if mesh_resource.normals.is_empty() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "draw_mesh3d_instanced normal_map requires mesh {} to have per-vertex normals",
+                                mesh.mesh
                             ),
                         });
                     }
@@ -1835,13 +2054,22 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
             message: format!("draw_mesh3d transform upper-left 3x3 block is singular (det={det})"),
         });
     }
-    let material = &mesh.material;
+    validate_material_v2(op_index, "draw_mesh3d", &mesh.material)?;
+    validate_mesh_velocity(op_index, "draw_mesh3d", mesh.velocity)?;
+    Ok(())
+}
+
+fn validate_material_v2(
+    op_index: usize,
+    op_name: &str,
+    material: &PbrMaterialV2,
+) -> Result<(), IrError> {
     for (channel, value) in material.base_color.iter().enumerate() {
         if !value.is_finite() || !(0.0..=1.0).contains(value) {
             return Err(IrError::InvalidOpV2 {
                 op_index,
                 message: format!(
-                    "draw_mesh3d base_color channel {channel} must be finite and within [0, 1], found {value}"
+                    "{op_name} base_color channel {channel} must be finite and within [0, 1], found {value}"
                 ),
             });
         }
@@ -1850,7 +2078,7 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
         return Err(IrError::InvalidOpV2 {
             op_index,
             message: format!(
-                "draw_mesh3d metallic must be finite and within [0, 1], found {}",
+                "{op_name} metallic must be finite and within [0, 1], found {}",
                 material.metallic
             ),
         });
@@ -1862,7 +2090,7 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
         return Err(IrError::InvalidOpV2 {
             op_index,
             message: format!(
-                "draw_mesh3d roughness must be finite and within [{MIN_PBR_ROUGHNESS}, 1], found {}",
+                "{op_name} roughness must be finite and within [{MIN_PBR_ROUGHNESS}, 1], found {}",
                 material.roughness
             ),
         });
@@ -1872,7 +2100,7 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
             return Err(IrError::InvalidOpV2 {
                 op_index,
                 message: format!(
-                    "draw_mesh3d emissive channel {channel} must be finite and >= 0, found {value}"
+                    "{op_name} emissive channel {channel} must be finite and >= 0, found {value}"
                 ),
             });
         }
@@ -1881,19 +2109,36 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
         return Err(IrError::InvalidOpV2 {
             op_index,
             message: format!(
-                "draw_mesh3d normal_scale must be finite and >= 0, found {}",
+                "{op_name} normal_scale must be finite and >= 0, found {}",
                 material.normal_scale
             ),
         });
     }
-    if let Some(velocity) = mesh.velocity {
+    Ok(())
+}
+
+fn validate_mesh_velocity(
+    op_index: usize,
+    op_name: &str,
+    velocity: Option<[f64; 2]>,
+) -> Result<(), IrError> {
+    if let Some(velocity) = velocity {
         if velocity.iter().any(|value| !value.is_finite()) {
             return Err(IrError::InvalidOpV2 {
                 op_index,
-                message: "draw_mesh3d velocity must be finite".to_string(),
+                message: format!("{op_name} velocity must be finite"),
             });
         }
     }
+    Ok(())
+}
+
+fn validate_mesh_instanced_draw(
+    op_index: usize,
+    mesh: &DrawMesh3DInstancedV2,
+) -> Result<(), IrError> {
+    validate_material_v2(op_index, "draw_mesh3d_instanced", &mesh.material)?;
+    validate_mesh_velocity(op_index, "draw_mesh3d_instanced", mesh.velocity)?;
     Ok(())
 }
 
@@ -2143,6 +2388,37 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
                 });
             }
             vec![*strength]
+        }
+        PostOpV2::HdrBloom {
+            threshold,
+            intensity,
+            radius,
+        } => {
+            if !threshold.is_finite() || *threshold <= 1.0 || *threshold > 64.0 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "hdr_bloom threshold must be finite and within (1.0, 64.0], found {threshold}"
+                    ),
+                });
+            }
+            if !intensity.is_finite() || !(0.0..=16.0).contains(intensity) {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "hdr_bloom intensity must be finite and within [0, 16], found {intensity}"
+                    ),
+                });
+            }
+            if !radius.is_finite() || *radius <= 0.0 || *radius > 64.0 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "hdr_bloom radius must be finite and within (0, 64], found {radius}"
+                    ),
+                });
+            }
+            Vec::new()
         }
         PostOpV2::CustomShader { params, .. } => {
             for (group, slot) in params.iter().enumerate() {
@@ -2428,6 +2704,16 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
             write_f64(out, *amplitude_px);
             write_f64(out, *speed);
         }
+        PostOpV2::HdrBloom {
+            threshold,
+            intensity,
+            radius,
+        } => {
+            out.push(22);
+            write_f64(out, *threshold);
+            write_f64(out, *intensity);
+            write_f64(out, *radius);
+        }
     }
 }
 
@@ -2675,6 +2961,16 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
                 persistence,
                 amplitude_px,
                 speed,
+            })
+        }
+        22 => {
+            let threshold = read_f(cursor, "hdr_bloom threshold")?;
+            let intensity = read_f(cursor, "hdr_bloom intensity")?;
+            let radius = read_f(cursor, "hdr_bloom radius")?;
+            Ok(PostOpV2::HdrBloom {
+                threshold,
+                intensity,
+                radius,
             })
         }
         other => Err(IrError::InvalidOpV2 {
@@ -3666,6 +3962,8 @@ pub struct ResourcePoolV2 {
     pub paths: Vec<PathV2>,
     /// Content-addressed hue curve LUT resources indexed by pool slot.
     pub hue_curves: Vec<HueCurveLutV2>,
+    /// Content-addressed instance buffers indexed by pool slot.
+    pub instances: Vec<InstanceBufferV2>,
 }
 
 impl ResourcePoolV2 {
@@ -3753,6 +4051,14 @@ impl ResourcePoolV2 {
         usize::try_from(id)
             .ok()
             .and_then(|slot| self.hue_curves.get(slot))
+    }
+
+    /// Returns the instance buffer at pool slot `id`, if present.
+    #[must_use]
+    pub fn instance_buffer(&self, id: u32) -> Option<&InstanceBufferV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.instances.get(slot))
     }
 
     /// Validates every resource and enforces `id == slot index` invariants.
@@ -3888,6 +4194,20 @@ impl ResourcePoolV2 {
             }
             curve.validate()?;
         }
+        for (slot, buffer) in self.instances.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "instance buffer pool exceeds u32 slot indices".to_string(),
+            })?;
+            if buffer.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "instance buffer slot {slot} has id {}, expected {expected}",
+                        buffer.id
+                    ),
+                });
+            }
+            buffer.validate()?;
+        }
         Ok(())
     }
 }
@@ -3939,6 +4259,51 @@ fn mesh_hash(
     }
     let digest = hasher.finalize();
     digest.into()
+}
+
+fn instance_hash(instances: &[MeshInstanceV2]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((instances.len() as u64).to_le_bytes());
+    for instance in instances {
+        for row in instance.transform {
+            for value in row {
+                hasher.update(value.to_bits().to_le_bytes());
+            }
+        }
+        for value in instance.tint {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    digest.into()
+}
+
+fn validate_instance_transform(index: usize, transform: &[[f64; 4]; 4]) -> Result<(), String> {
+    for (row, values) in transform.iter().enumerate() {
+        for (col, value) in values.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(format!(
+                    "instance {index} transform[{row}][{col}] must be finite, found {value}"
+                ));
+            }
+        }
+    }
+    if transform[3] != [0.0, 0.0, 0.0, 1.0] {
+        return Err(format!(
+            "instance {index} transform bottom row must be [0, 0, 0, 1], found {:?}",
+            transform[3]
+        ));
+    }
+    let m = transform;
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return Err(format!(
+            "instance {index} transform upper-left 3x3 block is singular (det={det})"
+        ));
+    }
+    Ok(())
 }
 
 /// Encodes a validated v0.2 frame program into canonical `.rbc` v0.2 bytes.
@@ -4128,6 +4493,33 @@ fn encode_op_v2_into(out: &mut Vec<u8>, op: &OpV2) -> Result<(), IrError> {
                     write_f64(out, value);
                 }
             }
+            for value in mesh.material.base_color {
+                write_f64(out, value);
+            }
+            write_f64(out, mesh.material.metallic);
+            write_f64(out, mesh.material.roughness);
+            for value in mesh.material.emissive {
+                write_f64(out, value);
+            }
+            out.push(mesh.opacity);
+            out.push(u8::from(mesh.depth_test));
+            write_opt_u32(out, mesh.material.base_color_texture);
+            write_opt_u32(out, mesh.material.metallic_roughness_texture);
+            write_opt_u32(out, mesh.material.normal_map);
+            write_f64(out, mesh.material.normal_scale);
+            match mesh.velocity {
+                Some(velocity) => {
+                    out.push(1);
+                    write_f64(out, velocity[0]);
+                    write_f64(out, velocity[1]);
+                }
+                None => out.push(0),
+            }
+        }
+        OpV2::DrawMesh3DInstanced(mesh) => {
+            out.push(OPCODE_V2_DRAW_MESH3D_INSTANCED);
+            write_u32(out, mesh.mesh);
+            write_u32(out, mesh.instances);
             for value in mesh.material.base_color {
                 write_f64(out, value);
             }
@@ -4704,6 +5096,78 @@ fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrErr
                 velocity,
             })
         }
+        OPCODE_V2_DRAW_MESH3D_INSTANCED => {
+            let mesh = cursor.read_u32("draw_mesh3d_instanced mesh")?;
+            let instances = cursor.read_u32("draw_mesh3d_instanced instances")?;
+            let base_color = [
+                cursor.read_f64("draw_mesh3d_instanced base_color.r")?,
+                cursor.read_f64("draw_mesh3d_instanced base_color.g")?,
+                cursor.read_f64("draw_mesh3d_instanced base_color.b")?,
+            ];
+            let metallic = cursor.read_f64("draw_mesh3d_instanced metallic")?;
+            let roughness = cursor.read_f64("draw_mesh3d_instanced roughness")?;
+            let emissive = [
+                cursor.read_f64("draw_mesh3d_instanced emissive.r")?,
+                cursor.read_f64("draw_mesh3d_instanced emissive.g")?,
+                cursor.read_f64("draw_mesh3d_instanced emissive.b")?,
+            ];
+            let opacity = cursor.read_u8("draw_mesh3d_instanced opacity")?;
+            let depth_byte = cursor.read_u8("draw_mesh3d_instanced depth_test")?;
+            let depth_test = match depth_byte {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_mesh3d_instanced depth_test byte {other} must be 0 or 1"
+                        ),
+                    });
+                }
+            };
+            let base_color_texture =
+                read_opt_u32(cursor, op_index, "draw_mesh3d_instanced base_color_texture")?;
+            let metallic_roughness_texture = read_opt_u32(
+                cursor,
+                op_index,
+                "draw_mesh3d_instanced metallic_roughness_texture",
+            )?;
+            let normal_map = read_opt_u32(cursor, op_index, "draw_mesh3d_instanced normal_map")?;
+            let normal_scale = cursor.read_f64("draw_mesh3d_instanced normal_scale")?;
+            let velocity_byte = cursor.read_u8("draw_mesh3d_instanced velocity presence")?;
+            let velocity = match velocity_byte {
+                0 => None,
+                1 => Some([
+                    cursor.read_f64("draw_mesh3d_instanced velocity.x")?,
+                    cursor.read_f64("draw_mesh3d_instanced velocity.y")?,
+                ]),
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_mesh3d_instanced velocity presence byte {other} must be 0 or 1"
+                        ),
+                    });
+                }
+            };
+            OpV2::DrawMesh3DInstanced(DrawMesh3DInstancedV2 {
+                mesh,
+                instances,
+                material: PbrMaterialV2 {
+                    base_color,
+                    metallic,
+                    roughness,
+                    emissive,
+                    base_color_texture,
+                    metallic_roughness_texture,
+                    normal_map,
+                    normal_scale,
+                },
+                opacity,
+                depth_test,
+                velocity,
+            })
+        }
         OPCODE_V2_DRAW_CUSTOM3D => {
             let shader = cursor.read_u32("draw_custom3d shader")?;
             let instances = cursor.read_u32("draw_custom3d instances")?;
@@ -5085,6 +5549,47 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                 }
                 out.push('\n');
             }
+            OpV2::DrawMesh3DInstanced(mesh) => {
+                out.push_str(&format!(
+                    "draw_mesh3d_instanced {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {} {:?}",
+                    mesh.mesh,
+                    mesh.instances,
+                    mesh.material.base_color[0],
+                    mesh.material.base_color[1],
+                    mesh.material.base_color[2],
+                    mesh.material.metallic,
+                    mesh.material.roughness,
+                    mesh.material.emissive[0],
+                    mesh.material.emissive[1],
+                    mesh.material.emissive[2],
+                    mesh.opacity,
+                    if mesh.depth_test {
+                        "depth_on"
+                    } else {
+                        "depth_off"
+                    },
+                    match mesh.material.base_color_texture {
+                        Some(id) => id.to_string(),
+                        None => "none".to_string(),
+                    },
+                    match mesh.material.metallic_roughness_texture {
+                        Some(id) => id.to_string(),
+                        None => "none".to_string(),
+                    },
+                    match mesh.material.normal_map {
+                        Some(id) => id.to_string(),
+                        None => "none".to_string(),
+                    },
+                    mesh.material.normal_scale
+                ));
+                match mesh.velocity {
+                    Some(velocity) => {
+                        out.push_str(&format!(" velocity {:?} {:?}", velocity[0], velocity[1]));
+                    }
+                    None => out.push_str(" velocity none"),
+                }
+                out.push('\n');
+            }
             OpV2::DrawCustom3D(draw) => {
                 out.push_str(&format!(
                     "draw_custom3d {} {} {}",
@@ -5309,6 +5814,11 @@ fn format_post_op(post_op: &PostOpV2) -> String {
         } => format!(
             "postop turbulent_displace {seed} {frequency:?} {octaves} {persistence:?} {amplitude_px:?} {speed:?}"
         ),
+        PostOpV2::HdrBloom {
+            threshold,
+            intensity,
+            radius,
+        } => format!("postop hdr_bloom {threshold:?} {intensity:?} {radius:?}"),
         PostOpV2::CustomShader { shader_id, params } => {
             let mut out = format!("postop custom_shader {shader_id}");
             for slot in params {
@@ -5996,6 +6506,106 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 velocity,
             }))
         }
+        "draw_mesh3d_instanced" => {
+            if tokens.len() != 17 && tokens.len() != 19 && tokens.len() != 20 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "expected 17, 19, or 20 token(s) for `draw_mesh3d_instanced <mesh_id> <instance_buffer_id> <base r g b> <metallic> <roughness> <emissive r g b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale> [velocity none|<dx> <dy>]`, found {}",
+                        tokens.len()
+                    ),
+                ));
+            }
+            let mesh = parse_u32(tokens[1], line, "draw_mesh3d_instanced mesh")?;
+            let instances = parse_u32(tokens[2], line, "draw_mesh3d_instanced instances")?;
+            let base_color = [
+                parse_f64(tokens[3], line, "draw_mesh3d_instanced base_color.r")?,
+                parse_f64(tokens[4], line, "draw_mesh3d_instanced base_color.g")?,
+                parse_f64(tokens[5], line, "draw_mesh3d_instanced base_color.b")?,
+            ];
+            let metallic = parse_f64(tokens[6], line, "draw_mesh3d_instanced metallic")?;
+            let roughness = parse_f64(tokens[7], line, "draw_mesh3d_instanced roughness")?;
+            let emissive = [
+                parse_f64(tokens[8], line, "draw_mesh3d_instanced emissive.r")?,
+                parse_f64(tokens[9], line, "draw_mesh3d_instanced emissive.g")?,
+                parse_f64(tokens[10], line, "draw_mesh3d_instanced emissive.b")?,
+            ];
+            let opacity = parse_u8(tokens[11], line, "draw_mesh3d_instanced opacity")?;
+            let depth_test = match tokens[12] {
+                "depth_on" => true,
+                "depth_off" => false,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!(
+                            "unknown draw_mesh3d_instanced depth test token `{other}` (expected depth_on or depth_off)"
+                        ),
+                    ));
+                }
+            };
+            let parse_opt_tex = |token: &str, what: &str| -> Result<Option<u32>, IrError> {
+                if token == "none" {
+                    Ok(None)
+                } else {
+                    Ok(Some(parse_u32(token, line, what)?))
+                }
+            };
+            let base_color_texture =
+                parse_opt_tex(tokens[13], "draw_mesh3d_instanced base_color_texture")?;
+            let metallic_roughness_texture = parse_opt_tex(
+                tokens[14],
+                "draw_mesh3d_instanced metallic_roughness_texture",
+            )?;
+            let normal_map = parse_opt_tex(tokens[15], "draw_mesh3d_instanced normal_map")?;
+            let normal_scale = parse_f64(tokens[16], line, "draw_mesh3d_instanced normal_scale")?;
+            let velocity = match tokens.len() {
+                17 => None,
+                19 => {
+                    if tokens[17] != "velocity" || tokens[18] != "none" {
+                        return Err(text_error(
+                            line,
+                            format!(
+                                "draw_mesh3d_instanced velocity tokens must be `velocity none`, found `{} {}`",
+                                tokens[17], tokens[18]
+                            ),
+                        ));
+                    }
+                    None
+                }
+                _ => {
+                    if tokens[17] != "velocity" {
+                        return Err(text_error(
+                            line,
+                            format!(
+                                "draw_mesh3d_instanced token 17 must be `velocity`, found `{}`",
+                                tokens[17]
+                            ),
+                        ));
+                    }
+                    Some([
+                        parse_f64(tokens[18], line, "draw_mesh3d_instanced velocity.x")?,
+                        parse_f64(tokens[19], line, "draw_mesh3d_instanced velocity.y")?,
+                    ])
+                }
+            };
+            Ok(OpV2::DrawMesh3DInstanced(DrawMesh3DInstancedV2 {
+                mesh,
+                instances,
+                material: PbrMaterialV2 {
+                    base_color,
+                    metallic,
+                    roughness,
+                    emissive,
+                    base_color_texture,
+                    metallic_roughness_texture,
+                    normal_map,
+                    normal_scale,
+                },
+                opacity,
+                depth_test,
+                velocity,
+            }))
+        }
         "draw_custom3d" => {
             expect_token_count(
                 tokens,
@@ -6444,6 +7054,19 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
                 soft_knee: parse_f64(tokens[3], line, "bloom soft_knee")?,
                 intensity: parse_f64(tokens[4], line, "bloom intensity")?,
                 octaves: parse_u32(tokens[5], line, "bloom octaves")?,
+            })
+        }
+        "hdr_bloom" => {
+            expect_token_count(
+                tokens,
+                5,
+                line,
+                "postop hdr_bloom <threshold> <intensity> <radius>",
+            )?;
+            Ok(PostOpV2::HdrBloom {
+                threshold: parse_f64(tokens[2], line, "hdr_bloom threshold")?,
+                intensity: parse_f64(tokens[3], line, "hdr_bloom intensity")?,
+                radius: parse_f64(tokens[4], line, "hdr_bloom radius")?,
             })
         }
         "exposure" => {
@@ -8258,6 +8881,195 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 asm_v2(&text).is_err(),
                 "malformed postop asm must be rejected: {bad}"
             );
+        }
+    }
+
+    fn sample_instance_buffer(id: u32) -> Result<InstanceBufferV2, IrError> {
+        let mut transform = [
+            [1.0_f64, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform[0][3] = 2.0;
+        InstanceBufferV2::new(
+            id,
+            vec![
+                MeshInstanceV2 {
+                    transform,
+                    tint: [1.0, 0.8, 0.5, 1.0],
+                },
+                MeshInstanceV2 {
+                    transform: [
+                        [0.5, 0.0, 0.0, -1.0],
+                        [0.0, 0.5, 0.0, 0.0],
+                        [0.0, 0.0, 0.5, 3.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    tint: [2.0, 0.25, 1.0, 0.5],
+                },
+            ],
+        )
+    }
+
+    fn sample_instanced_draw() -> DrawMesh3DInstancedV2 {
+        DrawMesh3DInstancedV2 {
+            mesh: 0,
+            instances: 0,
+            material: sample_mesh_draw().material,
+            opacity: 255,
+            depth_test: true,
+            velocity: Some([1.5, -2.5]),
+        }
+    }
+
+    #[test]
+    fn instance_buffer_rejects_invalid_records_and_content_drift() -> Result<(), IrError> {
+        let buffer = sample_instance_buffer(0)?;
+        buffer.validate()?;
+        let mut empty = buffer.clone();
+        empty.instances.clear();
+        assert!(empty.validate().is_err());
+        let mut non_finite = buffer.clone();
+        non_finite.instances[0].tint[1] = f64::NAN;
+        assert!(non_finite.validate().is_err());
+        let mut negative_tint = buffer.clone();
+        negative_tint.instances[0].tint[0] = -0.1;
+        assert!(negative_tint.validate().is_err());
+        let mut alpha_range = buffer.clone();
+        alpha_range.instances[0].tint[3] = 1.5;
+        assert!(alpha_range.validate().is_err());
+        let mut bad_bottom = buffer.clone();
+        bad_bottom.instances[0].transform[3][0] = 1.0;
+        assert!(bad_bottom.validate().is_err());
+        let mut singular = buffer.clone();
+        singular.instances[0].transform[0][0] = 0.0;
+        assert!(singular.validate().is_err());
+        let mut drifted = buffer;
+        drifted.instances[0].tint[2] = 0.75;
+        assert!(drifted.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn draw_mesh3d_instanced_round_trips_binary_and_text() -> Result<(), IrError> {
+        let buffer = sample_instance_buffer(0)?;
+        let pool = ResourcePoolV2 {
+            instances: vec![buffer],
+            ..ResourcePoolV2::default()
+        };
+        pool.validate()?;
+        let program = ProgramV2 {
+            header: header(16, 16),
+            ops: vec![
+                OpV2::Clear { rgb: [0, 0, 0] },
+                OpV2::SetLighting(LightingV2 {
+                    directional: Some(DirectionalLightV2 {
+                        dir: [0.4, 1.0, 0.3],
+                        color: [1.0, 1.0, 1.0],
+                        intensity: 2.0,
+                        cast_shadow: false,
+                    }),
+                    ambient: AmbientLightV2 {
+                        color: [0.2, 0.2, 0.2],
+                        intensity: 0.5,
+                    },
+                    environment: None,
+                    shadow_map_size: DEFAULT_SHADOW_MAP_SIZE,
+                    point_lights: Vec::new(),
+                    spot_lights: Vec::new(),
+                }),
+                OpV2::DrawMesh3DInstanced(sample_instanced_draw()),
+                OpV2::PostOp(PostOpV2::HdrBloom {
+                    threshold: 1.5,
+                    intensity: 0.75,
+                    radius: 6.0,
+                }),
+            ],
+        };
+        program.validate()?;
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = disasm_v2(&program);
+        let assembled = asm_v2(&text)?;
+        assert_eq!(assembled, program);
+        assert!(text.contains("draw_mesh3d_instanced 0 0"));
+        assert!(text.contains("postop hdr_bloom 1.5 0.75 6.0"));
+        // Missing references are rejected.
+        let mut missing_instances = program.clone();
+        missing_instances.ops[2] = OpV2::DrawMesh3DInstanced(DrawMesh3DInstancedV2 {
+            instances: 9,
+            ..sample_instanced_draw()
+        });
+        let empty_pool = ResourcePoolV2::default();
+        assert!(missing_instances.validate_references(&empty_pool).is_err());
+        assert!(program.validate_references(&pool).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hdr_bloom_validation_rejects_sdr_threshold_and_out_of_range() {
+        let mut program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::PostOp(PostOpV2::HdrBloom {
+                threshold: 1.2,
+                intensity: 0.5,
+                radius: 4.0,
+            })],
+        };
+        assert!(program.validate().is_ok());
+        for bad in [
+            PostOpV2::HdrBloom {
+                threshold: 1.0,
+                intensity: 0.5,
+                radius: 4.0,
+            },
+            PostOpV2::HdrBloom {
+                threshold: 0.5,
+                intensity: 0.5,
+                radius: 4.0,
+            },
+            PostOpV2::HdrBloom {
+                threshold: 65.0,
+                intensity: 0.5,
+                radius: 4.0,
+            },
+            PostOpV2::HdrBloom {
+                threshold: 1.5,
+                intensity: -0.1,
+                radius: 4.0,
+            },
+            PostOpV2::HdrBloom {
+                threshold: 1.5,
+                intensity: 0.5,
+                radius: 0.0,
+            },
+            PostOpV2::HdrBloom {
+                threshold: 1.5,
+                intensity: 0.5,
+                radius: 65.0,
+            },
+            PostOpV2::HdrBloom {
+                threshold: f64::NAN,
+                intensity: 0.5,
+                radius: 4.0,
+            },
+        ] {
+            program.ops = vec![OpV2::PostOp(bad.clone())];
+            assert!(
+                program.validate().is_err(),
+                "invalid hdr_bloom must be rejected: {bad:?}"
+            );
+        }
+        let prefix = "rastr-ir 2\nframe 0\nrate 30/1\nsize 8x8\n";
+        for bad in [
+            "postop hdr_bloom 1.2 0.5",
+            "postop hdr_bloom 0.5 0.5 4.0",
+            "postop hdr_bloom 1.2 0.5 0.0",
+        ] {
+            let text = format!("{prefix}{bad}\n");
+            assert!(asm_v2(&text).is_err(), "bad asm must fail: {bad}");
         }
     }
 }

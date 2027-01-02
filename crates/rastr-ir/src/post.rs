@@ -1309,6 +1309,7 @@ pub fn apply_display_post_op(
         | PostOpV2::Lut3D { .. }
         | PostOpV2::Curves { .. }
         | PostOpV2::HueCurves { .. }
+        | PostOpV2::HdrBloom { .. }
         | PostOpV2::CustomShader { .. } => {
             return Err(format!(
                 "post operation `{}` requires the linear-HDR accumulation buffer",
@@ -1385,6 +1386,7 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::ChromaticAberration { .. } => "chromatic_aberration",
         PostOpV2::LensDistortion { .. } => "lens_distortion",
         PostOpV2::TurbulentDisplace { .. } => "turbulent_displace",
+        PostOpV2::HdrBloom { .. } => "hdr_bloom",
         PostOpV2::CustomShader { .. } => "custom_shader",
     }
 }
@@ -2055,6 +2057,80 @@ pub fn apply_bloom_hdr(
     }
 }
 
+/// Applies the opt-in linear-HDR `hdr_bloom` pass in linear light.
+///
+/// Only pixels whose maximum channel strictly exceeds `threshold` contribute
+/// (`threshold > 1.0` is enforced by IR validation, so SDR content never
+/// produces glare). The bright pass scales RGB by
+/// `(max_channel - threshold) / max_channel`, is blurred by a separable
+/// Gaussian with `sigma = radius / 2` and kernel half-width
+/// `ceil(3 * sigma)` using clamped edges, and is added back scaled by
+/// `intensity` while preserving the base alpha channel.
+pub fn apply_hdr_bloom_hdr(buffer: &mut HdrBuffer, threshold: f64, intensity: f64, radius: f64) {
+    let width = buffer.width;
+    let height = buffer.height;
+    if width == 0 || height == 0 || intensity <= 0.0 || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let sigma = (radius * 0.5).max(0.5);
+    let half = ((sigma * 3.0).ceil() as usize).min(192);
+    let mut kernel = Vec::with_capacity(half * 2 + 1);
+    let mut total = 0.0_f64;
+    for k in 0..=half * 2 {
+        let offset = k as f64 - half as f64;
+        let weight = exp_f64(-0.5 * (offset / sigma) * (offset / sigma));
+        kernel.push(weight);
+        total += weight;
+    }
+    if total > 0.0 {
+        for weight in &mut kernel {
+            *weight /= total;
+        }
+    }
+    let pixels = width * height;
+    let mut bright = vec![[0.0_f64; 3]; pixels];
+    for (src, dst) in buffer.rgba.iter().zip(bright.iter_mut()) {
+        let max_channel = src[0].max(src[1]).max(src[2]).max(0.0);
+        if max_channel > threshold {
+            let scale = (max_channel - threshold) / max_channel;
+            *dst = [src[0] * scale, src[1] * scale, src[2] * scale];
+        }
+    }
+    let mut temp = vec![[0.0_f64; 3]; pixels];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 3];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sx = (x as i64 + k as i64 - half as i64).clamp(0, width as i64 - 1) as usize;
+                let pixel = bright[y * width + sx];
+                acc[0] += pixel[0] * weight;
+                acc[1] += pixel[1] * weight;
+                acc[2] += pixel[2] * weight;
+            }
+            temp[y * width + x] = acc;
+        }
+    }
+    let mut blurred = vec![[0.0_f64; 3]; pixels];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0_f64; 3];
+            for (k, weight) in kernel.iter().enumerate() {
+                let sy = (y as i64 + k as i64 - half as i64).clamp(0, height as i64 - 1) as usize;
+                let pixel = temp[sy * width + x];
+                acc[0] += pixel[0] * weight;
+                acc[1] += pixel[1] * weight;
+                acc[2] += pixel[2] * weight;
+            }
+            blurred[y * width + x] = acc;
+        }
+    }
+    for (dst, halo) in buffer.rgba.iter_mut().zip(blurred.iter()) {
+        dst[0] += halo[0] * intensity;
+        dst[1] += halo[1] * intensity;
+        dst[2] += halo[2] * intensity;
+    }
+}
+
 /// Multiplies RGB channels of a linear-HDR buffer by `2^ev`.
 pub fn apply_exposure(buffer: &mut HdrBuffer, ev: f64) {
     let scale = pow_f64(2.0, ev);
@@ -2545,5 +2621,52 @@ mod tests {
         assert!(hdr.rgba[0][0] > 0.2 && hdr.rgba[0][0] < 0.5);
         assert_eq!(hdr.rgba[1][0..3], [0.0, 0.0, 0.0]);
         Ok(())
+    }
+
+    #[test]
+    fn hdr_bloom_only_fires_above_hdr_threshold_and_preserves_sdr() {
+        let mut sdr = HdrBuffer::new(32, 32);
+        sdr.rgba.fill([0.8, 0.9, 1.0, 1.0]);
+        let before = sdr.clone();
+        apply_hdr_bloom_hdr(&mut sdr, 1.0 + 1.0e-9, 2.0, 8.0);
+        for (a, b) in sdr.rgba.iter().zip(before.rgba.iter()) {
+            for channel in 0..3 {
+                assert!(
+                    (a[channel] - b[channel]).abs() <= 1.0e-9,
+                    "SDR content must not bloom"
+                );
+            }
+            assert_eq!(a[3], b[3]);
+        }
+        let mut hdr = HdrBuffer::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let index = y * 32 + x;
+                hdr.rgba[index] = if (14..18).contains(&x) && (14..18).contains(&y) {
+                    [6.0, 2.0, 0.5, 1.0]
+                } else {
+                    [0.2, 0.3, 0.4, 1.0]
+                };
+            }
+        }
+        let untouched = hdr.clone();
+        apply_hdr_bloom_hdr(&mut hdr, 1.0, 0.5, 6.0);
+        let center = hdr.rgba[16 * 32 + 16];
+        assert!(center[0] > 6.0, "HDR emitter must bloom additively");
+        assert!((hdr.rgba[0][3] - 1.0).abs() <= 1.0e-12);
+        let halo = hdr.rgba[16 * 32 + 8];
+        assert!(
+            halo[0] > untouched.rgba[16 * 32 + 8][0] + 1.0e-4,
+            "nearby pixel must receive bloom halo"
+        );
+        let far = hdr.rgba[0];
+        assert!(
+            (far[0] - untouched.rgba[0][0]).abs() < 1.0e-6,
+            "distant pixel must remain untouched by bounded kernel"
+        );
+        // Deterministic: identical inputs yield identical outputs.
+        let mut repeat = untouched;
+        apply_hdr_bloom_hdr(&mut repeat, 1.0, 0.5, 6.0);
+        assert_eq!(repeat.rgba, hdr.rgba);
     }
 }

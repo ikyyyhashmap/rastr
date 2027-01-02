@@ -1,0 +1,86 @@
+# Heroes group: floating extruded 3D emissive `text3d` title plus a simple
+# `model3d` character silhouette, sharing the exact FPV camera, lights, shadow
+# configuration, opt-in hdr_bloom, and ACES Filmic tone map of the world group
+# (composited additively over the world with a black background).
+canvas:
+  width: 320
+  height: 180
+  fps: 24/1
+  frames: 24
+  background: "#000000"
+camera3d:
+  pos:
+    from: [-7.2, 1.9, 8.4]
+    to: [1.8, 1.5, 4.8]
+    ease: linear
+  target:
+    from: [-4.2, 0.7, 0.0]
+    to: [2.8, 1.2, -3.2]
+    ease: linear
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 58.0
+  near: 0.1
+  far: 120.0
+  exposure_ev: 0.8
+  tone_map: aces_filmic
+  hdr_bloom:
+    threshold: 1.25
+    intensity: 0.9
+    radius: 6.0
+lights:
+  - type: directional
+    dir: [0.45, 1.0, 0.35]
+    color: "#fff2dc"
+    intensity: 2.4
+    cast_shadow: true
+    shadow_map_size: 256
+  - type: ambient
+    color: "#8098c8"
+    intensity: 0.24
+  - type: point
+    pos: [2.6, 2.0, -1.2]
+    color: "#c070ff"
+    intensity: 12.0
+    range: 14.0
+elements:
+  - id: title
+    range: [0, 24]
+    transform3d:
+      pos: [0.2, 2.1, 2.4]
+      scale: [0.28, 0.28, 0.5]
+    shape:
+      type: text3d
+      text: "VOXEL RUN"
+      extrude: 2
+      letter_spacing: 1
+      material:
+        base_color: "#f0e6ff"
+        metallic: 0.0
+        roughness: 0.35
+        emissive: "#c080ff"
+  - id: character_body
+    range: [0, 24]
+    shape:
+      type: model3d
+      path: "../../assets/cube.obj"
+      material:
+        base_color: "#2a3142"
+        metallic: 0.2
+        roughness: 0.48
+        emissive: "#141e3c"
+    transform3d:
+      pos: [2.4, 0.55, 2.0]
+      scale: [0.42, 0.72, 0.34]
+  - id: character_head
+    range: [0, 24]
+    shape:
+      type: model3d
+      path: "../../assets/cube.obj"
+      material:
+        base_color: "#3a4358"
+        metallic: 0.15
+        roughness: 0.42
+        emissive: "#1c2a52"
+    transform3d:
+      pos: [2.4, 1.55, 2.0]
+      scale: [0.3, 0.3, 0.3]

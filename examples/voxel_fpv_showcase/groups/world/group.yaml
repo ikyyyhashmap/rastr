@@ -1,0 +1,137 @@
+# World group: instanced voxel environment (floor/voxel lattice, pillars,
+# bookshelves), ground shadow receiver, 460 depth-tested purple ender
+# particles, animated FPV camera, point lights, soft directional shadows,
+# opt-in linear-HDR hdr_bloom, and ACES Filmic tone mapping.
+canvas:
+  width: 320
+  height: 180
+  fps: 24/1
+  frames: 24
+  background: "#05070c"
+camera3d:
+  pos:
+    from: [-7.2, 1.9, 8.4]
+    to: [1.8, 1.5, 4.8]
+    ease: linear
+  target:
+    from: [-4.2, 0.7, 0.0]
+    to: [2.8, 1.2, -3.2]
+    ease: linear
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 58.0
+  near: 0.1
+  far: 120.0
+  exposure_ev: 0.8
+  tone_map: aces_filmic
+  hdr_bloom:
+    threshold: 1.25
+    intensity: 0.9
+    radius: 6.0
+lights:
+  - type: directional
+    dir: [0.45, 1.0, 0.35]
+    color: "#fff2dc"
+    intensity: 2.4
+    cast_shadow: true
+    shadow_map_size: 256
+  - type: ambient
+    color: "#8098c8"
+    intensity: 0.24
+  - type: point
+    pos: [-4.0, 1.2, -2.0]
+    color: "#a060ff"
+    intensity: 14.0
+    range: 16.0
+  - type: point
+    pos: [3.0, 1.8, 1.5]
+    color: "#40d0ff"
+    intensity: 10.0
+    range: 14.0
+  - type: point
+    pos: [-1.0, 2.6, 3.5]
+    color: "#ff9a50"
+    intensity: 9.0
+    range: 13.0
+elements:
+  # One single compact instanced draw call: 25 x 3 x 7 = 525 voxel blocks.
+  - id: voxel_blocks
+    range: [0, 24]
+    shape:
+      type: model3d
+      path: "../../assets/cube.obj"
+      material:
+        base_color: "#9fb4cf"
+        metallic: 0.15
+        roughness: 0.55
+      instances:
+        grid:
+          count: [25, 3, 7]
+          spacing: [1.35, 2.0, 1.35]
+          origin: [-16.2, -1.8, -8.0]
+          seed: 20261227
+          jitter: 0.08
+          scale: 0.56
+          tint: "#bcd0ea"
+  - id: pillars
+    range: [0, 24]
+    shape:
+      type: model3d
+      path: "../../assets/cube.obj"
+      material:
+        base_color: "#6f8299"
+        metallic: 0.25
+        roughness: 0.45
+      instances:
+        grid:
+          count: [6, 1, 2]
+          spacing: [5.2, 1.0, 7.0]
+          origin: [-13.0, 0.4, -5.0]
+          scale: [0.55, 2.4, 0.55]
+          tint: "#93a8c4"
+  - id: bookshelves
+    range: [0, 24]
+    shape:
+      type: model3d
+      path: "../../assets/cube.obj"
+      material:
+        base_color: "#9a6a44"
+        metallic: 0.0
+        roughness: 0.72
+      instances:
+        grid:
+          count: [8, 2, 1]
+          spacing: [2.4, 0.9, 1.0]
+          origin: [-8.4, 0.8, -6.8]
+          scale: [0.85, 0.42, 0.36]
+          tint: "#c08a5a"
+  - id: ground
+    range: [0, 24]
+    shape:
+      type: model3d
+      path: "../../assets/plane.obj"
+      material:
+        base_color: "#2a3342"
+        metallic: 0.05
+        roughness: 0.85
+    transform3d:
+      pos: [0.0, -2.15, -1.0]
+      scale: [2.4, 1.0, 2.4]
+  # 460 glowing purple ender particles, depth-tested against the voxel world.
+  - id: ender_particles
+    range: [0, 24]
+    shape:
+      type: custom_shader_3d
+      stage: scene_3d
+      path: "../../shaders/ender_particles.wgsl"
+      instances: 460
+      seed: 20261227
+      bounds_min: [-7.5, -1.6, -6.0]
+      bounds_max: [7.5, 4.4, 5.2]
+      size_world: 0.075
+      speed: 0.4
+      depth_test: true
+      params:
+        - [0.55, 0.18, 1.0, 1.8]
+        - [0.95, 0.35, 0.85, 0.55]
+        - [0.35, 1.6, 0.9, 0.0]
+        - [0.0, 0.0, 0.0, 0.0]
