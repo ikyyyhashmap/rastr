@@ -15,13 +15,17 @@
 //!   ordered `frame_*.rbc` files into a canonical `.rseq` container.
 //! - `compile <scene.yaml> --out-dir <dir> [--emit-rseq <out.rseq>] ...` —
 //!   compile YAML into Layer 0 `.rbc` frames (and optional render/audio/stitch).
+//! - `schema [--kind scene|plan|scopes|all]` — print deterministic JSON Schema
+//!   documents for scene YAML, `--plan` line records, and the scopes report.
 //!
 //! The high-level YAML commands (`validate`, `plan`, `build`) remain stubs that
 //! fail loudly with an explicit not-implemented error.
 
 #![warn(missing_docs)]
 
-use clap::{Parser, Subcommand};
+mod schema;
+
+use clap::{Parser, Subcommand, ValueEnum};
 use rastr_cache::{FrameCache, ImageFormat, encode_image};
 use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
@@ -179,6 +183,12 @@ enum Command {
         #[arg(long)]
         compact: bool,
     },
+    /// Print deterministic JSON Schema documents for scene YAML, plan lines, and scopes.
+    Schema {
+        /// Schema document to print: `scene`, `plan`, `scopes`, or `all`.
+        #[arg(long, value_enum, default_value_t = SchemaKind::All)]
+        kind: SchemaKind,
+    },
     /// Validate an input YAML document (not implemented yet).
     Validate {
         /// Path to the YAML source file.
@@ -197,6 +207,19 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+}
+
+/// Which schema document `rastr schema` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SchemaKind {
+    /// Scene YAML JSON Schema.
+    Scene,
+    /// Deterministic `--plan` line grammar JSON Schema.
+    Plan,
+    /// Color scopes report JSON Schema.
+    Scopes,
+    /// Combined object containing `scene`, `plan`, and `scopes` schemas.
+    All,
 }
 
 fn main() -> ExitCode {
@@ -278,6 +301,7 @@ fn run(command: Command) -> Result<(), String> {
             frame,
             compact,
         } => cmd_scopes(&input, frame, compact),
+        Command::Schema { kind } => cmd_schema(kind),
         Command::Validate { input } => Err(format!(
             "`validate` is not implemented yet (input: {})",
             input.display()
@@ -371,6 +395,18 @@ fn cmd_scopes(input: &Path, frame: Option<u64>, compact: bool) -> Result<(), Str
     }
     .map_err(|error| format!("failed to serialize scopes: {error}"))?;
     write_stdout(&format!("{json}\n"))
+}
+
+fn cmd_schema(kind: SchemaKind) -> Result<(), String> {
+    let value = match kind {
+        SchemaKind::Scene => schema::scene_schema(),
+        SchemaKind::Plan => schema::plan_schema(),
+        SchemaKind::Scopes => schema::scopes_schema(),
+        SchemaKind::All => schema::all_schemas(),
+    };
+    let text = serde_json::to_string_pretty(&value)
+        .map_err(|error| format!("failed to serialize schema: {error}"))?;
+    write_stdout(&format!("{text}\n"))
 }
 
 fn cmd_disasm(input: &Path) -> Result<(), String> {

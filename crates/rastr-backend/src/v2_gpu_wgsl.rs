@@ -1267,9 +1267,34 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c10 = lerp3(c010, c110, frac.x);
     let c01 = lerp3(c001, c101, frac.x);
     let c11 = lerp3(c011, c111, frac.x);
-    let c0 = lerp3(c00, c10, frac.y);
-    let c1 = lerp3(c01, c11, frac.y);
-    let mapped = lerp3(c0, c1, frac.z);
+    var mapped = vec3<f32>(0.0);
+    if (p.hi.w > 0.5) {
+        var c1v = c100;
+        var c2v = c110;
+        var f1 = frac.x;
+        var f2 = frac.y;
+        var f3 = frac.z;
+        if (frac.x >= frac.y) {
+            if (frac.y >= frac.z) {
+                c1v = c100; c2v = c110; f1 = frac.x; f2 = frac.y; f3 = frac.z;
+            } else if (frac.x >= frac.z) {
+                c1v = c100; c2v = c101; f1 = frac.x; f2 = frac.z; f3 = frac.y;
+            } else {
+                c1v = c001; c2v = c101; f1 = frac.z; f2 = frac.x; f3 = frac.y;
+            }
+        } else if (frac.z >= frac.y) {
+            c1v = c001; c2v = c011; f1 = frac.z; f2 = frac.y; f3 = frac.x;
+        } else if (frac.z >= frac.x) {
+            c1v = c010; c2v = c011; f1 = frac.y; f2 = frac.z; f3 = frac.x;
+        } else {
+            c1v = c010; c2v = c110; f1 = frac.y; f2 = frac.x; f3 = frac.z;
+        }
+        mapped = c000 + (c1v - c000) * f1 + (c2v - c1v) * f2 + (c111 - c2v) * f3;
+    } else {
+        let c0 = lerp3(c00, c10, frac.y);
+        let c1 = lerp3(c01, c11, frac.y);
+        mapped = lerp3(c0, c1, frac.z);
+    }
     let mixed = px.rgb + (mapped - px.rgb) * p.lo.w;
     return vec4<f32>(mixed, px.a);
 }
@@ -1509,6 +1534,10 @@ struct MeshUniforms {
     bounds: vec4<f32>,
     tex_flags: vec4<f32>,
     env_params: vec4<f32>,
+    light_counts: vec4<f32>,
+    mesh_velocity: vec4<f32>,
+    point_lights: array<vec4<f32>, 64>,
+    spot_lights: array<vec4<f32>, 128>,
 };
 
 struct VsOut {
@@ -1775,6 +1804,37 @@ fn sample_brdf(n_dot_v: f32, roughness: f32) -> vec2<f32> {
     return top + (bottom - top) * ty;
 }
 
+const PBR_MIN_POINT_LIGHT_DISTANCE_SQ: f32 = 1.0e-6;
+
+fn pbr_point_attenuation(distance: f32, range: f32) -> f32 {
+    if (distance < 0.0 || range <= 0.0) {
+        return 0.0;
+    }
+    let ratio = distance / range;
+    if (ratio >= 1.0) {
+        return 0.0;
+    }
+    let ratio2 = ratio * ratio;
+    let ratio4 = ratio2 * ratio2;
+    let window = clamp(1.0 - ratio4, 0.0, 1.0);
+    let d2 = max(distance * distance, PBR_MIN_POINT_LIGHT_DISTANCE_SQ);
+    return (window * window) / d2;
+}
+
+fn pbr_spot_falloff(cos_angle: f32, inner_deg: f32, outer_deg: f32) -> f32 {
+    if (inner_deg < 0.0 || outer_deg <= 0.0 || outer_deg > 180.0 || inner_deg > outer_deg) {
+        return 0.0;
+    }
+    let cos_inner = cos(inner_deg * PBR_PI / 180.0);
+    let cos_outer = cos(outer_deg * PBR_PI / 180.0);
+    let span = cos_inner - cos_outer;
+    if (abs(span) <= 1.0e-6) {
+        return select(0.0, 1.0, cos_angle >= cos_outer);
+    }
+    let t = clamp((cos_angle - cos_outer) / span, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> FsOut {
     let v = normalize(u.camera_pos.xyz - in.world);
@@ -1858,6 +1918,91 @@ fn fs_main(in: VsOut) -> FsOut {
         }
     }
 
+    if (u.light_counts.x > 0.5) {
+        let count = u32(u.light_counts.x);
+        for (var i = 0u; i < count; i = i + 1u) {
+            let lp = u.point_lights[i * 2u];
+            let lc = u.point_lights[i * 2u + 1u];
+            if (lc.w > 0.0 && lp.w > 0.0) {
+                let to_light = lp.xyz - in.world;
+                let dist = length(to_light);
+                if (dist > 1.0e-6) {
+                    let l = to_light / dist;
+                    let n_dot_l = dot(n, l);
+                    let attenuation = pbr_point_attenuation(dist, lp.w);
+                    if (n_dot_l > 0.0 && attenuation > 0.0) {
+                        var hv = v + l;
+                        if (dot(hv, hv) <= 1.0e-12) {
+                            hv = n;
+                        }
+                        let h = normalize(hv);
+                        let n_dot_h = dot(n, h);
+                        let v_dot_h = dot(v, h);
+                        let d = pbr_ggx_ndf(n_dot_h, roughness);
+                        let g = pbr_smith_g1(n_dot_v, roughness) * pbr_smith_g1(n_dot_l, roughness);
+                        let denom = 4.0 * n_dot_v * n_dot_l;
+                        for (var ch = 0; ch < 3; ch = ch + 1) {
+                            let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
+                            let f = pbr_fresnel(v_dot_h, f0);
+                            let kd = (1.0 - f) * (1.0 - metallic);
+                            let diffuse = kd * base[ch] / PBR_PI;
+                            let specular = d * g * f / denom;
+                            var light_ch = lc.x;
+                            if (ch == 1) { light_ch = lc.y; }
+                            if (ch == 2) { light_ch = lc.z; }
+                            out_rgb[ch] = out_rgb[ch]
+                                + (diffuse + specular) * light_ch * lc.w * n_dot_l * attenuation;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (u.light_counts.y > 0.5) {
+        let count = u32(u.light_counts.y);
+        for (var i = 0u; i < count; i = i + 1u) {
+            let ls0 = u.spot_lights[i * 4u];
+            let ls1 = u.spot_lights[i * 4u + 1u];
+            let ls2 = u.spot_lights[i * 4u + 2u];
+            let ls3 = u.spot_lights[i * 4u + 3u];
+            if (ls2.w > 0.0 && ls0.w > 0.0) {
+                let axis = ls1.xyz - ls0.xyz;
+                let axis_len_sq = dot(axis, axis);
+                let to_light = ls0.xyz - in.world;
+                let dist = length(to_light);
+                if (axis_len_sq > 1.0e-12 && dist > 1.0e-6) {
+                    let l = to_light / dist;
+                    let n_dot_l = dot(n, l);
+                    let cone = pbr_spot_falloff(dot(axis / sqrt(axis_len_sq), -l), ls1.w, ls3.x);
+                    let attenuation = pbr_point_attenuation(dist, ls0.w) * cone;
+                    if (n_dot_l > 0.0 && attenuation > 0.0) {
+                        var hv = v + l;
+                        if (dot(hv, hv) <= 1.0e-12) {
+                            hv = n;
+                        }
+                        let h = normalize(hv);
+                        let n_dot_h = dot(n, h);
+                        let v_dot_h = dot(v, h);
+                        let d = pbr_ggx_ndf(n_dot_h, roughness);
+                        let g = pbr_smith_g1(n_dot_v, roughness) * pbr_smith_g1(n_dot_l, roughness);
+                        let denom = 4.0 * n_dot_v * n_dot_l;
+                        for (var ch = 0; ch < 3; ch = ch + 1) {
+                            let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
+                            let f = pbr_fresnel(v_dot_h, f0);
+                            let kd = (1.0 - f) * (1.0 - metallic);
+                            let diffuse = kd * base[ch] / PBR_PI;
+                            let specular = d * g * f / denom;
+                            var light_ch = ls2.x;
+                            if (ch == 1) { light_ch = ls2.y; }
+                            if (ch == 2) { light_ch = ls2.z; }
+                            out_rgb[ch] = out_rgb[ch]
+                                + (diffuse + specular) * light_ch * ls2.w * n_dot_l * attenuation;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (u.tex_flags.w > 0.5) {
         let intensity = u.env_params.x;
         let irradiance = sample_cube(t_env_irradiance, ENV_IRRADIANCE_SIZE, 0u, n);
@@ -1899,7 +2044,7 @@ fn fs_main(in: VsOut) -> FsOut {
     out.color = vec4<f32>(srgb * alpha, alpha);
     let z = clamp(in.view_z, 0.0, 65504.0);
     out.depth_z = vec4<f32>(z, z, z, 1.0);
-    out.velocity = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.velocity = vec4<f32>(u.mesh_velocity.xy, 0.0, 1.0);
     out.linear_hdr = vec4<f32>(out_rgb * alpha, alpha);
     return out;
 }
@@ -2003,5 +2148,304 @@ fn vs_main(
     out.view_z = clip.w;
     out.seed = particle_unit(instance_index, 7u);
     return out;
+}
+"#;
+
+pub(crate) const HUE_CURVES_HDR_SHADER: &str = r#"
+struct Params {
+    mode: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+@group(0) @binding(2) var t_curve: texture_2d<f32>;
+
+fn hue_curve_lookup(x: f32) -> vec2<f32> {
+    let dims = textureDimensions(t_curve);
+    let n = i32(dims.x);
+    let clamped = clamp(x, 0.0, 1.0);
+    let pos = clamped * f32(n - 1);
+    let base = min(i32(floor(pos)), n - 2);
+    let frac = pos - f32(base);
+    let a = textureLoad(t_curve, vec2<i32>(base, 0), 0).rg;
+    let b = textureLoad(t_curve, vec2<i32>(base + 1, 0), 0).rg;
+    return a + (b - a) * frac;
+}
+
+fn hue_sat_from_rgb(c: vec3<f32>) -> vec2<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    let mn = min(c.x, min(c.y, c.z));
+    let delta = mx - mn;
+    if (delta <= 1.0e-12) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let l = 0.5 * (mx + mn);
+    var hue = 0.0;
+    if (mx == c.x) {
+        hue = 60.0 * ((c.y - c.z) / delta);
+    } else if (mx == c.y) {
+        hue = 60.0 * ((c.z - c.x) / delta + 2.0);
+    } else {
+        hue = 60.0 * ((c.x - c.y) / delta + 4.0);
+    }
+    hue = hue - 360.0 * floor(hue / 360.0);
+    let denom = 1.0 - abs(2.0 * l - 1.0);
+    let sat = select(clamp(delta / max(denom, 1.0e-12), 0.0, 1.0), 1.0, denom <= 1.0e-12);
+    return vec2<f32>(hue, sat);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let px = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let alpha = clamp(px.a, 0.0, 1.0);
+    if (alpha <= 1.0e-12) {
+        return px;
+    }
+    let rgb = max(px.rgb / alpha, vec3<f32>(0.0));
+    let hs = hue_sat_from_rgb(rgb);
+    let h_frac = hs.x / 360.0;
+    let curve = hue_curve_lookup(h_frac);
+    let sat_mul = curve.x;
+    let hue_shift_deg = curve.y * 360.0;
+    let rad = hue_shift_deg * 3.141592653589793 / 180.0;
+    let s = sin(rad);
+    let c = cos(rad);
+    let rot = vec3<f32>(
+        (0.299 + 0.701 * c + 0.168 * s) * rgb.x
+            + (0.587 - 0.587 * c + 0.330 * s) * rgb.y
+            + (0.114 - 0.114 * c - 0.497 * s) * rgb.z,
+        (0.299 - 0.299 * c - 0.328 * s) * rgb.x
+            + (0.587 + 0.413 * c + 0.035 * s) * rgb.y
+            + (0.114 - 0.114 * c + 0.292 * s) * rgb.z,
+        (0.299 - 0.300 * c + 1.250 * s) * rgb.x
+            + (0.587 - 0.588 * c - 1.050 * s) * rgb.y
+            + (0.114 + 0.886 * c - 0.203 * s) * rgb.z,
+    );
+    let luma = 0.2126 * rot.x + 0.7152 * rot.y + 0.0722 * rot.z;
+    let out_rgb = clamp(
+        vec3<f32>(luma, luma, luma) + (rot - vec3<f32>(luma, luma, luma)) * sat_mul,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    return vec4<f32>(out_rgb * alpha, alpha);
+}
+"#;
+
+pub(crate) const WORKING_SPACE_HDR_SHADER: &str = r#"
+struct Params {
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let px = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let c = vec4<f32>(px.rgb, 0.0);
+    return vec4<f32>(dot(p.m0, c), dot(p.m1, c), dot(p.m2, c), px.a);
+}
+"#;
+
+pub(crate) const HSL_QUALIFIER_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>,
+    b: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+
+fn hsl_sat(c: vec3<f32>) -> vec2<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    let mn = min(c.x, min(c.y, c.z));
+    let delta = mx - mn;
+    if (delta <= 1.0e-12) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let l = 0.5 * (mx + mn);
+    var hue = 0.0;
+    if (mx == c.x) {
+        hue = 60.0 * ((c.y - c.z) / delta);
+    } else if (mx == c.y) {
+        hue = 60.0 * ((c.z - c.x) / delta + 2.0);
+    } else {
+        hue = 60.0 * ((c.x - c.y) / delta + 4.0);
+    }
+    hue = hue - 360.0 * floor(hue / 360.0);
+    let denom = 1.0 - abs(2.0 * l - 1.0);
+    let sat = select(clamp(delta / max(denom, 1.0e-12), 0.0, 1.0), 1.0, denom <= 1.0e-12);
+    return vec2<f32>(hue, sat);
+}
+
+fn smooth01(e0: f32, e1: f32, v: f32) -> f32 {
+    let d = e1 - e0;
+    if (abs(d) <= 1.0e-7) {
+        return select(0.0, 1.0, v >= e1);
+    }
+    let t = clamp((v - e0) / d, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn soft_range(v: f32, lo: f32, hi: f32, softness: f32) -> f32 {
+    if (!(hi > lo)) {
+        return 0.0;
+    }
+    let soft = clamp(softness, 0.0, 1.0);
+    if (soft <= 0.0) {
+        return select(0.0, 1.0, v >= lo && v <= hi);
+    }
+    let band = soft * 0.5 * (hi - lo);
+    return smooth01(lo - band, lo + band, v) * (1.0 - smooth01(hi - band, hi + band, v));
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t_hdr));
+    let px = textureLoad(t_hdr, pixel_coord(pos, dims), 0);
+    let alpha = clamp(px.a, 0.0, 1.0);
+    if (alpha <= 1.0e-12) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = clamp(px.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+    let hs = hsl_sat(straight);
+    let luma = 0.2126 * straight.x + 0.7152 * straight.y + 0.0722 * straight.z;
+    let wrapped = (hs.x - p.a.x) - 360.0 * floor((hs.x - p.a.x) / 360.0);
+    var delta = wrapped;
+    if (wrapped >= 180.0) {
+        delta = wrapped - 360.0;
+    }
+    let hue_w = soft_range(delta, -p.a.y, p.a.y, p.b.z);
+    let sat_w = soft_range(hs.y, p.a.z, p.a.w, p.b.z);
+    let luma_w = soft_range(luma, p.b.x, p.b.y, p.b.z);
+    let key = clamp(hue_w * sat_w * luma_w, 0.0, 1.0);
+    let mode = i32(p.b.w + 0.5);
+    var matte = 0.0;
+    if (mode == 0) {
+        matte = key * alpha;
+    } else if (mode == 1) {
+        matte = (1.0 - key) * alpha;
+    } else if (mode == 2) {
+        matte = key * luma * alpha;
+    } else {
+        matte = (1.0 - key) * (1.0 - luma) * alpha;
+    }
+    matte = clamp(matte, 0.0, 1.0);
+    return vec4<f32>(straight * matte, matte);
+}
+"#;
+
+pub(crate) const PATH_SHADER: &str = r#"
+struct PathUniforms {
+    canvas: vec4<f32>,
+    bounds: vec4<f32>,
+    fill_color: vec4<f32>,
+    stroke_color: vec4<f32>,
+    params0: vec4<u32>,
+    params1: vec4<f32>,
+};
+
+@group(0) @binding(0) var<storage, read> fill_segments: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> stroke_segments: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> u: PathUniforms;
+@group(0) @binding(3) var t_dst: texture_2d<f32>;
+
+fn edge_cross(a: vec2<f32>, b: vec2<f32>, p: vec2<f32>) -> f32 {
+    return (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
+}
+
+fn winding_fill(p: vec2<f32>) -> i32 {
+    var w: i32 = 0i;
+    let count = u.params0.x;
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let s = fill_segments[i];
+        let a = s.xy;
+        let b = s.zw;
+        if (a.y <= p.y) {
+            if (b.y > p.y && edge_cross(a, b, p) > 0.0) {
+                w = w + 1i;
+            }
+        } else if (b.y <= p.y && edge_cross(a, b, p) < 0.0) {
+            w = w - 1i;
+        }
+    }
+    return w;
+}
+
+fn winding_stroke(p: vec2<f32>) -> i32 {
+    var w: i32 = 0i;
+    let count = u.params0.y;
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let s = stroke_segments[i];
+        let a = s.xy;
+        let b = s.zw;
+        if (a.y <= p.y) {
+            if (b.y > p.y && edge_cross(a, b, p) > 0.0) {
+                w = w + 1i;
+            }
+        } else if (b.y <= p.y && edge_cross(a, b, p) < 0.0) {
+            w = w - 1i;
+        }
+    }
+    return w;
+}
+
+fn blend_straight_over(dst_rgb: vec3<f32>, dst_a: f32, rgb: vec3<f32>, sa: f32) -> vec4<f32> {
+    let da = clamp(dst_a, 0.0, 1.0);
+    let out_a = sa + da * (1.0 - sa);
+    if (out_a <= 1.0e-7) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let out_rgb = (rgb * sa + dst_rgb * da * (1.0 - sa)) / out_a;
+    return vec4<f32>(out_rgb, out_a);
+}
+
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims_i = vec2<i32>(textureDimensions(t_dst));
+    let pixel = vec2<i32>(floor(frag.xy));
+    if (pixel.x < 0 || pixel.y < 0 || pixel.x >= dims_i.x || pixel.y >= dims_i.y) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let dst = textureLoad(t_dst, pixel, 0);
+    let origin = vec2<f32>(f32(pixel.x), f32(pixel.y));
+    let inside_bounds = origin.x >= floor(u.bounds.x) && origin.y >= floor(u.bounds.y)
+        && origin.x < ceil(u.bounds.z) && origin.y < ceil(u.bounds.w);
+    if (!inside_bounds) {
+        return dst;
+    }
+    let dst_a = dst.a;
+    var straight = vec3<f32>(0.0);
+    if (dst_a > 1.0e-6) {
+        straight = dst.rgb / dst_a;
+    }
+    var current = vec4<f32>(straight, dst_a);
+    var fill_hits: u32 = 0u;
+    var stroke_hits: u32 = 0u;
+    for (var sy: u32 = 0u; sy < 4u; sy = sy + 1u) {
+        for (var sx: u32 = 0u; sx < 4u; sx = sx + 1u) {
+            let p = origin + vec2<f32>((f32(sx) + 0.5) * 0.25, (f32(sy) + 0.5) * 0.25);
+            if (u.params0.z != 0u && winding_fill(p) != 0) {
+                fill_hits = fill_hits + 1u;
+            }
+            if (u.params0.w != 0u && winding_stroke(p) != 0) {
+                stroke_hits = stroke_hits + 1u;
+            }
+        }
+    }
+    if (fill_hits > 0u) {
+        let coverage = f32(fill_hits) / 16.0;
+        let sa = clamp(coverage * u.fill_color.a * u.params1.x, 0.0, 1.0);
+        let blended = blend_straight_over(current.rgb, current.a, u.fill_color.rgb, sa);
+        current = vec4<f32>(blended.rgb, blended.a);
+    }
+    if (stroke_hits > 0u) {
+        let coverage = f32(stroke_hits) / 16.0;
+        let sa = clamp(coverage * u.stroke_color.a * u.params1.x, 0.0, 1.0);
+        let blended = blend_straight_over(current.rgb, current.a, u.stroke_color.rgb, sa);
+        current = vec4<f32>(blended.rgb, blended.a);
+    }
+    return vec4<f32>(current.rgb * current.a, current.a);
 }
 "#;

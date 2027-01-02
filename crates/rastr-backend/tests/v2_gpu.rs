@@ -935,6 +935,8 @@ fn gpu_v2_linear_color_grading_lut3d_and_curves_match_cpu() -> Result<(), Box<dy
     let identity_program = make_program(vec![PostOpV2::Lut3D {
         lut_id: 0,
         strength: 1.0,
+
+        interpolation: rastr_ir::lut::LutInterpolation::Trilinear,
     }]);
     let plain_program = make_program(vec![]);
     let identity_cpu = execute_frame_v2(&identity_program, &pool)?;
@@ -967,6 +969,8 @@ fn gpu_v2_linear_color_grading_lut3d_and_curves_match_cpu() -> Result<(), Box<dy
             vec![PostOpV2::Lut3D {
                 lut_id: 1,
                 strength: 0.8,
+
+                interpolation: rastr_ir::lut::LutInterpolation::Trilinear,
             }],
         ),
         (
@@ -995,6 +999,8 @@ fn gpu_v2_linear_color_grading_lut3d_and_curves_match_cpu() -> Result<(), Box<dy
                 PostOpV2::Lut3D {
                     lut_id: 1,
                     strength: 0.8,
+
+                    interpolation: rastr_ir::lut::LutInterpolation::Trilinear,
                 },
                 PostOpV2::Curves {
                     lut_id: 0,
@@ -1076,6 +1082,9 @@ fn gpu_v2_pbr_mesh_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 shadow_map_size: 256,
                 environment: None,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -1092,6 +1101,8 @@ fn gpu_v2_pbr_mesh_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
         ],
     };
@@ -1190,6 +1201,9 @@ fn gpu_v2_pbr_shadow_map_matches_cpu() -> Result<(), Box<dyn std::error::Error>>
                 },
                 shadow_map_size: 256,
                 environment: None,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -1206,6 +1220,8 @@ fn gpu_v2_pbr_shadow_map_matches_cpu() -> Result<(), Box<dyn std::error::Error>>
                 },
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 1,
@@ -1222,6 +1238,8 @@ fn gpu_v2_pbr_shadow_map_matches_cpu() -> Result<(), Box<dyn std::error::Error>>
                 },
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
         ],
     };
@@ -1333,6 +1351,9 @@ fn gpu_v2_hdr_mesh_ibl_tonemap_matches_cpu() -> Result<(), Box<dyn std::error::E
                 },
                 shadow_map_size: 256,
                 environment: None,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -1349,6 +1370,8 @@ fn gpu_v2_hdr_mesh_ibl_tonemap_matches_cpu() -> Result<(), Box<dyn std::error::E
                 },
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
             OpV2::EndShutterSample,
             OpV2::PostOp(PostOpV2::ColorGrade {
@@ -1687,6 +1710,9 @@ fn gpu_v2_camera_stage_custom_shader_uses_gbuffer_and_is_deterministic()
             },
             shadow_map_size: 64,
             environment: None,
+
+            point_lights: Vec::new(),
+            spot_lights: Vec::new(),
         },
     );
     Ok(())
@@ -1715,6 +1741,9 @@ fn gpu_v2_scene3d_bokeh_particles_are_depth_tested_against_meshes()
         },
         shadow_map_size: 64,
         environment: None,
+
+        point_lights: Vec::new(),
+        spot_lights: Vec::new(),
     };
     let build = |depth_test: bool| -> ProgramV2 {
         ProgramV2 {
@@ -1926,6 +1955,9 @@ fn textured_ibl_gpu_scene() -> Result<(ProgramV2, ResourcePoolV2), Box<dyn std::
                     intensity: 1.0,
                 }),
                 shadow_map_size: 64,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -1942,6 +1974,8 @@ fn textured_ibl_gpu_scene() -> Result<(ProgramV2, ResourcePoolV2), Box<dyn std::
                 },
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
         ],
     };
@@ -2049,5 +2083,364 @@ fn gpu_v2_hdr_environment_mirror_roughness_005_matches_cpu()
         mirror[0] > mirror[2],
         "roughness 0.05 metal must visibly reflect the bright red environment lobe: {mirror:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_wave_a_pbr_skinned_mesh_local_lights_and_velocity_blur_match_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2, PointLightV2, SpotLightV2,
+        ToneMapMode,
+    };
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    // Exact frame-6 (fps 12/1) posed geometry produced by the glTF loader for
+    // `examples/assets/wave_a_rig.gltf` (joint translation + morph target;
+    // asserted by `crates/rastr-compiler/tests/wave_a.rs`), rendered with
+    // identity draw transform.
+    let mesh = MeshV2::new(
+        0,
+        vec![
+            [0.5, 0.0, 0.25],
+            [2.5, 0.0, 0.0],
+            [2.5, 2.0, 0.1],
+            [0.5, 2.0, 0.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 0.0, 1.0]; 4],
+        Vec::new(),
+    )?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![mesh],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 6,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [8, 12, 18],
+            },
+            OpV2::SetCamera(CameraV2 {
+                pos: [0.0, 0.0, 5.5],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 55.0,
+                near: 0.1,
+                far: 100.0,
+            }),
+            OpV2::SetLighting(LightingV2 {
+                directional: None,
+                ambient: AmbientLightV2 {
+                    color: [0.1, 0.12, 0.15],
+                    intensity: 0.25,
+                },
+                shadow_map_size: 128,
+                environment: None,
+                point_lights: vec![PointLightV2 {
+                    pos: [2.4, 1.8, 3.2],
+                    color: [1.0, 0.55, 0.2],
+                    intensity: 9.0,
+                    range: 14.0,
+                }],
+                spot_lights: vec![SpotLightV2 {
+                    pos: [-2.6, 2.0, 3.5],
+                    target: [0.0, 0.0, 0.0],
+                    color: [0.25, 0.55, 1.0],
+                    intensity: 12.0,
+                    range: 16.0,
+                    inner_angle_deg: 18.0,
+                    outer_angle_deg: 42.0,
+                }],
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: PbrMaterialV2 {
+                    base_color: [0.82, 0.78, 0.72],
+                    metallic: 0.15,
+                    roughness: 0.38,
+                    emissive: [0.0, 0.0, 0.0],
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    normal_map: None,
+                    normal_scale: 1.0,
+                },
+                opacity: 255,
+                depth_test: true,
+                velocity: Some([3.5, -1.75]),
+            }),
+            OpV2::EndShutterSample,
+            OpV2::PostOp(PostOpV2::VelocityMotionBlur {
+                shutter_angle_deg: 180.0,
+                phase_deg: -90.0,
+            }),
+            OpV2::PostOp(PostOpV2::ToneMap {
+                mode: ToneMapMode::None,
+            }),
+        ],
+    };
+    let cpu = execute_frame_v2(&program, &pool)?;
+    let mut unblurred = program.clone();
+    unblurred
+        .ops
+        .retain(|op| !matches!(op, OpV2::PostOp(PostOpV2::VelocityMotionBlur { .. })));
+    let cpu_unblurred = execute_frame_v2(&unblurred, &pool)?;
+    assert_ne!(
+        cpu, cpu_unblurred,
+        "mesh velocity blur must visibly alter a moving point/spot-lit mesh"
+    );
+    assert_gpu_parity("wave-a-pbr-skinned-local-lights-velocity", &program, &pool)?;
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_wave_a_color_pipeline_tetrahedral_hue_curves_workspace_and_qualifier_match_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::color::{QualifierMatteMode, WorkingSpace};
+    use rastr_ir::lut::LutInterpolation;
+    use rastr_ir::v2::{DrawQuad3DV2, HueCurveLutV2, Lut3DV2, MaskMode, PostOpV2, ToneMapMode};
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let texture = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..64)
+            .flat_map(|i| {
+                let x = (i % 8) as u8;
+                let y = (i / 8) as u8;
+                [30 + x * 28, 20 + y * 27, 220 - x * 18 - y * 9, 255]
+            })
+            .collect(),
+    )?;
+    // Strongly nonlinear 3x3x3 LUT (checkerboard corners) so trilinear and
+    // tetrahedral kernels differ visibly after 8-bit quantization.
+    let mut values = Vec::with_capacity(27);
+    for b in 0..3 {
+        for g in 0..3 {
+            for r in 0..3 {
+                let parity = (r + g + b) % 2;
+                let rf = r as f64 / 2.0;
+                let gf = g as f64 / 2.0;
+                let bf = b as f64 / 2.0;
+                if parity == 0 {
+                    values.push([0.9 * rf.max(0.1), 0.1 * gf + 0.8 * bf, 0.2 + 0.6 * rf]);
+                } else {
+                    values.push([0.1 + 0.2 * gf, 0.9 * bf.max(0.1), 0.85 * gf]);
+                }
+            }
+        }
+    }
+    let lut = Lut3DV2::new(0, 3, [0.0; 3], [1.0; 3], values)?;
+    let hue_values: Vec<[f64; 2]> = (0..1024)
+        .map(|i| {
+            let t = i as f64 / 1023.0;
+            [
+                0.75 + 0.5 * (t * std::f64::consts::TAU).sin().abs(),
+                (t - 0.5) * 0.25,
+            ]
+        })
+        .collect();
+    let hue_curve = HueCurveLutV2::new(0, 1024, hue_values)?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        luts: vec![lut],
+        hue_curves: vec![hue_curve],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 100.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 1000.0,
+    };
+    let quad = DrawQuad3DV2 {
+        corners: [
+            [-16.0, 16.0, 0.0],
+            [16.0, 16.0, 0.0],
+            [16.0, -16.0, 0.0],
+            [-16.0, -16.0, 0.0],
+        ],
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    };
+    let make_program = |interpolation: LutInterpolation, qualifier: bool| ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 3,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [18, 24, 30],
+                },
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(quad.clone()),
+                OpV2::EndShutterSample,
+                OpV2::SetWorkingSpace {
+                    space: WorkingSpace::AcesCg,
+                },
+                OpV2::PostOp(PostOpV2::Lut3D {
+                    lut_id: 0,
+                    strength: 0.9,
+                    interpolation,
+                }),
+                OpV2::PostOp(PostOpV2::HueCurves { lut_id: 0 }),
+                OpV2::PostOp(PostOpV2::ColorGrade {
+                    lift: [0.01, 0.0, 0.0],
+                    gamma: [0.95, 1.0, 1.05],
+                    gain: [1.05, 1.0, 0.95],
+                    offset: [0.0, 0.0, 0.01],
+                }),
+                OpV2::SetWorkingSpace {
+                    space: WorkingSpace::LinearRec709,
+                },
+                OpV2::PostOp(PostOpV2::ToneMap {
+                    mode: ToneMapMode::None,
+                }),
+            ];
+            if qualifier {
+                ops.push(OpV2::PostOp(PostOpV2::HslQualifier {
+                    hue_center_deg: 210.0,
+                    hue_range_deg: 70.0,
+                    sat_min: 0.1,
+                    sat_max: 1.0,
+                    luma_min: 0.0,
+                    luma_max: 1.0,
+                    softness: 0.35,
+                    matte_mode: QualifierMatteMode::Alpha,
+                }));
+            }
+            ops
+        },
+    };
+    let tetra = make_program(LutInterpolation::Tetrahedral, true);
+    let tri = make_program(LutInterpolation::Trilinear, true);
+    let cpu_tetra = execute_frame_v2(&tetra, &pool)?;
+    let cpu_tri = execute_frame_v2(&tri, &pool)?;
+    assert_ne!(
+        cpu_tetra, cpu_tri,
+        "tetrahedral and trilinear LUT kernels must differ on nonlinear data"
+    );
+    assert_gpu_parity(
+        "wave-a-color-tetrahedral-hue-workspace-qualifier",
+        &tetra,
+        &pool,
+    )?;
+    assert_gpu_parity(
+        "wave-a-color-trilinear-hue-workspace-qualifier",
+        &tri,
+        &pool,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_wave_a_draw_path_fill_stroke_dash_trim_matches_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::path::{DrawPathV2, LineCap, LineJoin, PathSubpathV2, PathV2};
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let polygon = PathV2::new(
+        0,
+        vec![
+            PathSubpathV2 {
+                points: vec![
+                    [8.25, 6.5],
+                    [42.75, 9.25],
+                    [38.5, 36.25],
+                    [14.75, 42.5],
+                    [6.5, 28.25],
+                ],
+                closed: true,
+            },
+            PathSubpathV2 {
+                points: vec![[18.5, 16.25], [31.75, 17.5], [27.25, 30.75]],
+                closed: true,
+            },
+        ],
+    )
+    .map_err(|error| error.message)?;
+    let line = PathV2::new(
+        1,
+        vec![PathSubpathV2 {
+            points: vec![[6.0, 49.5], [26.0, 43.25], [44.0, 48.0], [57.5, 38.5]],
+            closed: false,
+        }],
+    )
+    .map_err(|error| error.message)?;
+    let pool = ResourcePoolV2 {
+        paths: vec![polygon, line],
+        ..ResourcePoolV2::default()
+    };
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 64,
+            height: 64,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: vec![
+            OpV2::Clear { rgb: [12, 16, 22] },
+            OpV2::DrawPath(DrawPathV2 {
+                path: 0,
+                fill: Some([230, 90, 40, 255]),
+                stroke: Some([255, 240, 220, 255]),
+                stroke_width: 2.5,
+                join: LineJoin::Round,
+                cap: LineCap::Butt,
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                trim_start: 0.0,
+                trim_end: 1.0,
+                opacity: 230,
+            }),
+            OpV2::DrawPath(DrawPathV2 {
+                path: 1,
+                fill: None,
+                stroke: Some([60, 180, 255, 255]),
+                stroke_width: 3.0,
+                join: LineJoin::Bevel,
+                cap: LineCap::Round,
+                dash: vec![4.0, 2.5],
+                dash_offset: 1.25,
+                trim_start: 0.05,
+                trim_end: 0.95,
+                opacity: 255,
+            }),
+        ],
+    };
+    assert_gpu_parity("wave-a-draw-path-fill-stroke-dash-trim", &program, &pool)?;
     Ok(())
 }

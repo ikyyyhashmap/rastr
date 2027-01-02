@@ -2277,6 +2277,12 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
     out.push_str(&format!("fps {}/{}\n", scene.fps.num, scene.fps.den));
     out.push_str(&format!("frames {}\n", scene.frames));
     out.push_str(&format!("background {}\n", format_rgb(scene.background)));
+    if scene.working_space != rastr_ir::color::WorkingSpace::LinearRec709 {
+        out.push_str(&format!(
+            "working_space {} matrix_source=rastr_ir::color working_to_display=linear_rec709\n",
+            scene.working_space.as_str()
+        ));
+    }
     if !scene.lights.is_empty() {
         out.push_str(&format!("lights {}\n", scene.lights.len()));
         for light in &scene.lights {
@@ -2307,15 +2313,33 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
                     pos,
                     color,
                     intensity,
+                    range,
                 } => out.push_str(&format!(
-                    "  light point pos [{:.4}, {:.4}, {:.4}] color [{:.4}, {:.4}, {:.4}] intensity {:.4}\n",
+                    "  light point pos [{:.4}, {:.4}, {:.4}] color [{:.4}, {:.4}, {:.4}] intensity {:.4} range {:.4}\n",
                     pos[0],
                     pos[1],
                     pos[2],
                     color[0],
                     color[1],
                     color[2],
-                    intensity
+                    intensity,
+                    range
+                )),
+                NormalizedLight::Spot(spot) => out.push_str(&format!(
+                    "  light spot pos [{:.4}, {:.4}, {:.4}] target [{:.4}, {:.4}, {:.4}] color [{:.4}, {:.4}, {:.4}] intensity {:.4} range {:.4} inner_angle_deg {:.4} outer_angle_deg {:.4}\n",
+                    spot.pos[0],
+                    spot.pos[1],
+                    spot.pos[2],
+                    spot.target[0],
+                    spot.target[1],
+                    spot.target[2],
+                    spot.color[0],
+                    spot.color[1],
+                    spot.color[2],
+                    spot.intensity,
+                    spot.range,
+                    spot.inner_angle_deg,
+                    spot.outer_angle_deg
                 )),
                 NormalizedLight::Environment(environment) => out.push_str(&format!(
                     "  light environment path {} intensity {:.4}\n",
@@ -2414,6 +2438,55 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
                         format!(" sim{sim}")
                     }
                 ));
+                if let crate::composite::ShapeSpec::SvgPath {
+                    fill,
+                    stroke,
+                    join,
+                    cap,
+                    dash,
+                    dash_offset,
+                    morph_keyframes,
+                    ..
+                } = &element.shape
+                {
+                    let local_time = element.time_remap.local_time_f64(element.range[0] as f64);
+                    let trim = element
+                        .shape
+                        .svg_trim_at(local_time, element.local_range, element.fps)
+                        .unwrap_or(crate::assets::SvgTrim::IDENTITY);
+                    let fill_text = fill.map_or_else(|| "none".to_string(), format_rgb);
+                    let stroke_text = stroke
+                        .map(|stroke| format_rgb(stroke.color))
+                        .unwrap_or_else(|| "none".to_string());
+                    let stroke_width = stroke.map_or(0.0, |stroke| stroke.width);
+                    let dash_text = if dash.is_empty() {
+                        "none".to_string()
+                    } else {
+                        dash.iter()
+                            .map(|value| format!("{value:.4}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let morph_frames = if morph_keyframes.is_empty() {
+                        "none".to_string()
+                    } else {
+                        morph_keyframes
+                            .iter()
+                            .map(|key| key.frame.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    out.push_str(&format!(
+                        "  svg_path {} data {} morph_frames {morph_frames} fill {fill_text} stroke {stroke_text} stroke_width {stroke_width:.4} join {} cap {} dash {dash_text} dash_offset {dash_offset:.4} trim_start {:.4} trim_end {:.4} trim_offset {:.4}\n",
+                        element.id,
+                        if morph_keyframes.is_empty() { "static" } else { "morph" },
+                        join.token(),
+                        cap.token(),
+                        trim.start,
+                        trim.end,
+                        trim.offset
+                    ));
+                }
             }
             out.push_str(&format!("sims {sim_count}\n"));
             if !scene.post_effects.is_empty() {
@@ -2454,12 +2527,36 @@ pub fn post_effect_plan_lines(effects: &[EffectSpec]) -> String {
             } => out.push_str(&format!(
                 "  post_effect primary_grade linear lift {lift:?} gamma {gamma:?} gain {gain:?} offset {offset:?} formula v=max(0,x*(1-lift)+lift); out=pow(v,1/gamma)*gain+offset\n"
             )),
-            EffectSpec::Lut3D { path, strength } => out.push_str(&format!(
-                "  post_effect lut3d linear path {path:?} strength {strength} interpolation=trilinear domain_from_cube=true\n"
+            EffectSpec::Lut3D {
+                path,
+                strength,
+                interpolation,
+            } => out.push_str(&format!(
+                "  post_effect lut3d linear path {path:?} strength {strength} interpolation={} domain_from_cube=true\n",
+                interpolation.as_str()
             )),
-            EffectSpec::Curves { rgb, luma } => out.push_str(&format!(
-                "  post_effect curves linear rgb {rgb:?} luma {luma:?} spline=monotone_cubic samples={}\n",
+            EffectSpec::Curves {
+                rgb,
+                luma,
+                hue_vs_sat,
+                hue_vs_hue,
+            } => out.push_str(&format!(
+                "  post_effect curves linear rgb {rgb:?} luma {luma:?} hue_vs_sat {hue_vs_sat:?} hue_vs_hue {hue_vs_hue:?} hue_identity=(sat=1.0,hue=0.0) spline=monotone_cubic samples={} sampling=linear\n",
                 rastr_ir::lut::CURVE_LUT_SIZE
+            )),
+            EffectSpec::HslQualifier {
+                qualifier,
+                matte_mode,
+            } => out.push_str(&format!(
+                "  post_effect hsl_qualifier display hue_center_deg {} hue_range_deg {} sat_min {} sat_max {} luma_min {} luma_max {} softness {} matte_mode {} key=hue_weight*sat_weight*luma_weight matte_formula=clamp(to_1(matte_mode[key,luma,alpha]),0,1)\n",
+                qualifier.hue_center_deg,
+                qualifier.hue_range_deg,
+                qualifier.sat_min,
+                qualifier.sat_max,
+                qualifier.luma_min,
+                qualifier.luma_max,
+                qualifier.softness,
+                matte_mode.as_str()
             )),
             EffectSpec::ColorGrade {
                 brightness,
@@ -2516,6 +2613,7 @@ mod tests {
             fog: None,
             audio: Vec::new(),
             audio_fx: Vec::new(),
+            working_space: rastr_ir::color::WorkingSpace::LinearRec709,
             base_dir: std::path::PathBuf::from("."),
         }
     }
@@ -2863,6 +2961,7 @@ elements:
             fog: None,
             audio: Vec::new(),
             audio_fx: Vec::new(),
+            working_space: rastr_ir::color::WorkingSpace::LinearRec709,
             base_dir: std::path::PathBuf::from("."),
         };
         let rects = [EvaluatedRect {

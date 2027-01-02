@@ -13,6 +13,7 @@ use crate::effects::{
 use crate::keyframes::Track;
 use crate::spec::{AnimScalar, CompileError, parse_anim_scalar, parse_color};
 use crate::transform::Affine2D;
+use rastr_ir::path::{LineCap, LineJoin};
 use rastr_ir::{Rational, Rgb};
 use serde::Deserialize;
 use serde::de::Deserializer;
@@ -36,6 +37,15 @@ pub struct SvgStroke {
     pub color: Rgb,
     /// Stroke width in element pixels.
     pub width: f64,
+}
+
+/// One keyframe of an `svg_path` command morph sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgPathKeyframe {
+    /// Integer frame index (strictly increasing across keyframes).
+    pub frame: u64,
+    /// SVG path command string held at this frame.
+    pub data: String,
 }
 
 /// How text handles content that would exceed its `dim` box.
@@ -165,6 +175,8 @@ pub enum ShapeSpec {
     /// SVG path vector data with optional fill/stroke and trim-path window.
     SvgPath {
         /// SVG path command string (`M/L/H/V/C/Q/Z`, absolute/relative).
+        /// When `morph_keyframes` is non-empty this equals the first keyframe's
+        /// `data` for compatibility with static callers.
         data: String,
         /// Optional fill color (nonzero winding).
         fill: Option<Rgb>,
@@ -176,6 +188,19 @@ pub enum ShapeSpec {
         trim_end: Option<AnimScalar>,
         /// Animatable circular trim-path offset in `[0, 1]` (default 0).
         trim_offset: Option<AnimScalar>,
+        /// Stroke join style (YAML `stroke.join`, default `miter`).
+        join: LineJoin,
+        /// Stroke cap style (YAML `stroke.cap`, default `butt`).
+        cap: LineCap,
+        /// Stroke dash pattern in element pixels (YAML `dash`, alternating
+        /// on/off, even count, all entries `> 0`).
+        dash: Vec<f64>,
+        /// Distance into the dash pattern at path position zero in pixels
+        /// (YAML `dash_offset`, default 0).
+        dash_offset: f64,
+        /// Optional SVG path morph keyframes (YAML `data` list; empty when
+        /// `data` is a static string).
+        morph_keyframes: Vec<SvgPathKeyframe>,
     },
     /// Depth-tested instanced 3D custom WGSL shader pass (`stage: scene_3d`),
     /// sharing the 3D camera, `Depth32Float` Z-buffer, lights, and shadow map.
@@ -448,6 +473,11 @@ impl ShapeSpec {
                 trim_start,
                 trim_end,
                 trim_offset,
+                join: _,
+                cap: _,
+                dash,
+                dash_offset,
+                morph_keyframes,
             } => {
                 if data.trim().is_empty() {
                     return Err(err("svg_path data must not be empty".to_string()));
@@ -475,8 +505,70 @@ impl ShapeSpec {
                             .map_err(|message| err(format!("svg_path {message}")))?;
                     }
                 }
-                crate::assets::parse_svg_path(data)
-                    .map_err(|message| err(format!("invalid SVG path: {message}")))?;
+                if !dash_offset.is_finite() {
+                    return Err(err(format!(
+                        "svg_path dash_offset must be finite, found {dash_offset}"
+                    )));
+                }
+                if dash.len() % 2 != 0 {
+                    return Err(err(format!(
+                        "svg_path dash must have an even number of entries, found {}",
+                        dash.len()
+                    )));
+                }
+                for (index, entry) in dash.iter().enumerate() {
+                    if !entry.is_finite() || *entry <= 0.0 {
+                        return Err(err(format!(
+                            "svg_path dash[{index}] must be finite and > 0, found {entry}"
+                        )));
+                    }
+                }
+                if morph_keyframes.is_empty() {
+                    crate::path_morph::flatten_svg_path(data)
+                        .map_err(|message| err(format!("invalid SVG path: {message}")))?;
+                } else {
+                    if morph_keyframes[0].data != *data {
+                        return Err(err(
+                            "svg_path `data` must equal the first morph keyframe `data`"
+                                .to_string(),
+                        ));
+                    }
+                    let mut previous_frame: Option<u64> = None;
+                    let mut previous_data: Option<&str> = None;
+                    for (index, keyframe) in morph_keyframes.iter().enumerate() {
+                        if keyframe.data.trim().is_empty() {
+                            return Err(err(format!(
+                                "svg_path morph keyframe[{index}] data must not be empty"
+                            )));
+                        }
+                        if let Some(previous) = previous_frame {
+                            if keyframe.frame <= previous {
+                                return Err(err(format!(
+                                    "svg_path morph keyframes must have strictly increasing frames: {previous} then {}",
+                                    keyframe.frame
+                                )));
+                            }
+                        }
+                        if let Some(previous) = previous_data {
+                            crate::path_morph::morph_svg_paths(previous, &keyframe.data, 0.0)
+                                .map_err(|message| {
+                                    err(format!(
+                                        "svg_path morph topology mismatch at keyframe {index}: {message}"
+                                    ))
+                                })?;
+                        } else {
+                            crate::path_morph::flatten_svg_path(&keyframe.data).map_err(
+                                |message| {
+                                    err(format!(
+                                        "invalid SVG path morph keyframe {index}: {message}"
+                                    ))
+                                },
+                            )?;
+                        }
+                        previous_frame = Some(keyframe.frame);
+                        previous_data = Some(&keyframe.data);
+                    }
+                }
                 Ok(())
             }
             Self::CustomShader3d {
@@ -615,6 +707,83 @@ impl ShapeSpec {
             }
             _ => crate::assets::SvgTrim::IDENTITY,
         })
+    }
+
+    /// Evaluates the `svg_path` geometry at fractional frame `time` and
+    /// rational `fps`, returning flattened subpaths in SVG coordinates.
+    ///
+    /// When no morph keyframes are declared this is a static strict parse of
+    /// `data`. When keyframes are declared, `time` is sampled in local integer
+    /// frames (linear interpolation between the surrounding keyframes; held at
+    /// the first/last key) and the compatible paths are morphed via
+    /// [`crate::path_morph::morph_svg_paths`]. Non-`svg_path` shapes return an
+    /// empty vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompileError::InvalidShape`] when the path is malformed or
+    /// morph topology is incompatible, and [`CompileError::ZeroFpsDenominator`]
+    /// when `fps.den == 0`.
+    pub fn svg_path_at(
+        &self,
+        time: f64,
+        range: [u64; 2],
+        fps: Rational,
+    ) -> Result<Vec<rastr_ir::path::PathSubpathV2>, CompileError> {
+        let _ = range;
+        if fps.den == 0 {
+            return Err(CompileError::ZeroFpsDenominator {
+                value: format!("{}/{}", fps.num, fps.den),
+            });
+        }
+        let Self::SvgPath {
+            data,
+            morph_keyframes,
+            ..
+        } = self
+        else {
+            return Ok(Vec::new());
+        };
+        let err = |message: String| CompileError::InvalidShape {
+            id: "<svg_path>".to_string(),
+            message,
+        };
+        if !time.is_finite() {
+            return Err(err(format!("svg_path time must be finite, found {time}")));
+        }
+        let flatten = |source: &str| {
+            crate::path_morph::flatten_svg_path(source)
+                .map_err(|message| err(format!("invalid SVG path: {message}")))
+        };
+        if morph_keyframes.is_empty() {
+            return flatten(data);
+        }
+        let first = &morph_keyframes[0];
+        let last = &morph_keyframes[morph_keyframes.len() - 1];
+        if time <= first.frame as f64 {
+            return flatten(&first.data);
+        }
+        if time >= last.frame as f64 {
+            return flatten(&last.data);
+        }
+        for pair in morph_keyframes.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            if b.frame <= a.frame {
+                return Err(err(format!(
+                    "svg_path morph keyframes must have strictly increasing frames: {} then {}",
+                    a.frame, b.frame
+                )));
+            }
+            let a_frame = a.frame as f64;
+            let b_frame = b.frame as f64;
+            if time >= a_frame && time < b_frame {
+                let t = (time - a_frame) / (b_frame - a_frame);
+                return crate::path_morph::morph_svg_paths(&a.data, &b.data, t)
+                    .map_err(|message| err(format!("svg_path morph: {message}")));
+            }
+        }
+        flatten(&last.data)
     }
 
     /// Returns true when the shape can use the axis-aligned `BlitRect` fast
@@ -984,6 +1153,97 @@ fn validate_trim_channel(name: &str, channel: &AnimScalar) -> Result<(), String>
     }
 }
 
+fn parse_svg_path_data(
+    value: &serde_yaml_ng::Value,
+) -> Result<(String, Vec<SvgPathKeyframe>), String> {
+    if let Some(text) = value.as_str() {
+        if text.trim().is_empty() {
+            return Err("svg_path `data` must not be empty".to_string());
+        }
+        crate::path_morph::flatten_svg_path(text)
+            .map_err(|message| format!("invalid SVG path: {message}"))?;
+        return Ok((text.to_string(), Vec::new()));
+    }
+    let items = value.as_sequence().ok_or_else(|| {
+        "svg_path `data` must be a string or a list of {frame, data} keyframes".to_string()
+    })?;
+    if items.is_empty() {
+        return Err("svg_path `data` keyframe list must not be empty".to_string());
+    }
+    let mut keyframes: Vec<SvgPathKeyframe> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let keyframe_map = item.as_mapping().ok_or_else(|| {
+            format!("svg_path `data[{index}]` must be a mapping with `frame` and `data`")
+        })?;
+        reject_unknown_keys_in("svg_path keyframe", keyframe_map, &["frame", "data"])?;
+        let frame_value = keyframe_map
+            .get(serde_yaml_ng::Value::String("frame".to_string()))
+            .ok_or_else(|| format!("svg_path keyframe[{index}] requires `frame`"))?;
+        let frame = frame_value.as_u64().ok_or_else(|| {
+            format!("svg_path keyframe[{index}] `frame` must be a non-negative integer")
+        })?;
+        let data_text = keyframe_map
+            .get(serde_yaml_ng::Value::String("data".to_string()))
+            .ok_or_else(|| format!("svg_path keyframe[{index}] requires `data`"))?
+            .as_str()
+            .ok_or_else(|| format!("svg_path keyframe[{index}] `data` must be a string"))?;
+        if data_text.trim().is_empty() {
+            return Err(format!(
+                "svg_path keyframe[{index}] `data` must not be empty"
+            ));
+        }
+        if let Some(previous) = keyframes.last() {
+            if frame <= previous.frame {
+                return Err(format!(
+                    "svg_path morph keyframes must have strictly increasing frames: {} then {frame}",
+                    previous.frame
+                ));
+            }
+            crate::path_morph::morph_svg_paths(&previous.data, data_text, 0.0).map_err(
+                |message| {
+                    format!("svg_path morph topology mismatch at keyframe {index}: {message}")
+                },
+            )?;
+        } else {
+            crate::path_morph::flatten_svg_path(data_text)
+                .map_err(|message| format!("invalid SVG path keyframe {index}: {message}"))?;
+        }
+        keyframes.push(SvgPathKeyframe {
+            frame,
+            data: data_text.to_string(),
+        });
+    }
+    let data = keyframes
+        .first()
+        .map(|keyframe| keyframe.data.clone())
+        .unwrap_or_default();
+    Ok((data, keyframes))
+}
+
+fn parse_svg_path_join(value: &serde_yaml_ng::Value) -> Result<LineJoin, String> {
+    if value.is_null() {
+        return Ok(LineJoin::default());
+    }
+    let token = value.as_str().ok_or_else(|| {
+        "svg_path stroke `join` must be a string (miter, round, or bevel)".to_string()
+    })?;
+    LineJoin::parse_token(token).ok_or_else(|| {
+        format!("svg_path stroke `join` must be miter, round, or bevel; found `{token}`")
+    })
+}
+
+fn parse_svg_path_cap(value: &serde_yaml_ng::Value) -> Result<LineCap, String> {
+    if value.is_null() {
+        return Ok(LineCap::default());
+    }
+    let token = value.as_str().ok_or_else(|| {
+        "svg_path stroke `cap` must be a string (butt, round, or square)".to_string()
+    })?;
+    LineCap::parse_token(token).ok_or_else(|| {
+        format!("svg_path stroke `cap` must be butt, round, or square; found `{token}`")
+    })
+}
+
 fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
     reject_unknown_keys(
         map,
@@ -995,14 +1255,14 @@ fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, Strin
             "trim_start",
             "trim_end",
             "trim_offset",
+            "dash",
+            "dash_offset",
         ],
     )?;
-    let data = map
+    let data_value = map
         .get(serde_yaml_ng::Value::String("data".to_string()))
-        .ok_or_else(|| "svg_path shape requires `data`".to_string())?
-        .as_str()
-        .ok_or_else(|| "svg_path `data` must be a string".to_string())?
-        .to_string();
+        .ok_or_else(|| "svg_path shape requires `data`".to_string())?;
+    let (data, morph_keyframes) = parse_svg_path_data(data_value)?;
     let fill = match map.get(serde_yaml_ng::Value::String("fill".to_string())) {
         None | Some(serde_yaml_ng::Value::Null) => None,
         Some(value) => {
@@ -1012,13 +1272,15 @@ fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, Strin
             Some(parse_color("shape.svg_path.fill", text).map_err(|e| e.to_string())?)
         }
     };
+    let mut join = LineJoin::default();
+    let mut cap = LineCap::default();
     let stroke = match map.get(serde_yaml_ng::Value::String("stroke".to_string())) {
         None | Some(serde_yaml_ng::Value::Null) => None,
         Some(value) => {
             let stroke_map = value
                 .as_mapping()
                 .ok_or_else(|| "svg_path `stroke` must be a mapping".to_string())?;
-            reject_unknown_keys(stroke_map, &["color", "width"])?;
+            reject_unknown_keys(stroke_map, &["color", "width", "join", "cap"])?;
             let color_text = stroke_map
                 .get(serde_yaml_ng::Value::String("color".to_string()))
                 .and_then(serde_yaml_ng::Value::as_str)
@@ -1031,6 +1293,15 @@ fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, Strin
                     .as_f64()
                     .ok_or_else(|| "svg_path stroke `width` must be a number".to_string())?,
             };
+            if let Some(join_value) =
+                stroke_map.get(serde_yaml_ng::Value::String("join".to_string()))
+            {
+                join = parse_svg_path_join(join_value)?;
+            }
+            if let Some(cap_value) = stroke_map.get(serde_yaml_ng::Value::String("cap".to_string()))
+            {
+                cap = parse_svg_path_cap(cap_value)?;
+            }
             Some(SvgStroke { color, width })
         }
     };
@@ -1058,6 +1329,47 @@ fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, Strin
             )
         })?),
     };
+    let dash = match map.get(serde_yaml_ng::Value::String("dash".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => Vec::new(),
+        Some(value) => {
+            let items = value
+                .as_sequence()
+                .ok_or_else(|| "svg_path `dash` must be a list of positive numbers".to_string())?;
+            let mut entries = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let entry = item
+                    .as_f64()
+                    .ok_or_else(|| format!("svg_path `dash[{index}]` must be a number"))?;
+                if !entry.is_finite() || entry <= 0.0 {
+                    return Err(format!(
+                        "svg_path `dash[{index}]` must be finite and > 0, found {entry}"
+                    ));
+                }
+                entries.push(entry);
+            }
+            if entries.len() % 2 != 0 {
+                return Err(format!(
+                    "svg_path `dash` must have an even number of entries, found {}",
+                    entries.len()
+                ));
+            }
+            entries
+        }
+    };
+    let dash_offset = match map.get(serde_yaml_ng::Value::String("dash_offset".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 0.0,
+        Some(value) => {
+            let offset = value
+                .as_f64()
+                .ok_or_else(|| "svg_path `dash_offset` must be a number".to_string())?;
+            if !offset.is_finite() {
+                return Err(format!(
+                    "svg_path `dash_offset` must be finite, found {offset}"
+                ));
+            }
+            offset
+        }
+    };
     Ok(ShapeSpec::SvgPath {
         data,
         fill,
@@ -1065,6 +1377,11 @@ fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, Strin
         trim_start,
         trim_end,
         trim_offset,
+        join,
+        cap,
+        dash,
+        dash_offset,
+        morph_keyframes,
     })
 }
 
@@ -1375,13 +1692,21 @@ fn parse_points(value: &serde_yaml_ng::Value) -> Result<Vec<[f64; 2]>, String> {
 }
 
 fn reject_unknown_keys(map: &serde_yaml_ng::Mapping, allowed: &[&str]) -> Result<(), String> {
+    reject_unknown_keys_in("shape", map, allowed)
+}
+
+fn reject_unknown_keys_in(
+    context: &str,
+    map: &serde_yaml_ng::Mapping,
+    allowed: &[&str],
+) -> Result<(), String> {
     for key in map.keys() {
         let Some(name) = key.as_str() else {
-            return Err("shape keys must be strings".to_string());
+            return Err(format!("{context} keys must be strings"));
         };
         if !allowed.contains(&name) {
             return Err(format!(
-                "unknown shape field `{name}`; expected one of: {}",
+                "unknown {context} field `{name}`; expected one of: {}",
                 allowed.join(", ")
             ));
         }
@@ -2401,5 +2726,203 @@ mod tests {
         let mut again = Canvas::new(64, 64, Rgb([0, 0, 0]));
         again.blend_soft_sprite([32.5, 32.5], 20.0, Rgb([255, 128, 64]), 1.0);
         assert_eq!(canvas.pixels, again.pixels);
+    }
+
+    fn parse_shape_yaml(yaml: &str) -> Result<ShapeSpec, String> {
+        serde_yaml_ng::from_str::<ShapeSpec>(yaml).map_err(|error| error.to_string())
+    }
+
+    fn svg_shape(data: &str) -> ShapeSpec {
+        ShapeSpec::SvgPath {
+            data: data.to_string(),
+            fill: Some(Rgb([255, 255, 255])),
+            stroke: Some(SvgStroke {
+                color: Rgb([0, 0, 0]),
+                width: 1.0,
+            }),
+            trim_start: None,
+            trim_end: None,
+            trim_offset: None,
+            join: LineJoin::Miter,
+            cap: LineCap::Butt,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+            morph_keyframes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn svg_path_yaml_parses_join_cap_dash_and_stroke_styles() -> Result<(), String> {
+        let shape = parse_shape_yaml(
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nstroke:\n  color: \"#ffffff\"\n  width: 2\n  join: round\n  cap: square\ndash: [4, 2]\ndash_offset: 1.5\n",
+        )?;
+        shape.validate("line").map_err(|error| error.to_string())?;
+        match &shape {
+            ShapeSpec::SvgPath {
+                data,
+                join,
+                cap,
+                dash,
+                dash_offset,
+                morph_keyframes,
+                ..
+            } => {
+                assert_eq!(data, "M 0 0 L 10 0");
+                assert_eq!(*join, LineJoin::Round);
+                assert_eq!(*cap, LineCap::Square);
+                assert_eq!(dash, &vec![4.0, 2.0]);
+                assert_eq!(*dash_offset, 1.5);
+                assert!(morph_keyframes.is_empty());
+            }
+            other => return Err(format!("expected svg_path shape, got {other:?}")),
+        }
+
+        let keyframed = parse_shape_yaml(
+            "type: svg_path\ndata:\n  - {frame: 0, data: \"M 0 0 L 10 0\"}\n  - {frame: 10, data: \"M 0 0 L 20 0\"}\nfill: \"#ffffff\"\n",
+        )?;
+        keyframed
+            .validate("line")
+            .map_err(|error| error.to_string())?;
+        match &keyframed {
+            ShapeSpec::SvgPath {
+                data,
+                morph_keyframes,
+                join,
+                cap,
+                ..
+            } => {
+                assert_eq!(data, "M 0 0 L 10 0");
+                assert_eq!(morph_keyframes.len(), 2);
+                assert_eq!(morph_keyframes[0].frame, 0);
+                assert_eq!(morph_keyframes[1].frame, 10);
+                assert_eq!(morph_keyframes[1].data, "M 0 0 L 20 0");
+                assert_eq!(*join, LineJoin::Miter);
+                assert_eq!(*cap, LineCap::Butt);
+            }
+            other => return Err(format!("expected svg_path shape, got {other:?}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn svg_path_yaml_rejects_unknown_keys_and_bad_parameters() {
+        let invalid = [
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nfill: \"#ffffff\"\nglow: 2\n",
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nstroke:\n  color: \"#ffffff\"\n  glow: 1\n",
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nstroke:\n  color: \"#ffffff\"\n  join: pointy\n",
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nstroke:\n  color: \"#ffffff\"\n  cap: flat\n",
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nfill: \"#ffffff\"\ndash: [4, 2, 1]\n",
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nfill: \"#ffffff\"\ndash: [4, 0]\n",
+            "type: svg_path\ndata: \"M 0 0 L 10 0\"\nfill: \"#ffffff\"\ndash_offset: .inf\n",
+            "type: svg_path\ndata:\n  - {frame: 5, data: \"M 0 0 L 10 0\"}\n  - {frame: 5, data: \"M 0 0 L 20 0\"}\nfill: \"#ffffff\"\n",
+            "type: svg_path\ndata:\n  - {frame: -1, data: \"M 0 0 L 10 0\"}\nfill: \"#ffffff\"\n",
+            "type: svg_path\ndata:\n  - {frame: 0, data: \"M 0 0 L 10 0\"}\n  - {frame: 5, data: \"\"}\nfill: \"#ffffff\"\n",
+            "type: svg_path\ndata: []\nfill: \"#ffffff\"\n",
+            "type: svg_path\ndata:\n  - {frame: 0, data: \"M 0 0 L 10 0\", ease: linear}\nfill: \"#ffffff\"\n",
+            "type: svg_path\ndata:\n  - {frame: 0, data: \"M 0 0 L 10 0\"}\n  - {frame: 5, data: \"M 0 0 C 0 0 10 0 10 10\"}\nfill: \"#ffffff\"\n",
+            "type: svg_path\ndata: \"M 0\"\nfill: \"#ffffff\"\n",
+        ];
+        for yaml in invalid {
+            assert!(
+                parse_shape_yaml(yaml).is_err(),
+                "invalid svg_path must fail loudly: {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_path_at_morphs_keyframes_and_static_data_deterministically() -> Result<(), String> {
+        let morphing = parse_shape_yaml(
+            "type: svg_path\ndata:\n  - {frame: 0, data: \"M 0 0 L 10 0\"}\n  - {frame: 10, data: \"M 0 0 L 20 0\"}\nfill: \"#ffffff\"\n",
+        )?;
+        morphing
+            .validate("line")
+            .map_err(|error| error.to_string())?;
+        let fps = Rational { num: 30, den: 1 };
+        let at0 = morphing
+            .svg_path_at(0.0, [0, 11], fps)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(at0[0].points, vec![[0.0, 0.0], [10.0, 0.0]]);
+        let at5 = morphing
+            .svg_path_at(5.0, [0, 11], fps)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(at5[0].points, vec![[0.0, 0.0], [15.0, 0.0]]);
+        let at10 = morphing
+            .svg_path_at(10.0, [0, 11], fps)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(at10[0].points, vec![[0.0, 0.0], [20.0, 0.0]]);
+        let at20 = morphing
+            .svg_path_at(20.0, [0, 11], fps)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(at20[0].points, vec![[0.0, 0.0], [20.0, 0.0]]);
+        assert_eq!(
+            morphing
+                .svg_path_at(5.0, [0, 11], fps)
+                .map_err(|error| error.to_string())?,
+            at5
+        );
+
+        let static_shape = parse_shape_yaml(
+            "type: svg_path\ndata: \"M 0 0 L 8 8\"\nstroke: {color: \"#ffffff\", width: 1}\n",
+        )?;
+        let flat = static_shape
+            .svg_path_at(3.0, [0, 5], fps)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(flat[0].points, vec![[0.0, 0.0], [8.0, 8.0]]);
+        let rect = ShapeSpec::Rect { corner_radius: 0.0 };
+        assert!(
+            rect.svg_path_at(0.0, [0, 5], fps)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(matches!(
+            static_shape.svg_path_at(0.0, [0, 5], Rational { num: 30, den: 0 }),
+            Err(CompileError::ZeroFpsDenominator { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn svg_path_direct_validation_rejects_bad_dash_and_morph_invariants() {
+        let mut shape = svg_shape("M 0 0 L 10 0");
+        assert!(shape.validate("x").is_ok());
+        if let ShapeSpec::SvgPath { dash, .. } = &mut shape {
+            *dash = vec![3.0];
+        }
+        assert!(shape.validate("x").is_err());
+
+        let mut shape = svg_shape("M 0 0 L 10 0");
+        if let ShapeSpec::SvgPath {
+            morph_keyframes, ..
+        } = &mut shape
+        {
+            morph_keyframes.push(SvgPathKeyframe {
+                frame: 0,
+                data: "M 0 0 L 5 0".to_string(),
+            });
+        }
+        assert!(shape.validate("x").is_err());
+
+        let mut shape = svg_shape("M 0 0 L 10 0");
+        if let ShapeSpec::SvgPath {
+            morph_keyframes, ..
+        } = &mut shape
+        {
+            morph_keyframes.push(SvgPathKeyframe {
+                frame: 0,
+                data: "M 0 0 L 10 0".to_string(),
+            });
+        }
+        assert!(shape.validate("x").is_ok());
+        if let ShapeSpec::SvgPath {
+            morph_keyframes, ..
+        } = &mut shape
+        {
+            morph_keyframes.push(SvgPathKeyframe {
+                frame: 0,
+                data: "M 0 0 L 10 0".to_string(),
+            });
+        }
+        assert!(shape.validate("x").is_err());
     }
 }

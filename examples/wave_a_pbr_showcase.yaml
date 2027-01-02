@@ -1,0 +1,62 @@
+# Wave A Track 1 + Track 2 showcase:
+# animated skinned/morphed glTF PBR mesh + point/spot lights + mesh velocity
+# motion blur + opt-in ACEScg working space + tetrahedral 3D LUT + hue curves.
+canvas:
+  width: 320
+  height: 180
+  fps: 12/1
+  frames: 25
+  background: "#0b1018"
+working_space: acescg
+camera3d:
+  pos: [0.0, 0.2, 5.2]
+  target: [0.0, 0.0, 0.0]
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 48.0
+  near: 0.1
+  far: 100.0
+  tone_map: aces_filmic
+  exposure_ev: 0.2
+  shutter:
+    angle_deg: 180.0
+    phase_deg: -90.0
+    samples: 2
+    mode: velocity
+lights:
+  - type: point
+    pos: [2.4, 1.8, 3.0]
+    color: "#ff9a44"
+    intensity: 14.0
+    range: 14.0
+  - type: spot
+    pos: [-2.5, 2.2, 3.4]
+    target: [0.0, 0.0, 0.0]
+    color: "#5a9cff"
+    intensity: 18.0
+    range: 16.0
+    inner_angle_deg: 18.0
+    outer_angle_deg: 40.0
+  - type: ambient
+    color: "#405060"
+    intensity: 0.2
+post_effects:
+  - type: lut3d
+    path: luts/teal_orange.cube
+    strength: 0.55
+    interpolation: tetrahedral
+  - type: curves
+    hue_vs_sat: [[0.0, 0.85], [0.33, 1.15], [0.66, 1.0], [1.0, 0.85]]
+    hue_vs_hue: [[0.0, 0.03], [0.5, -0.02], [1.0, 0.03]]
+elements:
+  - id: rig
+    range: [0, 25]
+    shape:
+      type: model3d
+      path: assets/wave_a_rig.gltf
+    transform3d:
+      pos: [-3.2, -1.2, 0.0]
+      scale: [1.2, 1.2, 1.2]
+      rot_y:
+        from: -15.0
+        to: 25.0
+        curve: linear

@@ -10,13 +10,16 @@
 //! golden executor or the optional `wgpu` backend.
 
 use rastr_ir::FrameHeader;
+use rastr_ir::color::WorkingSpace;
+use rastr_ir::path::{DrawPathV2, PathSubpathV2, PathV2};
 use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::shader::{ShaderStageV2, ShaderV2};
 use rastr_ir::v2::{
     AmbientLightV2, BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2,
     DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawCustom3DV2, DrawMesh3DV2, DrawQuad3DV2,
-    EnvironmentRefV2, EnvironmentV2, LightingV2, Lut3DV2, MaskMode as MaskModeV2, MatteMode,
-    MeshV2, OpV2, PbrMaterialV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
+    EnvironmentRefV2, EnvironmentV2, HueCurveLutV2, LightingV2, Lut3DV2, MAX_POINT_LIGHTS_V2,
+    MAX_SPOT_LIGHTS_V2, MaskMode as MaskModeV2, MatteMode, MeshV2, OpV2, PbrMaterialV2,
+    PixelFormat, PointLightV2, PostOpV2, ProgramV2, ResourcePoolV2, SpotLightV2, TextureV2,
     ToneMapMode,
 };
 use sha2::{Digest, Sha256};
@@ -64,6 +67,8 @@ pub struct V2SceneCompiler {
     tex_by_hash: BTreeMap<[u8; 32], u32>,
     lut3d_by_hash: BTreeMap<[u8; 32], u32>,
     curve_by_hash: BTreeMap<[u8; 32], u32>,
+    hue_curve_by_hash: BTreeMap<[u8; 32], u32>,
+    path_by_hash: BTreeMap<[u8; 32], u32>,
     mesh_by_hash: BTreeMap<[u8; 32], u32>,
     shader_by_hash: BTreeMap<[u8; 32], u32>,
     environment_by_hash: BTreeMap<[u8; 32], u32>,
@@ -87,6 +92,8 @@ impl V2SceneCompiler {
             tex_by_hash: BTreeMap::new(),
             lut3d_by_hash: BTreeMap::new(),
             curve_by_hash: BTreeMap::new(),
+            hue_curve_by_hash: BTreeMap::new(),
+            path_by_hash: BTreeMap::new(),
             mesh_by_hash: BTreeMap::new(),
             shader_by_hash: BTreeMap::new(),
             environment_by_hash: BTreeMap::new(),
@@ -145,7 +152,9 @@ impl V2SceneCompiler {
             .expanded
             .iter()
             .any(|element| matches!(element.shape, ShapeSpec::CustomShader3d { .. }));
-        let needs_linear_path = has_linear_grade || has_custom3d;
+        let needs_linear_path = has_linear_grade
+            || has_custom3d
+            || self.scene.working_space != WorkingSpace::LinearRec709;
         let camera_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
         let uses_physical = camera_physical || (camera.is_some() && needs_linear_path);
         for element in &self.expanded {
@@ -227,6 +236,11 @@ impl V2SceneCompiler {
             let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
                 continue;
             };
+            if matches!(meta.shape, ShapeSpec::SvgPath { .. })
+                && svg_draw_path_eligible(meta, &self.scene, resolved, world)
+            {
+                continue;
+            }
             let key = source_cache_key(
                 &self.scene,
                 &self.expanded,
@@ -289,7 +303,7 @@ impl V2SceneCompiler {
             .collect();
         let mut linear_grade_ops = Vec::with_capacity(linear_effects.len());
         for effect in &linear_effects {
-            linear_grade_ops.push(OpV2::PostOp(self.map_global_post_effect(effect)?));
+            linear_grade_ops.extend(self.map_global_post_effect(effect)?);
         }
 
         // Intern PBR meshes and material textures for Model3d elements
@@ -297,6 +311,7 @@ impl V2SceneCompiler {
         // pass.
         let mut mesh_ids: Vec<Option<u32>> = vec![None; self.expanded.len()];
         let mut mesh_materials: Vec<Option<PbrMaterialV2>> = vec![None; self.expanded.len()];
+        let mut mesh_centroids: Vec<Option<[f64; 3]>> = vec![None; self.expanded.len()];
         let model_assets: Vec<(usize, String, String, Option<crate::scene3d::Material3d>)> = self
             .expanded
             .iter()
@@ -309,10 +324,11 @@ impl V2SceneCompiler {
             })
             .collect();
         for (index, id, path, material) in model_assets {
-            let mesh_id = self.intern_mesh3d(&id, &path)?;
+            let (mesh_id, centroid) = self.intern_mesh3d(&id, &path, frame)?;
             let prepared = self.prepare_mesh_material(&id, &path, material.as_ref())?;
             mesh_ids[index] = Some(mesh_id);
             mesh_materials[index] = Some(prepared);
+            mesh_centroids[index] = Some(centroid);
         }
 
         // Resolve and intern user WGSL shaders referenced by global post
@@ -480,17 +496,84 @@ impl V2SceneCompiler {
                     let Some(world_s) = worlds.get(resolved.id.as_str()).copied() else {
                         continue;
                     };
+                    if matches!(meta.shape, ShapeSpec::SvgPath { .. })
+                        && svg_draw_path_eligible(meta, &self.scene, resolved, world_s)
+                    {
+                        if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
+                            let mut path_ops = emit_svg_path_draw_ops(
+                                meta,
+                                resolved,
+                                world_s,
+                                sample_time,
+                                self.scene.width,
+                                self.scene.height,
+                                &mut self.pool,
+                                &mut self.path_by_hash,
+                            )?;
+                            ops.append(&mut path_ops);
+                        }
+                        continue;
+                    }
                     if let ShapeSpec::Model3d { .. } = &meta.shape {
                         if let (Some(mesh_id), Some(material)) = (
                             mesh_ids.get(element_index).copied().flatten(),
                             mesh_materials.get(element_index).and_then(Option::as_ref),
                         ) {
+                            let mesh_velocity = if emit_velocity {
+                                if let (Some(w_prev), Some(w_next), Some(c_prev), Some(c_next)) = (
+                                    worlds_prev.as_ref(),
+                                    worlds_next.as_ref(),
+                                    camera_prev.as_ref(),
+                                    camera_next.as_ref(),
+                                ) {
+                                    if let (Some(wp), Some(wn)) = (
+                                        w_prev.get(resolved.id.as_str()).copied(),
+                                        w_next.get(resolved.id.as_str()).copied(),
+                                    ) {
+                                        let local_center = mesh_centroids
+                                            .get(element_index)
+                                            .copied()
+                                            .flatten()
+                                            .unwrap_or([0.0, 0.0, 0.0]);
+                                        let world_prev = wp.transform_point(local_center);
+                                        let world_next = wn.transform_point(local_center);
+                                        let p0 = project_world_to_screen(
+                                            c_prev,
+                                            world_prev,
+                                            self.scene.width,
+                                            self.scene.height,
+                                            &resolved.id,
+                                        )?;
+                                        let p1 = project_world_to_screen(
+                                            c_next,
+                                            world_next,
+                                            self.scene.width,
+                                            self.scene.height,
+                                            &resolved.id,
+                                        )?;
+                                        match (p0, p1) {
+                                            (Some(a), Some(b)) => Some([b[0] - a[0], b[1] - a[1]]),
+                                            _ => Some([0.0, 0.0]),
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if mesh_velocity.is_some_and(|v| v[0] != 0.0 || v[1] != 0.0) {
+                                any_velocity = true;
+                            }
                             ops.push(OpV2::DrawMesh3D(build_mesh_draw(
                                 mesh_id,
                                 world_s,
                                 material,
                                 resolved.local.opacity,
                                 meta.depth_test,
+                                mesh_velocity,
                             )?));
                         }
                         continue;
@@ -657,8 +740,18 @@ impl V2SceneCompiler {
                     octaves: bloom.octaves,
                 }));
             }
+            if self.scene.working_space != WorkingSpace::LinearRec709 {
+                ops.push(OpV2::SetWorkingSpace {
+                    space: self.scene.working_space,
+                });
+            }
             ops.extend(linear_grade_ops.iter().cloned());
             ops.extend(camera_shader_ops.iter().cloned());
+            if self.scene.working_space != WorkingSpace::LinearRec709 {
+                ops.push(OpV2::SetWorkingSpace {
+                    space: WorkingSpace::LinearRec709,
+                });
+            }
             ops.push(OpV2::PostOp(PostOpV2::ToneMap {
                 mode: map_tone_map(camera_optics.tone_map),
             }));
@@ -680,6 +773,24 @@ impl V2SceneCompiler {
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
                     continue;
                 };
+                if matches!(meta.shape, ShapeSpec::SvgPath { .. })
+                    && svg_draw_path_eligible(meta, &self.scene, resolved, world)
+                {
+                    if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
+                        let mut path_ops = emit_svg_path_draw_ops(
+                            meta,
+                            resolved,
+                            world,
+                            frame_time,
+                            self.scene.width,
+                            self.scene.height,
+                            &mut self.pool,
+                            &mut self.path_by_hash,
+                        )?;
+                        ops.append(&mut path_ops);
+                    }
+                    continue;
+                }
                 if let ShapeSpec::Model3d { .. } = &meta.shape {
                     if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
                         if let (Some(mesh_id), Some(material)) = (
@@ -692,6 +803,7 @@ impl V2SceneCompiler {
                                 material,
                                 resolved.local.opacity,
                                 meta.depth_test,
+                                None,
                             )?));
                         }
                     }
@@ -731,8 +843,18 @@ impl V2SceneCompiler {
                 }
             }
             ops.push(OpV2::EndShutterSample);
+            if self.scene.working_space != WorkingSpace::LinearRec709 {
+                ops.push(OpV2::SetWorkingSpace {
+                    space: self.scene.working_space,
+                });
+            }
             ops.extend(linear_grade_ops.iter().cloned());
             ops.extend(camera_shader_ops.iter().cloned());
+            if self.scene.working_space != WorkingSpace::LinearRec709 {
+                ops.push(OpV2::SetWorkingSpace {
+                    space: WorkingSpace::LinearRec709,
+                });
+            }
             ops.push(OpV2::PostOp(PostOpV2::ToneMap {
                 mode: ToneMapMode::None,
             }));
@@ -753,6 +875,24 @@ impl V2SceneCompiler {
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
                     continue;
                 };
+                if matches!(meta.shape, ShapeSpec::SvgPath { .. })
+                    && svg_draw_path_eligible(meta, &self.scene, resolved, world)
+                {
+                    if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
+                        let mut path_ops = emit_svg_path_draw_ops(
+                            meta,
+                            resolved,
+                            world,
+                            frame_time,
+                            self.scene.width,
+                            self.scene.height,
+                            &mut self.pool,
+                            &mut self.path_by_hash,
+                        )?;
+                        ops.append(&mut path_ops);
+                    }
+                    continue;
+                }
                 if let ShapeSpec::Model3d { .. } = &meta.shape {
                     if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
                         if let (Some(mesh_id), Some(material)) = (
@@ -765,6 +905,7 @@ impl V2SceneCompiler {
                                 material,
                                 resolved.local.opacity,
                                 meta.depth_test,
+                                None,
                             )?));
                         }
                     }
@@ -811,8 +952,31 @@ impl V2SceneCompiler {
         Ok(program)
     }
 
-    fn intern_mesh3d(&mut self, id: &str, path: &str) -> Result<u32, CompileError> {
-        let object = crate::scene3d::load_mesh(&mut self.assets, id, path)?;
+    fn intern_mesh3d(
+        &mut self,
+        id: &str,
+        path: &str,
+        frame: u64,
+    ) -> Result<(u32, [f64; 3]), CompileError> {
+        let object = if crate::assets::is_gltf_path(path) {
+            crate::assets::evaluate_gltf_mesh(&mut self.assets, id, path, frame, self.scene.fps)?
+        } else {
+            crate::scene3d::load_mesh(&mut self.assets, id, path)?
+        };
+        let mut centroid = [0.0_f64; 3];
+        let mut vertex_total = 0_usize;
+        for triangle in &object.triangles {
+            for position in triangle.positions {
+                centroid[0] += position[0];
+                centroid[1] += position[1];
+                centroid[2] += position[2];
+                vertex_total += 1;
+            }
+        }
+        if vertex_total > 0 {
+            let inv = 1.0 / vertex_total as f64;
+            centroid = [centroid[0] * inv, centroid[1] * inv, centroid[2] * inv];
+        }
         let mut vertices = Vec::with_capacity(object.triangles.len() * 3);
         let mut normals = Vec::with_capacity(object.triangles.len() * 3);
         let mut texcoords = if object.has_texcoords {
@@ -848,7 +1012,7 @@ impl V2SceneCompiler {
             message: format!("failed to build IR v0.2 mesh `{path}`: {error}"),
         })?;
         if let Some(existing) = self.mesh_by_hash.get(&candidate.sha256) {
-            return Ok(*existing);
+            return Ok((*existing, centroid));
         }
         let pool_id =
             u32::try_from(self.pool.meshes.len()).map_err(|_| CompileError::InvalidShape {
@@ -865,7 +1029,7 @@ impl V2SceneCompiler {
         let hash = mesh.sha256;
         self.pool.meshes.push(mesh);
         self.mesh_by_hash.insert(hash, pool_id);
-        Ok(pool_id)
+        Ok((pool_id, centroid))
     }
 
     fn intern_texture_pixels(
@@ -1326,20 +1490,82 @@ impl V2SceneCompiler {
         Ok(id)
     }
 
-    fn map_global_post_effect(&mut self, effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
+    fn intern_hue_curve_lut(
+        &mut self,
+        hue_vs_sat: &[[f64; 2]],
+        hue_vs_hue: &[[f64; 2]],
+    ) -> Result<u32, CompileError> {
+        let size = rastr_ir::lut::CURVE_LUT_SIZE;
+        let identity_sat = vec![1.0_f64; size as usize];
+        let identity_hue = vec![0.0_f64; size as usize];
+        let sat_table = if hue_vs_sat.is_empty() {
+            identity_sat
+        } else {
+            rastr_ir::bake_hue_vs_sat(hue_vs_sat, size).map_err(|error| {
+                CompileError::InvalidEffect {
+                    id: "<post_effects>".to_string(),
+                    message: format!("failed to bake hue_vs_sat curve: {}", error.message),
+                }
+            })?
+        };
+        let hue_table = if hue_vs_hue.is_empty() {
+            identity_hue
+        } else {
+            rastr_ir::bake_hue_vs_hue(hue_vs_hue, size).map_err(|error| {
+                CompileError::InvalidEffect {
+                    id: "<post_effects>".to_string(),
+                    message: format!("failed to bake hue_vs_hue curve: {}", error.message),
+                }
+            })?
+        };
+        let values: Vec<[f64; 2]> = sat_table
+            .iter()
+            .zip(hue_table.iter())
+            .map(|(sat, hue)| [*sat, *hue])
+            .collect();
+        let candidate = HueCurveLutV2::new(0, size, values.clone()).map_err(|error| {
+            CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: format!("failed to intern hue curve LUT resource: {error}"),
+            }
+        })?;
+        if let Some(existing) = self.hue_curve_by_hash.get(&candidate.sha256) {
+            return Ok(*existing);
+        }
+        let id =
+            u32::try_from(self.pool.hue_curves.len()).map_err(|_| CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: "IR v0.2 hue curve LUT pool exceeds u32 capacity".to_string(),
+            })?;
+        let curve =
+            HueCurveLutV2::new(id, size, values).map_err(|error| CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: format!("failed to build hue curve LUT resource: {error}"),
+            })?;
+        let hash = curve.sha256;
+        self.pool.hue_curves.push(curve);
+        self.hue_curve_by_hash.insert(hash, id);
+        Ok(id)
+    }
+
+    fn map_global_post_effect(&mut self, effect: &EffectSpec) -> Result<Vec<OpV2>, CompileError> {
         match effect {
             EffectSpec::PrimaryGrade {
                 lift,
                 gamma,
                 gain,
                 offset,
-            } => Ok(PostOpV2::ColorGrade {
+            } => Ok(vec![OpV2::PostOp(PostOpV2::ColorGrade {
                 lift: *lift,
                 gamma: *gamma,
                 gain: *gain,
                 offset: *offset,
-            }),
-            EffectSpec::Lut3D { path, strength } => {
+            })]),
+            EffectSpec::Lut3D {
+                path,
+                strength,
+                interpolation,
+            } => {
                 let full_path = self.scene.base_dir.join(path);
                 let text = std::fs::read_to_string(&full_path).map_err(|error| {
                     CompileError::InvalidEffect {
@@ -1360,23 +1586,37 @@ impl V2SceneCompiler {
                         ),
                     })?;
                 let lut_id = self.intern_lut3d(&cube)?;
-                Ok(PostOpV2::Lut3D {
+                Ok(vec![OpV2::PostOp(PostOpV2::Lut3D {
                     lut_id,
                     strength: *strength,
-                })
+                    interpolation: *interpolation,
+                })])
             }
-            EffectSpec::Curves { rgb, luma } => {
-                let lut_id = self.intern_curve_lut(rgb, luma)?;
-                Ok(PostOpV2::Curves {
-                    lut_id,
-                    luma: !luma.is_empty(),
-                })
+            EffectSpec::Curves {
+                rgb,
+                luma,
+                hue_vs_sat,
+                hue_vs_hue,
+            } => {
+                let mut ops = Vec::new();
+                if !rgb.is_empty() || !luma.is_empty() {
+                    let lut_id = self.intern_curve_lut(rgb, luma)?;
+                    ops.push(OpV2::PostOp(PostOpV2::Curves {
+                        lut_id,
+                        luma: !luma.is_empty(),
+                    }));
+                }
+                if !hue_vs_sat.is_empty() || !hue_vs_hue.is_empty() {
+                    let lut_id = self.intern_hue_curve_lut(hue_vs_sat, hue_vs_hue)?;
+                    ops.push(OpV2::PostOp(PostOpV2::HueCurves { lut_id }));
+                }
+                Ok(ops)
             }
             EffectSpec::CustomShader { .. } => Err(CompileError::InvalidEffect {
                 id: "<post_effects>".to_string(),
                 message: "custom_shader post effect is emitted via the GPU linear-HDR shader stage before ToneMap".to_string(),
             }),
-            other => map_post_effect(other),
+            other => Ok(vec![OpV2::PostOp(map_post_effect(other)?)]),
         }
     }
 
@@ -1513,12 +1753,161 @@ impl V2SceneCompiler {
     }
 }
 
+fn svg_draw_path_eligible(
+    meta: &ExpandedElement,
+    scene: &NormalizedScene,
+    resolved: &ResolvedElement,
+    world: Mat4,
+) -> bool {
+    if !matches!(meta.shape, ShapeSpec::SvgPath { .. }) {
+        return false;
+    }
+    if meta.is_3d
+        || meta.parent.is_some()
+        || meta.mask.is_some()
+        || meta.blend != BlendMode::Normal
+        || !effects_are_noop(&meta.effects)
+        || meta.simulation.is_some()
+        || scene.camera3d.is_some()
+    {
+        return false;
+    }
+    let _ = resolved;
+    // Require a pure 2D xy affine matrix (no z shear / z offset).
+    (world.m[2][0]).abs() <= 1e-9
+        && (world.m[2][1]).abs() <= 1e-9
+        && (world.m[2][2] - 1.0).abs() <= 1e-9
+        && world.m[2][3].abs() <= 1e-9
+        && (world.m[3][0]).abs() <= 1e-9
+        && (world.m[3][1]).abs() <= 1e-9
+        && (world.m[3][2]).abs() <= 1e-9
+        && (world.m[3][3] - 1.0).abs() <= 1e-9
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_svg_path_draw_ops(
+    meta: &ExpandedElement,
+    resolved: &ResolvedElement,
+    world: Mat4,
+    time: f64,
+    canvas_width: u32,
+    canvas_height: u32,
+    pool: &mut ResourcePoolV2,
+    path_by_hash: &mut BTreeMap<[u8; 32], u32>,
+) -> Result<Vec<OpV2>, CompileError> {
+    let ShapeSpec::SvgPath {
+        fill,
+        stroke,
+        join,
+        cap,
+        dash,
+        dash_offset,
+        ..
+    } = &meta.shape
+    else {
+        return Ok(Vec::new());
+    };
+    let local_time = meta.time_remap.local_time_f64(time);
+    let flattened = meta
+        .shape
+        .svg_path_at(local_time, meta.local_range, meta.fps)?;
+    if flattened.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fitted = crate::assets::fit_path_subpaths(&flattened, resolved.dim);
+    if fitted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let half_w = f64::from(canvas_width) * 0.5;
+    let half_h = f64::from(canvas_height) * 0.5;
+    let mut screen_subpaths: Vec<PathSubpathV2> = Vec::with_capacity(fitted.len());
+    for sub in &fitted {
+        let mut points = Vec::with_capacity(sub.points.len());
+        for point in &sub.points {
+            let wp = world.transform_point([point[0], point[1], 0.0]);
+            points.push([wp[0] + half_w, half_h - wp[1]]);
+        }
+        screen_subpaths.push(PathSubpathV2 {
+            points,
+            closed: sub.closed,
+        });
+    }
+    let candidate =
+        PathV2::new(0, screen_subpaths.clone()).map_err(|error| CompileError::InvalidShape {
+            id: resolved.id.clone(),
+            message: format!("invalid svg_path geometry: {}", error.message),
+        })?;
+    let path_id = if let Some(existing) = path_by_hash.get(&candidate.sha256) {
+        *existing
+    } else {
+        let slot = u32::try_from(pool.paths.len()).map_err(|_| CompileError::InvalidShape {
+            id: resolved.id.clone(),
+            message: "IR v0.2 path pool exceeds u32 capacity".to_string(),
+        })?;
+        let path =
+            PathV2::new(slot, screen_subpaths).map_err(|error| CompileError::InvalidShape {
+                id: resolved.id.clone(),
+                message: format!("invalid svg_path geometry: {}", error.message),
+            })?;
+        let hash = path.sha256;
+        pool.paths.push(path);
+        path_by_hash.insert(hash, slot);
+        slot
+    };
+    let trim = meta
+        .shape
+        .svg_trim_at(local_time, meta.local_range, meta.fps)?;
+    let span = (trim.end - trim.start).clamp(0.0, 1.0);
+    if span <= 1.0e-12 {
+        return Ok(Vec::new());
+    }
+    let opacity = (resolved.local.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if opacity == 0 {
+        return Ok(Vec::new());
+    }
+    let det = world.m[0][0] * world.m[1][1] - world.m[0][1] * world.m[1][0];
+    let scale = det.abs().sqrt();
+    let stroke_width = stroke.map(|s| s.width * scale).unwrap_or(0.0);
+    let scaled_dash: Vec<f64> = dash.iter().map(|value| value * scale).collect();
+    let scaled_dash_offset = dash_offset * scale;
+    let base = (trim.start + trim.offset).rem_euclid(1.0);
+    let top = base + span;
+    let windows: Vec<[f64; 2]> = if top <= 1.0 {
+        vec![[base, top]]
+    } else {
+        vec![[base, 1.0], [0.0, top - 1.0]]
+    };
+    let fill_rgba = fill.map(|rgb| [rgb.0[0], rgb.0[1], rgb.0[2], 255]);
+    let stroke_rgba = stroke.map(|s| [s.color.0[0], s.color.0[1], s.color.0[2], 255]);
+    let mut ops = Vec::with_capacity(windows.len());
+    for window in windows {
+        if window[1] <= window[0] + 1.0e-15 {
+            continue;
+        }
+        ops.push(OpV2::DrawPath(DrawPathV2 {
+            path: path_id,
+            fill: fill_rgba,
+            stroke: stroke_rgba,
+            stroke_width,
+            join: *join,
+            cap: *cap,
+            dash: scaled_dash.clone(),
+            dash_offset: scaled_dash_offset,
+            trim_start: window[0],
+            trim_end: window[1],
+            opacity,
+        }));
+    }
+    Ok(ops)
+}
+
 fn build_mesh_draw(
     mesh_id: u32,
     world: Mat4,
     material: &PbrMaterialV2,
     opacity: f64,
     depth_test: bool,
+    velocity: Option<[f64; 2]>,
 ) -> Result<DrawMesh3DV2, CompileError> {
     Ok(DrawMesh3DV2 {
         mesh: mesh_id,
@@ -1526,6 +1915,7 @@ fn build_mesh_draw(
         material: material.clone(),
         opacity: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
         depth_test,
+        velocity,
     })
 }
 
@@ -1548,6 +1938,8 @@ fn emit_lighting(
     let mut ambient_intensity = 0.0_f64;
     let mut has_ambient = false;
     let mut shadow_map_size = DEFAULT_SHADOW_MAP_SIZE;
+    let mut point_lights: Vec<PointLightV2> = Vec::new();
+    let mut spot_lights: Vec<SpotLightV2> = Vec::new();
     for light in &scene.lights {
         match light {
             NormalizedLight::Directional {
@@ -1580,10 +1972,44 @@ fn emit_lighting(
                 }
                 ambient_intensity = 1.0;
             }
-            NormalizedLight::Point { .. } => {
-                return Err(CompileError::InvalidGeometry {
-                    id: "<lights>".to_string(),
-                    message: "IR v0.2 PBR supports directional, ambient, and environment lights only; point light is unsupported".to_string(),
+            NormalizedLight::Point {
+                pos,
+                color,
+                intensity,
+                range,
+            } => {
+                if point_lights.len() >= MAX_POINT_LIGHTS_V2 {
+                    return Err(CompileError::InvalidGeometry {
+                        id: "<lights>".to_string(),
+                        message: format!(
+                            "IR v0.2 PBR supports at most {MAX_POINT_LIGHTS_V2} point lights"
+                        ),
+                    });
+                }
+                point_lights.push(PointLightV2 {
+                    pos: *pos,
+                    color: srgb_rgb_to_linear(*color),
+                    intensity: *intensity,
+                    range: *range,
+                });
+            }
+            NormalizedLight::Spot(spot) => {
+                if spot_lights.len() >= MAX_SPOT_LIGHTS_V2 {
+                    return Err(CompileError::InvalidGeometry {
+                        id: "<lights>".to_string(),
+                        message: format!(
+                            "IR v0.2 PBR supports at most {MAX_SPOT_LIGHTS_V2} spot lights"
+                        ),
+                    });
+                }
+                spot_lights.push(SpotLightV2 {
+                    pos: spot.pos,
+                    target: spot.target,
+                    color: srgb_rgb_to_linear(spot.color),
+                    intensity: spot.intensity,
+                    range: spot.range,
+                    inner_angle_deg: spot.inner_angle_deg,
+                    outer_angle_deg: spot.outer_angle_deg,
                 });
             }
             NormalizedLight::Environment(_) => {
@@ -1595,10 +2021,15 @@ fn emit_lighting(
             }
         }
     }
-    if directional.is_none() && !has_ambient && environment.is_none() {
+    if directional.is_none()
+        && !has_ambient
+        && environment.is_none()
+        && point_lights.is_empty()
+        && spot_lights.is_empty()
+    {
         return Err(CompileError::InvalidGeometry {
             id: "<lights>".to_string(),
-            message: "IR v0.2 PBR mesh elements require at least one directional, ambient, or environment light"
+            message: "IR v0.2 PBR mesh elements require at least one directional, point, spot, ambient, or environment light"
                 .to_string(),
         });
     }
@@ -1610,10 +2041,11 @@ fn emit_lighting(
         },
         environment: environment.map(|(map, intensity)| EnvironmentRefV2 { map, intensity }),
         shadow_map_size,
+        point_lights,
+        spot_lights,
     }));
     Ok(())
 }
-
 #[allow(clippy::too_many_arguments)]
 fn source_max_dim_for_shape(shape: &ShapeSpec) -> usize {
     match shape {
@@ -2400,6 +2832,19 @@ fn map_post_effect(effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
                 strength: *strength,
             })
         }
+        EffectSpec::HslQualifier {
+            qualifier,
+            matte_mode,
+        } => Ok(PostOpV2::HslQualifier {
+            hue_center_deg: qualifier.hue_center_deg,
+            hue_range_deg: qualifier.hue_range_deg,
+            sat_min: qualifier.sat_min,
+            sat_max: qualifier.sat_max,
+            luma_min: qualifier.luma_min,
+            luma_max: qualifier.luma_max,
+            softness: qualifier.softness,
+            matte_mode: *matte_mode,
+        }),
         EffectSpec::PrimaryGrade { .. }
         | EffectSpec::Lut3D { .. }
         | EffectSpec::Curves { .. } => Err(CompileError::InvalidEffect {
@@ -2529,11 +2974,21 @@ fn shape_fingerprint(
             format!("video|{path:?}|{start_frame}|{speed:?}|{loop_clip}|{frame_index}")
         }
         ShapeSpec::SvgPath {
-            data, fill, stroke, ..
+            data,
+            fill,
+            stroke,
+            join,
+            cap,
+            dash,
+            dash_offset,
+            morph_keyframes,
+            ..
         } => {
             let trim = shape.svg_trim_at(local_time, meta.local_range, meta.fps)?;
+            let evaluated = shape.svg_path_at(local_time, meta.local_range, meta.fps)?;
             format!(
-                "svg|{data:?}|{fill:?}|{stroke:?}|{:?}|{:?}|{:?}",
+                "svg|{data:?}|{fill:?}|{stroke:?}|{join:?}|{cap:?}|{dash:?}|{:?}|{morph_keyframes:?}|{evaluated:?}|{:?}|{:?}|{:?}",
+                dash_offset.to_bits(),
                 trim.start.to_bits(),
                 trim.end.to_bits(),
                 trim.offset.to_bits()

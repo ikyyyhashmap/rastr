@@ -6,7 +6,9 @@
 //! fixed-iteration IEEE-754 helpers so results are deterministic across
 //! machines.
 
-use crate::v2::{CurveLutV2, Lut3DV2, PostOpV2, ToneMapMode};
+use crate::color::{HslQualifier, hsl_qualifier_key};
+use crate::lut::{LutInterpolation, sample_curve_table};
+use crate::v2::{CurveLutV2, HueCurveLutV2, Lut3DV2, PostOpV2, ToneMapMode};
 
 const PI: f64 = std::f64::consts::PI;
 const HALF_PI: f64 = PI / 2.0;
@@ -948,11 +950,55 @@ pub fn apply_display_post_op(
         | PostOpV2::ColorGrade { .. }
         | PostOpV2::Lut3D { .. }
         | PostOpV2::Curves { .. }
+        | PostOpV2::HueCurves { .. }
         | PostOpV2::CustomShader { .. } => {
             return Err(format!(
                 "post operation `{}` requires the linear-HDR accumulation buffer",
                 display_post_name(post)
             ));
+        }
+        PostOpV2::HslQualifier {
+            hue_center_deg,
+            hue_range_deg,
+            sat_min,
+            sat_max,
+            luma_min,
+            luma_max,
+            softness,
+            matte_mode,
+        } => {
+            let qualifier = HslQualifier {
+                hue_center_deg: *hue_center_deg,
+                hue_range_deg: *hue_range_deg,
+                sat_min: *sat_min,
+                sat_max: *sat_max,
+                luma_min: *luma_min,
+                luma_max: *luma_max,
+                softness: *softness,
+            };
+            qualifier.validate()?;
+            for pixel in pixels.iter_mut() {
+                let alpha = pixel[3].clamp(0.0, 1.0);
+                if alpha <= 1.0e-12 {
+                    pixel[0] = 0.0;
+                    pixel[1] = 0.0;
+                    pixel[2] = 0.0;
+                    pixel[3] = 0.0;
+                    continue;
+                }
+                let straight = [
+                    (pixel[0] / alpha).clamp(0.0, 1.0),
+                    (pixel[1] / alpha).clamp(0.0, 1.0),
+                    (pixel[2] / alpha).clamp(0.0, 1.0),
+                ];
+                let key = hsl_qualifier_key(straight, &qualifier);
+                let luma = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+                let matte = crate::color::apply_qualifier_matte(*matte_mode, key, luma, alpha);
+                pixel[0] = (straight[0] * matte).clamp(0.0, 1.0);
+                pixel[1] = (straight[1] * matte).clamp(0.0, 1.0);
+                pixel[2] = (straight[2] * matte).clamp(0.0, 1.0);
+                pixel[3] = matte.clamp(0.0, 1.0);
+            }
         }
     }
     Ok(())
@@ -975,6 +1021,8 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::ColorGrade { .. } => "color_grade",
         PostOpV2::Lut3D { .. } => "lut3d",
         PostOpV2::Curves { .. } => "curves",
+        PostOpV2::HueCurves { .. } => "hue_curves",
+        PostOpV2::HslQualifier { .. } => "hsl_qualifier",
         PostOpV2::FilmGrain { .. } => "film_grain",
         PostOpV2::ChromaticAberration { .. } => "chromatic_aberration",
         PostOpV2::CustomShader { .. } => "custom_shader",
@@ -1783,14 +1831,72 @@ pub fn apply_color_grade_hdr(
 /// Applies a linear-light 3D LUT with deterministic trilinear interpolation
 /// and a linear mix strength to every RGB pixel of a linear-HDR buffer.
 pub fn apply_lut3d_hdr(buffer: &mut HdrBuffer, lut: &Lut3DV2, strength: f64) -> Result<(), String> {
+    apply_lut3d_hdr_with_interpolation(buffer, lut, strength, LutInterpolation::Trilinear)
+}
+
+/// Applies a linear-light 3D LUT with an explicit interpolation kernel.
+pub fn apply_lut3d_hdr_with_interpolation(
+    buffer: &mut HdrBuffer,
+    lut: &Lut3DV2,
+    strength: f64,
+    interpolation: LutInterpolation,
+) -> Result<(), String> {
     for pixel in &mut buffer.rgba {
         let input = [pixel[0], pixel[1], pixel[2]];
         let mapped = lut
-            .sample(input)
+            .sample_with(interpolation, input)
             .map_err(|error| format!("lut3d {}: {}", lut.id, error.message))?;
         for channel in 0..3 {
             pixel[channel] = input[channel] + (mapped[channel] - input[channel]) * strength;
         }
+    }
+    Ok(())
+}
+
+/// Applies linear-light Hue-vs-Sat and Hue-vs-Hue parametric curves.
+///
+/// Uses the straight (un-premultiplied) linear RGB of each pixel, rotates hue
+/// by the Hue-vs-Hue curve offset (`turns * 360` degrees) using the same 3x3
+/// matrix as `HueSaturation`, then scales saturation around the rotated
+/// Rec.709 luma by the Hue-vs-Sat multiplier.
+pub fn apply_hue_curves_hdr(buffer: &mut HdrBuffer, curve: &HueCurveLutV2) -> Result<(), String> {
+    let sat_table: Vec<f64> = curve.values.iter().map(|entry| entry[0]).collect();
+    let hue_table: Vec<f64> = curve.values.iter().map(|entry| entry[1]).collect();
+    for pixel in &mut buffer.rgba {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        if alpha <= 1.0e-12 {
+            continue;
+        }
+        let rgb = [
+            (pixel[0] / alpha).max(0.0),
+            (pixel[1] / alpha).max(0.0),
+            (pixel[2] / alpha).max(0.0),
+        ];
+        let (hue, _sat) = crate::color::hsl_hue_saturation(rgb);
+        let h_frac = hue / 360.0;
+        let sat_mul = sample_curve_table(&sat_table, h_frac);
+        let hue_shift_deg = sample_curve_table(&hue_table, h_frac) * 360.0;
+        let (s, c) = sin_cos_deg(hue_shift_deg);
+        let rot = [
+            (0.299 + 0.701 * c + 0.168 * s) * rgb[0]
+                + (0.587 - 0.587 * c + 0.330 * s) * rgb[1]
+                + (0.114 - 0.114 * c - 0.497 * s) * rgb[2],
+            (0.299 - 0.299 * c - 0.328 * s) * rgb[0]
+                + (0.587 + 0.413 * c + 0.035 * s) * rgb[1]
+                + (0.114 - 0.114 * c + 0.292 * s) * rgb[2],
+            (0.299 - 0.300 * c + 1.250 * s) * rgb[0]
+                + (0.587 - 0.588 * c - 1.050 * s) * rgb[1]
+                + (0.114 + 0.886 * c - 0.203 * s) * rgb[2],
+        ];
+        let luma = 0.2126 * rot[0] + 0.7152 * rot[1] + 0.0722 * rot[2];
+        let out = [
+            (luma + (rot[0] - luma) * sat_mul).clamp(0.0, 1.0),
+            (luma + (rot[1] - luma) * sat_mul).clamp(0.0, 1.0),
+            (luma + (rot[2] - luma) * sat_mul).clamp(0.0, 1.0),
+        ];
+        pixel[0] = out[0] * alpha;
+        pixel[1] = out[1] * alpha;
+        pixel[2] = out[2] * alpha;
     }
     Ok(())
 }

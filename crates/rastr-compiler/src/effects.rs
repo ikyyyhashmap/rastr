@@ -7,6 +7,8 @@
 use crate::math::{pow_f64, sin_cos_deg, sqrt_f64};
 use crate::spec::CompileError;
 use rastr_ir::Rgb;
+use rastr_ir::color::{HslQualifier, QualifierMatteMode};
+use rastr_ir::lut::LutInterpolation;
 use serde::Deserialize;
 use serde::de::Deserializer;
 
@@ -78,14 +80,30 @@ pub enum EffectSpec {
         path: String,
         /// Linear mix strength in `[0, 1]`.
         strength: f64,
+        /// LUT interpolation kernel (`trilinear` default or `tetrahedral`).
+        interpolation: LutInterpolation,
     },
-    /// Parametric RGB / Luma curves baked into a deterministic monotonic cubic
-    /// spline 1D lookup table.
+    /// Parametric RGB / Luma / Hue-vs-Sat / Hue-vs-Hue curves baked into a
+    /// deterministic monotonic cubic spline 1D lookup table.
     Curves {
         /// Optional RGB control points `[x, y]` (identity when empty).
         rgb: Vec<[f64; 2]>,
         /// Optional Luma control points `[x, y]` (identity when empty).
         luma: Vec<[f64; 2]>,
+        /// Optional Hue-vs-Sat control points `[hue_fraction, sat_multiplier]`
+        /// (`sat_multiplier` in `[0, 2]`, identity `1.0`).
+        hue_vs_sat: Vec<[f64; 2]>,
+        /// Optional Hue-vs-Hue control points `[hue_fraction, offset_turns]`
+        /// (`offset_turns` in `[-1, 1]`, identity `0.0`).
+        hue_vs_hue: Vec<[f64; 2]>,
+    },
+    /// HSL qualifier / chroma-key matte generator integrated with the four
+    /// matte modes (display-space IR v0.2 post op).
+    HslQualifier {
+        /// Strictly validated HSL selection bounds.
+        qualifier: HslQualifier,
+        /// Matte extraction mode.
+        matte_mode: QualifierMatteMode,
     },
     /// Sub-frame transform averaging.
     MotionBlur {
@@ -288,7 +306,11 @@ impl EffectSpec {
                 }
                 Ok(())
             }
-            Self::Lut3D { ref path, strength } => {
+            Self::Lut3D {
+                ref path,
+                strength,
+                interpolation: _,
+            } => {
                 if path.is_empty() || path.contains('\0') {
                     return Err(err(
                         "lut3d path must be a non-empty path without NUL bytes".to_string()
@@ -301,10 +323,19 @@ impl EffectSpec {
                 }
                 Ok(())
             }
-            Self::Curves { ref rgb, ref luma } => {
-                if rgb.is_empty() && luma.is_empty() {
+            Self::Curves {
+                ref rgb,
+                ref luma,
+                ref hue_vs_sat,
+                ref hue_vs_hue,
+            } => {
+                if rgb.is_empty()
+                    && luma.is_empty()
+                    && hue_vs_sat.is_empty()
+                    && hue_vs_hue.is_empty()
+                {
                     return Err(err(
-                        "curves requires at least one of `rgb` or `luma` control points"
+                        "curves requires at least one of `rgb`, `luma`, `hue_vs_sat`, or `hue_vs_hue` control points"
                             .to_string(),
                     ));
                 }
@@ -316,8 +347,20 @@ impl EffectSpec {
                     rastr_ir::validate_curve_points(luma)
                         .map_err(|error| err(format!("curves luma: {}", error.message)))?;
                 }
+                if !hue_vs_sat.is_empty() {
+                    rastr_ir::validate_hue_vs_sat_points(hue_vs_sat)
+                        .map_err(|error| err(format!("curves hue_vs_sat: {}", error.message)))?;
+                }
+                if !hue_vs_hue.is_empty() {
+                    rastr_ir::validate_hue_vs_hue_points(hue_vs_hue)
+                        .map_err(|error| err(format!("curves hue_vs_hue: {}", error.message)))?;
+                }
                 Ok(())
             }
+            Self::HslQualifier {
+                qualifier,
+                matte_mode: _,
+            } => qualifier.validate().map_err(err),
             Self::MotionBlur {
                 samples,
                 shutter_angle,
@@ -578,7 +621,10 @@ impl EffectSpec {
         match self {
             Self::BoxBlur { radius } => *radius > 0,
             Self::ColorGrade { .. } => true,
-            Self::PrimaryGrade { .. } | Self::Lut3D { .. } | Self::Curves { .. } => true,
+            Self::PrimaryGrade { .. }
+            | Self::Lut3D { .. }
+            | Self::Curves { .. }
+            | Self::HslQualifier { .. } => true,
             Self::MotionBlur { .. } => true,
             Self::GaussianBlur { radius } => *radius > 0.0,
             Self::Glow {
@@ -709,20 +755,89 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             })
         }
         "lut3d" | "cube_lut" | "lut" => {
-            reject_unknown(map, &["path", "strength"])?;
+            reject_unknown(map, &["path", "strength", "interpolation"])?;
             let path = get(map, "path")
                 .ok_or_else(|| "lut3d requires a `path` field".to_string())?
                 .as_str()
                 .ok_or_else(|| "lut3d `path` must be a string".to_string())?
                 .to_string();
             let strength = optional_f64(map, "strength")?.unwrap_or(1.0);
-            Ok(EffectSpec::Lut3D { path, strength })
+            let interpolation = match get(map, "interpolation") {
+                None | Some(serde_yaml_ng::Value::Null) => LutInterpolation::Trilinear,
+                Some(value) => {
+                    let token = value.as_str().ok_or_else(|| {
+                        "lut3d `interpolation` must be `trilinear` or `tetrahedral`".to_string()
+                    })?;
+                    LutInterpolation::parse_token(token).ok_or_else(|| {
+                        format!(
+                            "unknown lut3d interpolation `{token}`; expected `trilinear` or `tetrahedral`"
+                        )
+                    })?
+                }
+            };
+            Ok(EffectSpec::Lut3D {
+                path,
+                strength,
+                interpolation,
+            })
         }
         "curves" | "color_curves" => {
-            reject_unknown(map, &["rgb", "luma"])?;
+            reject_unknown(map, &["rgb", "luma", "hue_vs_sat", "hue_vs_hue"])?;
             Ok(EffectSpec::Curves {
                 rgb: optional_curve_points(map, "rgb")?,
                 luma: optional_curve_points(map, "luma")?,
+                hue_vs_sat: optional_curve_points(map, "hue_vs_sat")?,
+                hue_vs_hue: optional_curve_points(map, "hue_vs_hue")?,
+            })
+        }
+        "hsl_qualifier" | "hsl_key" | "chroma_key" => {
+            reject_unknown(
+                map,
+                &[
+                    "hue_center_deg",
+                    "hue_range_deg",
+                    "sat_min",
+                    "sat_max",
+                    "luma_min",
+                    "luma_max",
+                    "softness",
+                    "matte_mode",
+                ],
+            )?;
+            let require_f64 = |key: &str| -> Result<f64, String> {
+                optional_f64(map, key)?.ok_or_else(|| format!("hsl_qualifier requires `{key}`"))
+            };
+            let hue_center_deg = require_f64("hue_center_deg")?;
+            let hue_range_deg = require_f64("hue_range_deg")?;
+            let sat_min = require_f64("sat_min")?;
+            let sat_max = require_f64("sat_max")?;
+            let luma_min = require_f64("luma_min")?;
+            let luma_max = require_f64("luma_max")?;
+            let softness = optional_f64(map, "softness")?.unwrap_or(0.0);
+            let matte_mode = match get(map, "matte_mode") {
+                None | Some(serde_yaml_ng::Value::Null) => QualifierMatteMode::Alpha,
+                Some(value) => {
+                    let token = value
+                        .as_str()
+                        .ok_or_else(|| "hsl_qualifier `matte_mode` must be a string".to_string())?;
+                    QualifierMatteMode::parse_token(token).ok_or_else(|| {
+                        format!(
+                            "unknown hsl_qualifier matte_mode `{token}`; expected alpha, alpha_inverted, luma, or luma_inverted"
+                        )
+                    })?
+                }
+            };
+            Ok(EffectSpec::HslQualifier {
+                qualifier: HslQualifier {
+                    hue_center_deg,
+                    hue_range_deg,
+                    sat_min,
+                    sat_max,
+                    luma_min,
+                    luma_max,
+                    softness,
+                },
+                matte_mode,
             })
         }
         "custom_shader" | "wgsl_shader" => {
@@ -954,7 +1069,7 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             })
         }
         other => Err(format!(
-            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, or chromatic_aberration"
+            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hsl_qualifier, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, or chromatic_aberration"
         )),
     }
 }
@@ -1184,6 +1299,7 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
                 && offset.iter().all(|value| value.abs() < 1e-12)
         }
         EffectSpec::Lut3D { .. } | EffectSpec::Curves { .. } => false,
+        EffectSpec::HslQualifier { .. } => false,
         EffectSpec::MotionBlur { samples, .. } => *samples <= 1,
         EffectSpec::GaussianBlur { radius } => *radius <= 0.0,
         EffectSpec::Glow {
@@ -1616,7 +1732,8 @@ pub fn apply_rgba_effect(
         } => apply_stroke(pixels, width, height, *stroke_width, *color, *opacity),
         EffectSpec::PrimaryGrade { .. }
         | EffectSpec::Lut3D { .. }
-        | EffectSpec::Curves { .. } => Err(CompileError::InvalidEffect {
+        | EffectSpec::Curves { .. }
+        | EffectSpec::HslQualifier { .. } => Err(CompileError::InvalidEffect {
             id: "<buffer>".to_string(),
             message: "linear-light grading effects (primary_grade, lut3d, curves) require the IR v0.2 linear-HDR pipeline; use `--emit-v2` and place them in global `post_effects`".to_string(),
         }),

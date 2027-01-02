@@ -593,6 +593,8 @@ fn color_grade_lut3d_and_curves_execute_in_linear_hdr_on_cpu()
         ops: base_ops(vec![PostOpV2::Lut3D {
             lut_id: 0,
             strength: 1.0,
+
+            interpolation: rastr_ir::lut::LutInterpolation::Trilinear,
         }]),
     };
     let plain_program = ProgramV2 {
@@ -624,6 +626,8 @@ fn color_grade_lut3d_and_curves_execute_in_linear_hdr_on_cpu()
             PostOpV2::Lut3D {
                 lut_id: 1,
                 strength: 0.8,
+
+                interpolation: rastr_ir::lut::LutInterpolation::Trilinear,
             },
             PostOpV2::Curves {
                 lut_id: 0,
@@ -712,6 +716,9 @@ fn pbr_executor_roughness_and_metallic_response() -> Result<(), Box<dyn std::err
                     },
                     shadow_map_size: 64,
                     environment: None,
+
+                    point_lights: Vec::new(),
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 0,
@@ -728,6 +735,8 @@ fn pbr_executor_roughness_and_metallic_response() -> Result<(), Box<dyn std::err
                     },
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
             ],
         };
@@ -861,6 +870,9 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
                     },
                     shadow_map_size: 256,
                     environment: None,
+
+                    point_lights: Vec::new(),
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 0,
@@ -877,6 +889,8 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
                     },
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 1,
@@ -893,6 +907,8 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
                     },
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
             ],
         };
@@ -975,6 +991,9 @@ fn hdr_mesh_radiance_rolls_off_through_tonemap_without_display_clipping()
                 },
                 shadow_map_size: 64,
                 environment: None,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -991,6 +1010,8 @@ fn hdr_mesh_radiance_rolls_off_through_tonemap_without_display_clipping()
                 },
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
             OpV2::EndShutterSample,
         ];
@@ -1274,6 +1295,9 @@ fn fs_main(
         },
         shadow_map_size: 64,
         environment: None,
+
+        point_lights: Vec::new(),
+        spot_lights: Vec::new(),
     };
     let camera_post = ProgramV2 {
         header: header(8, 8),
@@ -1461,6 +1485,9 @@ fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn st
                     },
                     environment: None,
                     shadow_map_size: 64,
+
+                    point_lights: Vec::new(),
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 0,
@@ -1468,6 +1495,8 @@ fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn st
                     material,
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
             ],
         };
@@ -1535,6 +1564,9 @@ fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn st
                 },
                 environment: None,
                 shadow_map_size: 64,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -1542,6 +1574,8 @@ fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn st
                 material: bad_material,
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
         ],
     };
@@ -1570,6 +1604,9 @@ fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn st
                 },
                 environment: None,
                 shadow_map_size: 64,
+
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -1577,6 +1614,8 @@ fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn st
                 material: missing,
                 opacity: 255,
                 depth_test: true,
+
+                velocity: None,
             }),
         ],
     };
@@ -1627,6 +1666,9 @@ fn hdr_environment_ibl_metallic_mirror_reflects_and_is_deterministic()
                     },
                     environment: environment_ref,
                     shadow_map_size: 64,
+
+                    point_lights: Vec::new(),
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 0,
@@ -1643,6 +1685,8 @@ fn hdr_environment_ibl_metallic_mirror_reflects_and_is_deterministic()
                     },
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
             ],
         };

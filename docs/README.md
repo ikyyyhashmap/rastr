@@ -25,12 +25,15 @@ and composites into the 2D Layer 0 pipeline.
 | [cli.md](cli.md) | Every `rastr` subcommand and flag, outputs, and error behavior. |
 | [yaml-reference.md](yaml-reference.md) | Complete scene schema, animation, transforms, simulation, shapes, effects, pre-comps, and audio. |
 | [architecture.md](architecture.md) | Frozen Layer 0 IR, `.rbc` / `.rir` / `.rseq` layouts, determinism, and crate boundaries. |
+| [library-api.md](library-api.md) | Stable library entry points and Python/TypeScript CLI bindings. |
 | [../specs/layer0-ir.md](../specs/layer0-ir.md) | Normative Layer 0 invariants and encodings. |
 | [../specs/compiler.md](../specs/compiler.md) | Normative compiler pass and feature semantics. |
 | [../specs/audio.md](../specs/audio.md) | Normative audio clock, synthesis, mixing, and WAV rules. |
 | [../specs/architecture.md](../specs/architecture.md) | Original layer-boundary architecture specification. |
 | [../examples/hello.yaml](../examples/hello.yaml) | Minimal working scene (box repeat + tweened dot). |
 | [../examples/showcase.yaml](../examples/showcase.yaml) | Full feature demo (parenting, curves, particles, shapes, effects, audio). |
+| [../examples/wave_a_pbr_showcase.yaml](../examples/wave_a_pbr_showcase.yaml) | Wave A animated glTF PBR + point/spot lights + mesh velocity blur + ACEScg/LUT/hue curves. |
+| [../examples/wave_a_vector_showcase.yaml](../examples/wave_a_vector_showcase.yaml) | Wave A `DrawPath` morph/dash/stroke + LUT + HSL qualifier. |
 | [../projects/ni_cr_siapa_jir_lupa/scene.yaml](../projects/ni_cr_siapa_jir_lupa/scene.yaml) | Converted real-world Keyflow project (3D NULL rigs, inverted masks, glow/blur/grading, text animators, gradients). |
 
 > The files under `specs/examples/` are early scaffold placeholders for a

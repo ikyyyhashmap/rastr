@@ -8,12 +8,18 @@
 //! All slice manipulation is safe Rust. No `unsafe` code is permitted anywhere
 //! in the workspace; the workspace-level `unsafe_code = "forbid"` lint enforces
 //! this at build time.
+//!
+//! Stateless executor entry points (`execute_frame`, `execute_rbc`,
+//! `execute_frame_v2*`, `compute_scopes_rgb`/`compute_scopes_rgba`) and the
+//! `ColorScopes` JSON report are documented in `docs/library-api.md`. The
+//! scopes report schema is `rastr schema --kind scopes`.
 
 #![warn(missing_docs)]
 
 use rastr_ir::{FrameHeader, FrameProgram, IrError, Op, decode_rbc};
 use thiserror::Error;
 
+pub mod path;
 pub mod pbr;
 pub mod scopes;
 mod v2;
@@ -83,6 +89,14 @@ pub enum BackendError {
         op_index: usize,
         /// Missing texture slot id.
         texture_id: u32,
+    },
+    /// A v0.2 draw references a path id absent from the resource pool.
+    #[error("op {op_index}: unknown path id {path_id}")]
+    UnknownPath {
+        /// Index of the offending operation.
+        op_index: usize,
+        /// Missing path slot id.
+        path_id: u32,
     },
     /// A v0.2 draw uses a blend mode not implemented by the CPU slice.
     #[error("op {op_index}: blend mode `{mode}` is not supported by the CPU executor")]

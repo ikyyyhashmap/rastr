@@ -30,6 +30,8 @@ rastr <COMMAND>
 | `stitch-v2` | Render a `.rseq` v2 container (CPU golden or `--gpu`) to MP4 via `ffmpeg`. |
 | `asm` | Assemble `.rir` text into canonical `.rbc` bitcode. |
 | `disasm` | Disassemble `.rbc` into canonical `.rir` text. |
+| `scopes` | Compute deterministic headless color scopes JSON from images or IR frames. |
+| `schema` | Export deterministic JSON Schema documents (`scene`, `plan`, `scopes`, or `all`). |
 | `validate`, `plan`, `build` | Reserved stubs; they fail loudly with `not implemented yet`. |
 
 ---
@@ -554,3 +556,45 @@ and an error containing `not implemented yet`:
 
 Use `rastr compile <INPUT.yaml> --plan` for the implemented plan summary and
 `rastr compile` for render/build behavior.
+
+
+---
+
+## `rastr schema`
+
+```text
+rastr schema [--kind scene|plan|scopes|all]
+```
+
+Exports deterministic JSON Schema (draft 2020-12) documents:
+
+- `--kind scene` (default included in `all`): strict scene YAML schema
+  (`$id: https://rastr.dev/schema/scene.json`) covering canvas, elements,
+  shapes (including `svg_path` morph/dash/join/cap, `model3d`, `custom_shader_3d`),
+  effects (including `lut3d` interpolation, `curves` hue curves, `hsl_qualifier`),
+  lights (directional/point/spot/ambient/environment), `camera3d`,
+  `post_effects`, `compositions`, `audio`, and `working_space`.
+- `--kind plan`: structured line-grammar schema for `rastr compile --plan`
+  (both v0.1 and `--emit-v2`), including `working_space`, `svg_path`, lights,
+  grading, and IR plan lines.
+- `--kind scopes`: JSON schema matching `rastr scopes` output (`ColorScopes`).
+- `--kind all` (default): object with keys `plan`, `scene`, `scopes`.
+
+Output is pretty-printed deterministic JSON with sorted object keys; repeated
+runs are byte-identical. Unknown `--kind` values fail via `clap`.
+
+```sh
+rastr schema --kind scopes
+rastr schema --kind all > rastr-schemas.json
+```
+
+### Wave A CLI notes
+
+- IR v0.2 `.rbc` format version is `3` (adds `draw_path`, `working_space`,
+  `set_lighting` point/spot lights, `draw_mesh3d` velocity, `lut3d`
+  interpolation, `hue_curves`, `hsl_qualifier`); `.rseq` v2 format version is
+  `7` (adds `paths` and `hue_curves` pools). `.rseq` v2 containers written by
+  earlier versions fail loudly with a version error.
+- `rastr compile --emit-v2 --plan` includes accurate lines for point/spot
+  light range/cone fields, `working_space`, `svg_path` morph/dash/stroke fields,
+  and the exact linear/display grading math.

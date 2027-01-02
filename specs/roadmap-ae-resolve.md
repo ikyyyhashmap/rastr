@@ -28,12 +28,15 @@
 
 ## Phase 2 — DaVinci Resolve-Class Color Pipeline
 **Goal:** studio-grade, linear-light color management and grading.
-- Canonical linear working space (`ACEScg` / linear Rec.709) cleanly separated from display encoding (`sRGB`, `Rec.709`, `PQ`/`HLG` later).
-- Lift / Gamma / Gain / Offset primary color wheels (CPU golden + WGSL parity).
-- Parametric RGB, Luma, and Hue-vs-Sat / Hue-vs-Hue curves.
-- `.cube` 3D LUT loader with strict validation and deterministic trilinear/tetrahedral interpolation.
-- HSL qualifier / chroma key matte generator integrated with the existing 4 mask modes.
-- Headless scopes / diagnostics (histogram, waveform, RGB parade, vectorscope JSON export).
+
+**Status (Wave A integrated):** the color-pipeline primitives are implemented and unit-tested in `rastr-ir` (`crates/rastr-ir/src/lut.rs`, `crates/rastr-ir/src/color.rs`) and wired through IR v0.2, the YAML emitter, the CPU golden executor, and the WGSL GPU executor with deterministic CPU-vs-GPU parity tests (`MAE <= 1.0`).
+
+- **Completed (opt-in working space):** `WorkingSpace::{LinearRec709, AcesCg}` with canonical tokens `linear_rec709` / `acescg`, the standard D65-adapted linear Rec.709 <-> ACEScg 3x3 matrices, `convert_rgb`, and `convert_buffer_hdr`; YAML `working_space` and IR `working_space` opcode convert the linear-HDR buffer into the requested space for grading and back to `linear_rec709` before tone mapping. The default working space stays `linear_rec709`; `acescg` is opt-in only. **PQ and HLG are NOT implemented** and remain future work — there is no PQ/HLG display transfer encoding in the codebase yet (only sRGB/Rec.709 display encoding).
+- **Completed:** Lift / Gamma / Gain / Offset primary color wheels (CPU golden + WGSL parity).
+- **Completed (Hue-vs-Sat / Hue-vs-Hue parametric curves):** `validate_hue_vs_sat_points`, `validate_hue_vs_hue_points`, `bake_hue_vs_sat`, `bake_hue_vs_hue` (monotone Fritsch–Carlson spline, `2..=64` points, finite, x strictly increasing in `[0, 1]`; Hue-vs-Sat maps hue fraction to a saturation multiplier in `[0, 2]` with identity `1.0`, Hue-vs-Hue maps hue fraction to a hue offset in turns within `[-1, 1]` with identity `0.0`), and the clamped linear sampling helper `sample_curve_table`. Parametric RGB and Luma curves were already completed.
+- **Completed (tetrahedral LUT interpolation):** `LutInterpolation::{Trilinear, Tetrahedral}` with tokens `trilinear` / `tetrahedral`, deterministic `tetrahedral_sample`, and `CubeLut::sample_with`. The existing `trilinear_sample` / `CubeLut::sample` remain bit-identical and trilinear stays the default; `.cube` parsing and validation are unchanged and strict.
+- **Completed (HSL qualifier matte generator):** `HslQualifier` with strict `validate()`, deterministic `hsl_qualifier_key` (HSL hue/saturation + Rec.709 luma with smooth soft edges), `QualifierMatteMode::{Alpha, AlphaInverted, Luma, LumaInverted}`, and `apply_qualifier_matte`, emitted as the global `hsl_qualifier` display post op (`PostOpV2::HslQualifier`) integrating the four existing matte modes. The per-element `mask` path is unchanged; qualifier selection is a global/display post op.
+- **Completed:** Headless scopes / diagnostics (histogram, waveform, RGB parade, vectorscope JSON export).
 
 ## Phase 3 — Unreal / Blender-Class 3D PBR & Optics
 **Goal:** physically-based 3D rendering inside the deterministic frame contract.

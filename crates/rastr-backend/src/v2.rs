@@ -15,10 +15,12 @@
 
 use crate::BackendError;
 use crate::pbr::{self, SHADOW_BIAS, SHADOW_NORMAL_OFFSET, ShadowFrame};
+use rastr_ir::color::WorkingSpace;
 use rastr_ir::post::{
     HdrBuffer, apply_bloom_hdr, apply_color_grade_hdr, apply_curves_hdr, apply_display_post_op,
-    apply_dof_hdr, apply_exposure, apply_lut3d_hdr, apply_velocity_motion_blur_hdr,
-    display_rgba_to_hdr, linear_to_srgb, srgb_rgb_to_linear, tonemap_hdr_to_srgb,
+    apply_dof_hdr, apply_exposure, apply_hue_curves_hdr, apply_lut3d_hdr_with_interpolation,
+    apply_velocity_motion_blur_hdr, display_rgba_to_hdr, linear_to_srgb, srgb_rgb_to_linear,
+    tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
     BlendMode, CameraV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, MAX_TARGET_DEPTH, MaskMode,
@@ -85,6 +87,7 @@ fn execute_frame_v2_inner(
     let mut pending_velocity: Option<[[f64; 2]; 4]> = None;
     let mut lighting: Option<LightingV2> = None;
     let mut shadow_frame: Option<ShadowFrame> = None;
+    let mut working_space = WorkingSpace::LinearRec709;
 
     for (op_index, op) in program.ops.iter().enumerate() {
         match op {
@@ -268,6 +271,34 @@ fn execute_frame_v2_inner(
                     op: "draw_custom3d (scene_3d custom WGSL shader, requires --features gpu)",
                 });
             }
+            OpV2::DrawPath(draw) => {
+                let path = pool.path(draw.path).ok_or(BackendError::UnknownPath {
+                    op_index,
+                    path_id: draw.path,
+                })?;
+                crate::path::composite_draw_path(
+                    &mut canvas.framebuffer,
+                    canvas.width,
+                    canvas.height,
+                    path,
+                    draw,
+                )
+                .map_err(|message| BackendError::V2State { op_index, message })?;
+                canvas.clear_linear_hdr();
+            }
+            OpV2::SetWorkingSpace { space } => {
+                let Some(state) = accum.as_mut() else {
+                    return Err(BackendError::V2State {
+                        op_index,
+                        message: "working_space requires an active shutter accumulation"
+                            .to_string(),
+                    });
+                };
+                if working_space != *space {
+                    rastr_ir::color::convert_buffer_hdr(&mut state.hdr, working_space, *space);
+                    working_space = *space;
+                }
+            }
             OpV2::PostOp(post) => match post {
                 PostOpV2::VelocityMotionBlur {
                     shutter_angle_deg,
@@ -368,7 +399,30 @@ fn execute_frame_v2_inner(
                     };
                     apply_color_grade_hdr(&mut state.hdr, *lift, *gamma, *gain, *offset);
                 }
-                PostOpV2::Lut3D { lut_id, strength } => {
+                PostOpV2::HueCurves { lut_id } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "hue_curves requires an active shutter accumulation"
+                                .to_string(),
+                        });
+                    };
+                    let curve =
+                        pool.hue_curve_lut(*lut_id)
+                            .ok_or_else(|| BackendError::V2State {
+                                op_index,
+                                message: format!(
+                                    "hue_curves references missing curve lut pool slot {lut_id}"
+                                ),
+                            })?;
+                    apply_hue_curves_hdr(&mut state.hdr, curve)
+                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                }
+                PostOpV2::Lut3D {
+                    lut_id,
+                    strength,
+                    interpolation,
+                } => {
                     let Some(state) = accum.as_mut() else {
                         return Err(BackendError::V2State {
                             op_index,
@@ -379,8 +433,13 @@ fn execute_frame_v2_inner(
                         op_index,
                         message: format!("lut3d references missing lut pool slot {lut_id}"),
                     })?;
-                    apply_lut3d_hdr(&mut state.hdr, lut, *strength)
-                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                    apply_lut3d_hdr_with_interpolation(
+                        &mut state.hdr,
+                        lut,
+                        *strength,
+                        *interpolation,
+                    )
+                    .map_err(|message| BackendError::V2State { op_index, message })?;
                 }
                 PostOpV2::Curves { lut_id, luma } => {
                     let Some(state) = accum.as_mut() else {
@@ -1533,6 +1592,30 @@ fn draw_mesh(
         return Ok(());
     }
     let opaque = draw.opacity == 255 && draw.depth_test;
+    let point_lights: Vec<pbr::PointLightPbr> = lighting
+        .point_lights
+        .iter()
+        .map(|point| pbr::PointLightPbr {
+            pos: point.pos,
+            color: point.color,
+            intensity: point.intensity,
+            range: point.range,
+        })
+        .collect();
+    let spot_lights: Vec<pbr::SpotLightPbr> = lighting
+        .spot_lights
+        .iter()
+        .map(|spot| pbr::SpotLightPbr {
+            pos: spot.pos,
+            target: spot.target,
+            color: spot.color,
+            intensity: spot.intensity,
+            range: spot.range,
+            inner_angle_deg: spot.inner_angle_deg,
+            outer_angle_deg: spot.outer_angle_deg,
+        })
+        .collect();
+    let velocity = draw.velocity.unwrap_or([0.0, 0.0]);
     for triangle in mesh.indices.chunks_exact(3) {
         let mut polygon: Vec<MeshVertex> = Vec::with_capacity(3);
         for &index in triangle {
@@ -1618,6 +1701,9 @@ fn draw_mesh(
                 opaque,
                 hdr_active,
                 pool,
+                &point_lights,
+                &spot_lights,
+                velocity,
                 canvas,
             );
         }
@@ -1638,6 +1724,9 @@ fn rasterize_mesh_triangle(
     opaque: bool,
     hdr_active: bool,
     pool: &ResourcePoolV2,
+    point_lights: &[pbr::PointLightPbr],
+    spot_lights: &[pbr::SpotLightPbr],
+    velocity: [f64; 2],
     canvas: &mut Canvas,
 ) {
     let a = v0;
@@ -1747,7 +1836,7 @@ fn rasterize_mesh_triangle(
             let shadow_factor = shadow_frame
                 .map(|frame| frame.sample_pcf(shadow_pos, SHADOW_BIAS))
                 .unwrap_or(1.0);
-            let linear = pbr::shade_pbr_textured(
+            let linear = pbr::shade_pbr_textured_with_local_lights(
                 world,
                 normal,
                 tangent,
@@ -1757,6 +1846,8 @@ fn rasterize_mesh_triangle(
                 lighting,
                 pool,
                 shadow_factor,
+                point_lights,
+                spot_lights,
             );
             let src_linear = [linear[0].max(0.0), linear[1].max(0.0), linear[2].max(0.0)];
             let srgb = [
@@ -1766,7 +1857,7 @@ fn rasterize_mesh_triangle(
             ];
             let base = index * 4;
             if let Some(slot) = canvas.velocity.get_mut(index) {
-                *slot = [0.0; 2];
+                *slot = velocity;
             }
             if opaque {
                 if let Some(slot) = canvas.framebuffer.get_mut(base..base + 4) {

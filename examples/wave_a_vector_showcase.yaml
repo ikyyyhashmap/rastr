@@ -1,0 +1,55 @@
+# Wave A Track 2 + Track 3 showcase:
+# DrawPath svg-path morph keyframes, dash/offset, stroke join/cap, trim,
+# 3D LUT tetrahedral selection, and HSL qualifier matte.
+canvas:
+  width: 320
+  height: 180
+  fps: 12/1
+  frames: 25
+  background: "#0b1018"
+post_effects:
+  - type: lut3d
+    path: luts/teal_orange.cube
+    strength: 0.35
+    interpolation: tetrahedral
+  - type: hsl_qualifier
+    hue_center_deg: 210.0
+    hue_range_deg: 70.0
+    sat_min: 0.15
+    sat_max: 1.0
+    luma_min: 0.0
+    luma_max: 0.9
+    softness: 0.4
+    matte_mode: alpha
+elements:
+  - id: morph_panel
+    range: [0, 25]
+    pos: [35, 20]
+    dim: [250, 110]
+    shape:
+      type: svg_path
+      data:
+        - frame: 0
+          data: "M 10 60 L 90 20 L 150 60 Z"
+        - frame: 12
+          data: "M 10 20 L 90 100 L 150 30 Z"
+        - frame: 24
+          data: "M 10 60 L 90 20 L 150 60 Z"
+      fill: "#ff8a3d"
+      stroke: { color: "#fff3b0", width: 3.0, join: round, cap: round }
+      dash: [10.0, 5.0]
+      dash_offset: 2.0
+  - id: wave_line
+    range: [0, 25]
+    pos: [40, 120]
+    dim: [240, 40]
+    shape:
+      type: svg_path
+      data: "M 0 20 L 40 5 L 80 28 L 120 4 L 160 24 L 200 8"
+      stroke: { color: "#5a9cff", width: 4.0, join: miter, cap: square }
+      dash: [12.0, 6.0]
+      dash_offset: 5.0
+      trim_end:
+        from: 0.25
+        to: 1.0
+        curve: linear

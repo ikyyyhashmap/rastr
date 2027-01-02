@@ -12,6 +12,13 @@
 //!
 //! This crate must remain pure, safe, and deterministic: no FFI, no hidden
 //! mutable state.
+//!
+//! Stable API surface and versioning notes are documented in
+//! `docs/library-api.md`. In short: pipeline entry points
+//! (`compile_scene*`, `compile_yaml*`, `expand`, `plan_summary`) keep their
+//! existing behavior; new features are additive. YAML schema is published by
+//! `rastr schema --kind scene`; plan line grammar by
+//! `rastr schema --kind plan`.
 
 #![warn(missing_docs)]
 
@@ -30,9 +37,11 @@ pub mod gltf;
 pub mod keyframes;
 pub mod layers3d;
 pub mod lower;
+pub mod path_morph;
 pub mod precomp;
 pub mod scene3d;
 pub mod sim;
+pub mod skeletal;
 pub mod spec;
 pub mod text;
 pub mod transform;

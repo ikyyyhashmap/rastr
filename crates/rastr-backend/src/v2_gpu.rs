@@ -13,10 +13,13 @@ use crate::pbr;
 use crate::v2::{CameraFrame, GpuMeshVertex};
 use crate::v2_gpu_wgsl as wgsl;
 use rastr_ir::FrameHeader;
+use rastr_ir::color::WorkingSpace;
+use rastr_ir::lut::LutInterpolation;
 use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::v2::{
-    BlendMode, CurveLutV2, DrawCustom3DV2, DrawMesh3DV2, LightingV2, Lut3DV2, MAX_TARGET_DEPTH,
-    MaskMode, OpV2, PostOpV2, ProgramV2, ResourcePoolV2, ShaderV2, TextureV2, ToneMapMode,
+    BlendMode, CurveLutV2, DrawCustom3DV2, DrawMesh3DV2, HueCurveLutV2, LightingV2, Lut3DV2,
+    MAX_TARGET_DEPTH, MaskMode, OpV2, PostOpV2, ProgramV2, ResourcePoolV2, ShaderV2, TextureV2,
+    ToneMapMode,
 };
 use std::collections::HashMap;
 
@@ -101,6 +104,10 @@ struct MeshUniforms {
     bounds: [f32; 4],
     tex_flags: [f32; 4],
     env_params: [f32; 4],
+    light_counts: [f32; 4],
+    mesh_velocity: [f32; 4],
+    point_lights: [[f32; 4]; 64],
+    spot_lights: [[f32; 4]; 128],
 }
 
 #[derive(Clone)]
@@ -173,6 +180,9 @@ pub struct GpuExecutorV2 {
     texture_cache: HashMap<[u8; 32], CachedTex>,
     lut3d_cache: HashMap<[u8; 32], wgpu::TextureView>,
     curve_cache: HashMap<[u8; 32], wgpu::TextureView>,
+    hue_curve_cache: HashMap<[u8; 32], wgpu::TextureView>,
+    path_bgl: wgpu::BindGroupLayout,
+    path_pipeline: wgpu::RenderPipeline,
     grading_bgls: HashMap<GradingKind, wgpu::BindGroupLayout>,
     mesh_bgl: wgpu::BindGroupLayout,
     scene3d_bgl: wgpu::BindGroupLayout,
@@ -431,6 +441,94 @@ impl GpuExecutorV2 {
             label: Some("rastr-v2-gpu-fullscreen-vertex"),
             source: wgpu::ShaderSource::Wgsl(wgsl::FS_HEADER.into()),
         });
+        let path_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rastr-v2-gpu-path-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let path_source = format!("{}{}", wgsl::FS_HEADER, wgsl::PATH_SHADER);
+        let path_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rastr-v2-gpu-path-shader"),
+            source: wgpu::ShaderSource::Wgsl(path_source.into()),
+        });
+        let path_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rastr-v2-gpu-path-layout"),
+            bind_group_layouts: &[&path_bgl],
+            push_constant_ranges: &[],
+        });
+        let path_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rastr-v2-gpu-path-pipeline"),
+            layout: Some(&path_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &path_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &path_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
         Ok(Self {
             device,
             queue,
@@ -449,6 +547,9 @@ impl GpuExecutorV2 {
             texture_cache: HashMap::new(),
             lut3d_cache: HashMap::new(),
             curve_cache: HashMap::new(),
+            hue_curve_cache: HashMap::new(),
+            path_bgl,
+            path_pipeline,
             grading_bgls: HashMap::new(),
             mesh_bgl,
             scene3d_bgl,
@@ -567,6 +668,7 @@ impl GpuExecutorV2 {
         let mut accum: Option<AccumState> = None;
         let mut pending_velocity: Option<[[f64; 2]; 4]> = None;
         let mut lighting: Option<LightingV2> = None;
+        let mut working_space = WorkingSpace::LinearRec709;
         let mut shadow_view: Option<wgpu::TextureView> = None;
         let mut shadow_volume: Option<pbr::ShadowVolume> = None;
         let mut batch_vertices: Vec<u8> = Vec::new();
@@ -1018,6 +1120,10 @@ impl GpuExecutorV2 {
                         .chain(uniforms.bounds.iter())
                         .chain(uniforms.tex_flags.iter())
                         .chain(uniforms.env_params.iter())
+                        .chain(uniforms.light_counts.iter())
+                        .chain(uniforms.mesh_velocity.iter())
+                        .chain(uniforms.point_lights.iter().flatten())
+                        .chain(uniforms.spot_lights.iter().flatten())
                         .flat_map(|v| v.to_le_bytes())
                         .collect();
                     let (offset, size) = self.alloc_uniform(&uniform_bytes);
@@ -1219,6 +1325,118 @@ impl GpuExecutorV2 {
                         pass.set_pipeline(&pipeline);
                         pass.set_bind_group(0, &bind_group, &[]);
                         pass.draw(0..6, 0..draw.instances);
+                    }
+                }
+                OpV2::DrawPath(draw) => {
+                    self.flush_batch(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        &velocity.view,
+                        &linear_hdr.view,
+                        &mut batch_jobs,
+                        &mut batch_vertices,
+                        &mut batch_vertex_count,
+                    );
+                    let path = pool.path(draw.path).ok_or(BackendError::UnknownPath {
+                        op_index,
+                        path_id: draw.path,
+                    })?;
+                    let prepared = rastr_ir::path::prepare_path(path, draw)
+                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &color.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dst_copy.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.gpu_draw_path(
+                        &mut encoder,
+                        &dst_copy.view,
+                        &color.view,
+                        &prepared,
+                        draw,
+                        w as f32,
+                        h as f32,
+                    )?;
+                    self.clear_color_only(&mut encoder, &linear_hdr.view, wgpu::Color::TRANSPARENT);
+                }
+                OpV2::SetWorkingSpace { space } => {
+                    self.flush_batch(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        &velocity.view,
+                        &linear_hdr.view,
+                        &mut batch_jobs,
+                        &mut batch_vertices,
+                        &mut batch_vertex_count,
+                    );
+                    let Some(state) = accum.as_ref() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "working_space requires an active shutter accumulation"
+                                .to_string(),
+                        });
+                    };
+                    if working_space != *space {
+                        let hdr_slot = state.hdr_front;
+                        let hdr =
+                            self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                        let next_slot = if hdr_slot == 5 { 6 } else { 5 };
+                        let out =
+                            self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                        let matrix = match (*space, working_space) {
+                            (WorkingSpace::AcesCg, WorkingSpace::LinearRec709) => {
+                                rastr_ir::color::LINEAR_REC709_TO_ACESCG
+                            }
+                            (WorkingSpace::LinearRec709, WorkingSpace::AcesCg) => {
+                                rastr_ir::color::ACESCG_TO_LINEAR_REC709
+                            }
+                            _ => rastr_ir::color::ACESCG_TO_LINEAR_REC709,
+                        };
+                        let mut params = Vec::with_capacity(48);
+                        for row in matrix {
+                            for value in row {
+                                params.extend_from_slice(&(value as f32).to_le_bytes());
+                            }
+                            params.extend_from_slice(&0.0_f32.to_le_bytes());
+                        }
+                        let out_view = out.view.clone();
+                        self.run_fs(
+                            &mut encoder,
+                            "working_space",
+                            wgsl::WORKING_SPACE_HDR_SHADER,
+                            1,
+                            &params,
+                            &[&hdr.view],
+                            &out_view,
+                            wgpu::TextureFormat::Rgba16Float,
+                            false,
+                        )?;
+                        let Some(state) = accum.as_mut() else {
+                            return Err(BackendError::V2State {
+                                op_index,
+                                message: "working_space lost accumulation state".to_string(),
+                            });
+                        };
+                        state.hdr_front = next_slot;
+                        working_space = *space;
                     }
                 }
                 OpV2::BeginShutter {
@@ -1716,7 +1934,11 @@ impl GpuExecutorV2 {
                             };
                             state.hdr_front = next_slot;
                         }
-                        PostOpV2::Lut3D { lut_id, strength } => {
+                        PostOpV2::Lut3D {
+                            lut_id,
+                            strength,
+                            interpolation,
+                        } => {
                             let Some(state) = accum.as_ref() else {
                                 return Err(BackendError::V2State {
                                     op_index,
@@ -1744,7 +1966,11 @@ impl GpuExecutorV2 {
                                 lut.domain_max[0] as f32,
                                 lut.domain_max[1] as f32,
                                 lut.domain_max[2] as f32,
-                                0.0,
+                                if *interpolation == LutInterpolation::Tetrahedral {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
                             ] {
                                 params.extend_from_slice(&value.to_le_bytes());
                             }
@@ -1809,6 +2035,49 @@ impl GpuExecutorV2 {
                                 return Err(BackendError::V2State {
                                     op_index,
                                     message: "curves lost accumulation state".to_string(),
+                                });
+                            };
+                            state.hdr_front = next_slot;
+                        }
+                        PostOpV2::HueCurves { lut_id } => {
+                            let Some(state) = accum.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "hue_curves requires an active shutter accumulation"
+                                        .to_string(),
+                                });
+                            };
+                            let curve = pool.hue_curve_lut(*lut_id).ok_or_else(|| {
+                                BackendError::V2State {
+                                    op_index,
+                                    message: format!(
+                                        "hue_curves references missing curve lut pool slot {lut_id}"
+                                    ),
+                                }
+                            })?;
+                            let curve_view = self.cache_hue_curve_lut(curve)?;
+                            let hdr_slot = state.hdr_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                            let next_slot = if hdr_slot == 5 { 6 } else { 5 };
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                            let params = [0_u8; 16];
+                            let out_view = out.view.clone();
+                            self.run_grading_fs(
+                                &mut encoder,
+                                "hue_curves",
+                                wgsl::HUE_CURVES_HDR_SHADER,
+                                GradingKind::Curves,
+                                &params,
+                                &[&hdr.view, &curve_view],
+                                &out_view,
+                                wgpu::TextureFormat::Rgba16Float,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "hue_curves lost accumulation state".to_string(),
                                 });
                             };
                             state.hdr_front = next_slot;
@@ -2817,6 +3086,206 @@ impl GpuExecutorV2 {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.curve_cache.insert(curve.sha256, view.clone());
         Ok(view)
+    }
+
+    fn cache_hue_curve_lut(
+        &mut self,
+        curve: &HueCurveLutV2,
+    ) -> Result<wgpu::TextureView, BackendError> {
+        if let Some(view) = self.hue_curve_cache.get(&curve.sha256) {
+            return Ok(view.clone());
+        }
+        let width = curve.size;
+        if width < 2 || curve.values.len() != width as usize {
+            return Err(BackendError::Gpu(format!(
+                "hue curve lut {} size {width} does not match {} samples",
+                curve.id,
+                curve.values.len()
+            )));
+        }
+        let row_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(16))
+            .ok_or_else(|| BackendError::Gpu("hue curve lut row size overflow".to_string()))?;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let mut data = vec![0_u8; padded_row];
+        for (index, entry) in curve.values.iter().enumerate() {
+            let offset = index * 16;
+            data[offset..offset + 4].copy_from_slice(&(entry[0] as f32).to_le_bytes());
+            data[offset + 4..offset + 8].copy_from_slice(&(entry[1] as f32).to_le_bytes());
+            data[offset + 8..offset + 12].copy_from_slice(&0.0_f32.to_le_bytes());
+            data[offset + 12..offset + 16].copy_from_slice(&1.0_f32.to_le_bytes());
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rastr-v2-gpu-hue-curve-lut"),
+            size: wgpu::Extent3d {
+                width,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.hue_curve_cache.insert(curve.sha256, view.clone());
+        Ok(view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_draw_path(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        prepared: &rastr_ir::path::PreparedPath,
+        draw: &rastr_ir::path::DrawPathV2,
+        width: f32,
+        height: f32,
+    ) -> Result<(), BackendError> {
+        let mut fill_bytes = Vec::with_capacity(prepared.fill_segments.len().max(1) * 16);
+        for segment in &prepared.fill_segments {
+            for value in [segment.a[0], segment.a[1], segment.b[0], segment.b[1]] {
+                fill_bytes.extend_from_slice(&(value as f32).to_le_bytes());
+            }
+        }
+        if fill_bytes.is_empty() {
+            fill_bytes = vec![0_u8; 16];
+        }
+        let mut stroke_bytes = Vec::with_capacity(prepared.stroke_segments.len().max(1) * 16);
+        for segment in &prepared.stroke_segments {
+            for value in [segment.a[0], segment.a[1], segment.b[0], segment.b[1]] {
+                stroke_bytes.extend_from_slice(&(value as f32).to_le_bytes());
+            }
+        }
+        if stroke_bytes.is_empty() {
+            stroke_bytes = vec![0_u8; 16];
+        }
+        let fill_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rastr-v2-gpu-path-fill"),
+            size: fill_bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&fill_buffer, 0, &fill_bytes);
+        let stroke_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rastr-v2-gpu-path-stroke"),
+            size: stroke_bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&stroke_buffer, 0, &stroke_bytes);
+        let fill_color = draw.fill.unwrap_or([0, 0, 0, 0]);
+        let stroke_color = draw.stroke.unwrap_or([0, 0, 0, 0]);
+        let mut uniform = Vec::with_capacity(96);
+        for value in [
+            width,
+            height,
+            0.0,
+            0.0,
+            prepared.bounds[0] as f32,
+            prepared.bounds[1] as f32,
+            prepared.bounds[2] as f32,
+            prepared.bounds[3] as f32,
+            f32::from(fill_color[0]) / 255.0,
+            f32::from(fill_color[1]) / 255.0,
+            f32::from(fill_color[2]) / 255.0,
+            f32::from(fill_color[3]) / 255.0,
+            f32::from(stroke_color[0]) / 255.0,
+            f32::from(stroke_color[1]) / 255.0,
+            f32::from(stroke_color[2]) / 255.0,
+            f32::from(stroke_color[3]) / 255.0,
+        ] {
+            uniform.extend_from_slice(&value.to_le_bytes());
+        }
+        let fill_enabled = u32::from(draw.fill.is_some() && !prepared.fill_segments.is_empty());
+        let stroke_enabled =
+            u32::from(draw.stroke.is_some() && !prepared.stroke_segments.is_empty());
+        for value in [
+            prepared.fill_segments.len() as u32,
+            prepared.stroke_segments.len() as u32,
+            fill_enabled,
+            stroke_enabled,
+        ] {
+            uniform.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [f32::from(draw.opacity) / 255.0, 0.0, 0.0, 0.0] {
+            uniform.extend_from_slice(&value.to_le_bytes());
+        }
+        let (offset, size) = self.alloc_uniform(&uniform);
+        let buffer = self.arena.buffer.clone();
+        let size_nz = match std::num::NonZeroU64::new(size.max(4)) {
+            Some(value) => value,
+            None => std::num::NonZeroU64::MIN,
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rastr-v2-gpu-path-bind-group"),
+            layout: &self.path_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: fill_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: stroke_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset,
+                        size: Some(size_nz),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(dst_view),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rastr-v2-gpu-path-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.path_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        Ok(())
     }
 
     fn grading_layout(&mut self, kind: GradingKind) -> wgpu::BindGroupLayout {
@@ -4028,6 +4497,43 @@ impl GpuExecutorV2 {
                 )?;
                 f
             }
+            PostOpV2::HslQualifier {
+                hue_center_deg,
+                hue_range_deg,
+                sat_min,
+                sat_max,
+                luma_min,
+                luma_max,
+                softness,
+                matte_mode,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let mut params = Vec::with_capacity(32);
+                for value in [
+                    *hue_center_deg as f32,
+                    *hue_range_deg as f32,
+                    *sat_min as f32,
+                    *sat_max as f32,
+                    *luma_min as f32,
+                    *luma_max as f32,
+                    *softness as f32,
+                    f32::from(matte_mode.to_u8()),
+                ] {
+                    params.extend_from_slice(&value.to_le_bytes());
+                }
+                self.run_fs(
+                    encoder,
+                    "hsl_qualifier",
+                    wgsl::HSL_QUALIFIER_SHADER,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
             PostOpV2::VelocityMotionBlur { .. }
             | PostOpV2::Dof { .. }
             | PostOpV2::Bloom { .. }
@@ -4036,6 +4542,7 @@ impl GpuExecutorV2 {
             | PostOpV2::ColorGrade { .. }
             | PostOpV2::Lut3D { .. }
             | PostOpV2::Curves { .. }
+            | PostOpV2::HueCurves { .. }
             | PostOpV2::CustomShader { .. } => {
                 return Err(BackendError::Gpu(
                     "HDR post op reached display stage".to_string(),
@@ -4839,6 +5346,54 @@ fn build_mesh_uniforms(
             [0.0, 0.0, 0.0, 0.0],
         ),
     };
+    let mut point_lights = [[0.0_f32; 4]; 64];
+    for (index, light) in lighting
+        .point_lights
+        .iter()
+        .take(rastr_ir::v2::MAX_POINT_LIGHTS_V2)
+        .enumerate()
+    {
+        point_lights[index * 2] = [
+            light.pos[0] as f32,
+            light.pos[1] as f32,
+            light.pos[2] as f32,
+            light.range as f32,
+        ];
+        point_lights[index * 2 + 1] = [
+            light.color[0] as f32,
+            light.color[1] as f32,
+            light.color[2] as f32,
+            light.intensity as f32,
+        ];
+    }
+    let mut spot_lights = [[0.0_f32; 4]; 128];
+    for (index, light) in lighting
+        .spot_lights
+        .iter()
+        .take(rastr_ir::v2::MAX_SPOT_LIGHTS_V2)
+        .enumerate()
+    {
+        spot_lights[index * 4] = [
+            light.pos[0] as f32,
+            light.pos[1] as f32,
+            light.pos[2] as f32,
+            light.range as f32,
+        ];
+        spot_lights[index * 4 + 1] = [
+            light.target[0] as f32,
+            light.target[1] as f32,
+            light.target[2] as f32,
+            light.inner_angle_deg as f32,
+        ];
+        spot_lights[index * 4 + 2] = [
+            light.color[0] as f32,
+            light.color[1] as f32,
+            light.color[2] as f32,
+            light.intensity as f32,
+        ];
+        spot_lights[index * 4 + 3] = [light.outer_angle_deg as f32, 0.0, 0.0, 0.0];
+    }
+    let velocity = draw.velocity.unwrap_or([0.0, 0.0]);
     MeshUniforms {
         base_color: [
             draw.material.base_color[0] as f32,
@@ -4872,6 +5427,15 @@ fn build_mesh_uniforms(
         bounds,
         tex_flags,
         env_params,
+        light_counts: [
+            lighting.point_lights.len() as f32,
+            lighting.spot_lights.len() as f32,
+            0.0,
+            0.0,
+        ],
+        mesh_velocity: [velocity[0] as f32, velocity[1] as f32, 0.0, 0.0],
+        point_lights,
+        spot_lights,
     }
 }
 

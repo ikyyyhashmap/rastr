@@ -9,6 +9,10 @@
 //!
 //! All public types and their semantics are locked once introduced; changes
 //! require deterministic tests and schema/golden checks per `AGENTS.md`.
+//!
+//! The Layer 0 IR types, `.rbc`/`.rir` encodings, and `.rseq` containers are
+//! locked behind `LAYER0_SCHEMA_VERSION`; see `docs/library-api.md`. Machine
+//! readable CLI schemas: `rastr schema --kind scene|plan|scopes`.
 
 #![warn(missing_docs)]
 
@@ -17,9 +21,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod binary;
+pub mod color;
 pub mod hdr;
 pub mod ibl;
 pub mod lut;
+pub mod path;
 pub mod post;
 pub mod seq;
 pub mod seq_v2;
@@ -28,10 +34,15 @@ pub mod text;
 pub mod v2;
 
 pub use binary::{decode_rbc, encode_rbc};
+pub use color::{
+    ACESCG_TO_LINEAR_REC709, HslQualifier, LINEAR_REC709_TO_ACESCG, QualifierMatteMode,
+    WorkingSpace, apply_qualifier_matte, convert_buffer_hdr, convert_rgb, hsl_qualifier_key,
+};
 pub use hdr::{HdrImage, parse_hdr};
 pub use lut::{
-    CubeLut, MAX_LUT3D_SIZE, MIN_LUT3D_SIZE, bake_monotone_curve, parse_cube, trilinear_sample,
-    validate_curve_points,
+    CubeLut, LutInterpolation, MAX_LUT3D_SIZE, MIN_LUT3D_SIZE, bake_hue_vs_hue, bake_hue_vs_sat,
+    bake_monotone_curve, parse_cube, sample_curve_table, tetrahedral_sample, trilinear_sample,
+    validate_curve_points, validate_hue_vs_hue_points, validate_hue_vs_sat_points,
 };
 pub use seq::{
     RseqWriter, SequenceContainer, SequenceWriteStats, decode_rseq, encode_rseq, read_rseq_file,

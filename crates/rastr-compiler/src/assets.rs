@@ -726,6 +726,113 @@ pub fn render_svg_path_trimmed(
     Ok(buffer)
 }
 
+/// Computes the exact contain-fit transform used by
+/// [`render_svg_path_trimmed`] over flattened geometry bounds: uniform scale
+/// preserving aspect ratio plus centering offsets `(scale, offset_x, offset_y)`.
+fn svg_contain_fit(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    dim: [f64; 2],
+) -> (f64, f64, f64) {
+    let svg_w = max_x - min_x;
+    let svg_h = max_y - min_y;
+    let scale = if svg_w > 1e-12 && svg_h > 1e-12 {
+        (dim[0] / svg_w).min(dim[1] / svg_h)
+    } else if svg_w > 1e-12 {
+        dim[0] / svg_w
+    } else if svg_h > 1e-12 {
+        dim[1] / svg_h
+    } else {
+        1.0
+    };
+    let offset_x = (dim[0] - svg_w * scale) * 0.5;
+    let offset_y = (dim[1] - svg_h * scale) * 0.5;
+    (scale, offset_x, offset_y)
+}
+
+/// Fits flattened SVG subpaths into the `dim` box with the exact contain-fit
+/// transform (uniform scale preserving aspect ratio, centered) used by
+/// [`render_svg_path_trimmed`]. Empty input returns an empty vector.
+#[must_use]
+pub fn fit_svg_subpaths(subpaths: &[SvgSubpath], dim: [f64; 2]) -> Vec<SvgSubpath> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for sub in subpaths {
+        for point in &sub.points {
+            min_x = min_x.min(point[0]);
+            min_y = min_y.min(point[1]);
+            max_x = max_x.max(point[0]);
+            max_y = max_y.max(point[1]);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return Vec::new();
+    }
+    let (scale, offset_x, offset_y) = svg_contain_fit(min_x, min_y, max_x, max_y, dim);
+    subpaths
+        .iter()
+        .map(|sub| SvgSubpath {
+            points: sub
+                .points
+                .iter()
+                .map(|point| {
+                    [
+                        (point[0] - min_x) * scale + offset_x,
+                        (point[1] - min_y) * scale + offset_y,
+                    ]
+                })
+                .collect(),
+            closed: sub.closed,
+        })
+        .collect()
+}
+
+/// Fits flattened [`rastr_ir::path::PathSubpathV2`] geometry into the `dim`
+/// box with the exact contain-fit transform used by
+/// [`render_svg_path_trimmed`]. Empty input returns an empty vector.
+#[must_use]
+pub fn fit_path_subpaths(
+    subpaths: &[rastr_ir::path::PathSubpathV2],
+    dim: [f64; 2],
+) -> Vec<rastr_ir::path::PathSubpathV2> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for sub in subpaths {
+        for point in &sub.points {
+            min_x = min_x.min(point[0]);
+            min_y = min_y.min(point[1]);
+            max_x = max_x.max(point[0]);
+            max_y = max_y.max(point[1]);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return Vec::new();
+    }
+    let (scale, offset_x, offset_y) = svg_contain_fit(min_x, min_y, max_x, max_y, dim);
+    subpaths
+        .iter()
+        .map(|sub| rastr_ir::path::PathSubpathV2 {
+            points: sub
+                .points
+                .iter()
+                .map(|point| {
+                    [
+                        (point[0] - min_x) * scale + offset_x,
+                        (point[1] - min_y) * scale + offset_y,
+                    ]
+                })
+                .collect(),
+            closed: sub.closed,
+        })
+        .collect()
+}
+
 fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let vx = b[0] - a[0];
     let vy = b[1] - a[1];
@@ -1277,6 +1384,33 @@ pub fn load_gltf_model(
     Ok(model)
 }
 
+/// Evaluates a cached glTF 2.0 model's animation/skinning/morph targets at an
+/// integer frame and rational frame rate, returning the posed mesh.
+///
+/// Non-glTF paths are rejected explicitly; use [`load_obj_model`] for OBJ.
+pub fn evaluate_gltf_mesh(
+    assets: &mut CompileAssets,
+    id: &str,
+    path: &str,
+    frame: u64,
+    fps: rastr_ir::Rational,
+) -> Result<Arc<crate::scene3d::ObjMesh>, CompileError> {
+    if !is_gltf_path(path) {
+        return Err(CompileError::InvalidShape {
+            id: id.to_string(),
+            message: format!("`{path}` is not a glTF .gltf/.glb asset"),
+        });
+    }
+    let model = load_gltf_model(assets, id, path)?;
+    let posed = model
+        .evaluate_mesh(frame, fps)
+        .map_err(|message| CompileError::InvalidShape {
+            id: id.to_string(),
+            message: format!("failed to evaluate glTF model `{path}` at frame {frame}: {message}"),
+        })?;
+    Ok(Arc::new(posed))
+}
+
 /// Loads (and caches) an `.obj` or glTF 2.0 model mesh relative to the scene
 /// directory.
 pub fn load_obj_model(
@@ -1527,6 +1661,61 @@ mod tests {
             SvgTrim::new(0.0, 0.5, 0.0),
         )?;
         assert_eq!(half, half_again);
+        Ok(())
+    }
+
+    #[test]
+    fn fit_helpers_match_svg_contain_fit_transform() -> Result<(), String> {
+        let subpaths = vec![SvgSubpath {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 20.0]],
+            closed: true,
+        }];
+        let expected = [[25.0, 0.0], [75.0, 0.0], [25.0, 100.0]];
+        let fitted = fit_svg_subpaths(&subpaths, [100.0, 100.0]);
+        assert_eq!(fitted.len(), 1);
+        assert!(fitted[0].closed);
+        for (got, want) in fitted[0].points.iter().zip(expected.iter()) {
+            assert!(
+                (got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9,
+                "got {got:?} want {want:?}"
+            );
+        }
+        let path_subpaths = vec![rastr_ir::path::PathSubpathV2 {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 20.0]],
+            closed: true,
+        }];
+        let fitted_path = fit_path_subpaths(&path_subpaths, [100.0, 100.0]);
+        assert_eq!(fitted_path.len(), 1);
+        assert!(fitted_path[0].closed);
+        for (got, want) in fitted_path[0].points.iter().zip(expected.iter()) {
+            assert!(
+                (got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9,
+                "got {got:?} want {want:?}"
+            );
+        }
+        assert!(fit_svg_subpaths(&[], [10.0, 10.0]).is_empty());
+        assert!(fit_path_subpaths(&[], [10.0, 10.0]).is_empty());
+
+        // The helper matches the placement produced by `render_svg_path_trimmed`.
+        let rendered = render_svg_path_trimmed(
+            "tri",
+            "M 0 0 L 10 0 L 0 20 Z",
+            Some(Rgb([255, 255, 255])),
+            None,
+            [100.0, 100.0],
+            SvgTrim::IDENTITY,
+        )
+        .map_err(|error| error.to_string())?;
+        let inside = rendered.pixels[40 * 100 + 40];
+        let outside = rendered.pixels[10 * 100 + 10];
+        assert!(
+            inside[3] > 0.99,
+            "inside pixel should be filled: {inside:?}"
+        );
+        assert!(
+            outside[3] < 0.01,
+            "outside pixel should be empty: {outside:?}"
+        );
         Ok(())
     }
 }

@@ -25,3 +25,4 @@ rastr-backend = { workspace = true }
 rastr-cache = { workspace = true }
 rastr-compiler = { workspace = true }
 rastr-ir = { workspace = true }
+serde_json = { workspace = true }

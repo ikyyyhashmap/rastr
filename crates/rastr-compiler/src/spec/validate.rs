@@ -10,6 +10,7 @@ use crate::scene3d::{LightSpec, NormalizedTransform3d};
 use crate::sim::SimulationSpec;
 use crate::transform::validate_parent_graph;
 use rastr_audio::{AudioFormat, validate_clips, validate_fx_chain};
+use rastr_ir::color::WorkingSpace;
 use rastr_ir::{FrameHeader, Rational, Rgb};
 use std::collections::{BTreeMap, HashSet};
 
@@ -141,6 +142,17 @@ impl SceneSpec {
             None => None,
         };
 
+        let working_space = match &self.working_space {
+            None => WorkingSpace::LinearRec709,
+            Some(token) => {
+                WorkingSpace::parse_token(token).ok_or_else(|| CompileError::InvalidGeometry {
+                    id: "<scene>".to_string(),
+                    message: format!(
+                        "unknown working_space `{token}`; expected `linear_rec709` or `acescg`"
+                    ),
+                })?
+            }
+        };
         let scene = NormalizedScene {
             width: self.canvas.width,
             height: self.canvas.height,
@@ -156,6 +168,7 @@ impl SceneSpec {
             fog,
             audio,
             audio_fx: self.fx.clone(),
+            working_space,
             base_dir: std::path::PathBuf::from("."),
         };
         Ok(scene)
@@ -1086,6 +1099,7 @@ fn validate_effect_stack(
                 EffectSpec::PrimaryGrade { .. }
                     | EffectSpec::Lut3D { .. }
                     | EffectSpec::Curves { .. }
+                    | EffectSpec::HslQualifier { .. }
                     | EffectSpec::CustomShader { .. }
             )
         {

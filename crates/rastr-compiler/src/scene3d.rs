@@ -723,6 +723,15 @@ pub struct DirectionalLightSpec {
     pub shadow_map_size: Option<u32>,
 }
 
+/// Default range for point lights declared without an explicit `range`.
+pub const DEFAULT_POINT_LIGHT_RANGE: f64 = 10.0;
+/// Default range for spot lights declared without an explicit `range`.
+pub const DEFAULT_SPOT_LIGHT_RANGE: f64 = 10.0;
+/// Default inner cone half-angle (degrees) for spot lights.
+pub const DEFAULT_SPOT_INNER_ANGLE_DEG: f64 = 20.0;
+/// Default outer cone half-angle (degrees) for spot lights.
+pub const DEFAULT_SPOT_OUTER_ANGLE_DEG: f64 = 35.0;
+
 /// Point light declaration.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -735,6 +744,232 @@ pub struct PointLightSpec {
     /// Light intensity multiplier.
     #[serde(default = "default_intensity")]
     pub intensity: f64,
+    /// Optional finite range cutoff (`> 0`); defaults to
+    /// [`DEFAULT_POINT_LIGHT_RANGE`] when omitted by PBR helpers.
+    #[serde(default)]
+    pub range: Option<f64>,
+}
+
+/// Spot light declaration.
+///
+/// The light is positioned at `pos`, points at `target`, and emits within a
+/// cone defined by `inner_angle_deg` (full intensity inside) and
+/// `outer_angle_deg` (zero outside) half-angles in degrees.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpotLightSpec {
+    /// Light position in world space.
+    pub pos: Vec3,
+    /// World-space look-at target (must differ from `pos`).
+    pub target: Vec3,
+    /// Light color `#rrggbb`.
+    #[serde(default = "default_light_color")]
+    pub color: String,
+    /// Light intensity multiplier.
+    #[serde(default = "default_intensity")]
+    pub intensity: f64,
+    /// Range cutoff (`> 0`).
+    #[serde(default = "default_spot_range")]
+    pub range: f64,
+    /// Inner cone half-angle in degrees (`0 < inner <= outer`).
+    #[serde(default = "default_spot_inner_angle_deg")]
+    pub inner_angle_deg: f64,
+    /// Outer cone half-angle in degrees (`inner <= outer <= 180`).
+    #[serde(default = "default_spot_outer_angle_deg")]
+    pub outer_angle_deg: f64,
+}
+
+fn default_spot_range() -> f64 {
+    DEFAULT_SPOT_LIGHT_RANGE
+}
+
+fn default_spot_inner_angle_deg() -> f64 {
+    DEFAULT_SPOT_INNER_ANGLE_DEG
+}
+
+fn default_spot_outer_angle_deg() -> f64 {
+    DEFAULT_SPOT_OUTER_ANGLE_DEG
+}
+
+/// Validated spot light with parsed RGB color and validated cone geometry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalizedSpotLight {
+    /// World position.
+    pub pos: Vec3,
+    /// World-space look-at target.
+    pub target: Vec3,
+    /// RGB color in `[0, 1]`.
+    pub color: [f64; 3],
+    /// Intensity multiplier.
+    pub intensity: f64,
+    /// Finite range cutoff (`> 0`).
+    pub range: f64,
+    /// Inner cone half-angle in degrees.
+    pub inner_angle_deg: f64,
+    /// Outer cone half-angle in degrees.
+    pub outer_angle_deg: f64,
+}
+
+/// Backend-mirror point light parameters for `rastr_backend::pbr::PointLightPbr`.
+///
+/// `rastr-compiler` cannot depend on `rastr-backend`; these fields match the
+/// PBR point light struct field-for-field so the lowering/emitter layer can map
+/// them directly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointLightPbrParams {
+    /// World position.
+    pub pos: Vec3,
+    /// Linear RGB color in `[0, 1]`.
+    pub color: [f64; 3],
+    /// Intensity multiplier.
+    pub intensity: f64,
+    /// Finite range cutoff (`> 0`).
+    pub range: f64,
+}
+
+/// Backend-mirror spot light parameters for `rastr_backend::pbr::SpotLightPbr`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotLightPbrParams {
+    /// World position.
+    pub pos: Vec3,
+    /// World-space look-at target.
+    pub target: Vec3,
+    /// Linear RGB color in `[0, 1]`.
+    pub color: [f64; 3],
+    /// Intensity multiplier.
+    pub intensity: f64,
+    /// Finite range cutoff (`> 0`).
+    pub range: f64,
+    /// Inner cone half-angle in degrees.
+    pub inner_angle_deg: f64,
+    /// Outer cone half-angle in degrees.
+    pub outer_angle_deg: f64,
+}
+
+impl PointLightSpec {
+    /// Validates the point light and returns backend-mirror PBR parameters.
+    pub fn pbr_params(&self) -> Result<PointLightPbrParams, CompileError> {
+        let normalized = LightSpec::Point(self.clone()).normalize()?;
+        let (pos, color, intensity, range) = match normalized {
+            NormalizedLight::Point {
+                pos,
+                color,
+                intensity,
+                range,
+            } => (pos, color, intensity, range),
+            other => {
+                return Err(CompileError::InvalidGeometry {
+                    id: "<lights>".to_string(),
+                    message: format!("expected normalized point light, got {other:?}"),
+                });
+            }
+        };
+        Ok(PointLightPbrParams {
+            pos,
+            color,
+            intensity,
+            range,
+        })
+    }
+}
+
+impl SpotLightSpec {
+    /// Validates and normalizes the spot light declaration.
+    pub fn normalize(&self) -> Result<NormalizedSpotLight, CompileError> {
+        let err = |message: String| CompileError::InvalidGeometry {
+            id: "<lights>".to_string(),
+            message,
+        };
+        for (i, component) in self.pos.iter().enumerate() {
+            if !component.is_finite() {
+                return Err(err(format!("spot light pos[{i}] must be finite")));
+            }
+        }
+        for (i, component) in self.target.iter().enumerate() {
+            if !component.is_finite() {
+                return Err(err(format!("spot light target[{i}] must be finite")));
+            }
+        }
+        let dir = v_normalize(v_sub(self.target, self.pos));
+        if v_dot(dir, dir) <= 1e-12 {
+            return Err(err(
+                "spot light target must differ from pos (zero cone direction)".to_string(),
+            ));
+        }
+        let color = parse_color("lights.color", &self.color).map(rgb_to_f64)?;
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(err(format!(
+                "light intensity must be finite and >= 0, found {}",
+                self.intensity
+            )));
+        }
+        if !self.range.is_finite() || self.range <= 0.0 {
+            return Err(err(format!(
+                "spot light range must be finite and > 0, found {}",
+                self.range
+            )));
+        }
+        if !self.inner_angle_deg.is_finite()
+            || !self.outer_angle_deg.is_finite()
+            || self.inner_angle_deg <= 0.0
+            || self.inner_angle_deg > self.outer_angle_deg
+            || self.outer_angle_deg > 180.0
+        {
+            return Err(err(format!(
+                "spot light angles must satisfy 0 < inner_angle_deg <= outer_angle_deg <= 180, found inner={} outer={}",
+                self.inner_angle_deg, self.outer_angle_deg
+            )));
+        }
+        Ok(NormalizedSpotLight {
+            pos: self.pos,
+            target: self.target,
+            color,
+            intensity: self.intensity,
+            range: self.range,
+            inner_angle_deg: self.inner_angle_deg,
+            outer_angle_deg: self.outer_angle_deg,
+        })
+    }
+
+    /// Validates the spot light and returns backend-mirror PBR parameters.
+    pub fn pbr_params(&self) -> Result<SpotLightPbrParams, CompileError> {
+        let normalized = self.normalize()?;
+        Ok(SpotLightPbrParams {
+            pos: normalized.pos,
+            target: normalized.target,
+            color: normalized.color,
+            intensity: normalized.intensity,
+            range: normalized.range,
+            inner_angle_deg: normalized.inner_angle_deg,
+            outer_angle_deg: normalized.outer_angle_deg,
+        })
+    }
+}
+
+impl NormalizedSpotLight {
+    /// Returns backend-mirror PBR parameters for this normalized spot light.
+    #[must_use]
+    pub fn pbr_params(&self) -> SpotLightPbrParams {
+        SpotLightPbrParams {
+            pos: self.pos,
+            target: self.target,
+            color: self.color,
+            intensity: self.intensity,
+            range: self.range,
+            inner_angle_deg: self.inner_angle_deg,
+            outer_angle_deg: self.outer_angle_deg,
+        }
+    }
+}
+
+/// Free-function helper deriving PBR point light parameters from a spec.
+pub fn point_light_pbr_params(spec: &PointLightSpec) -> Result<PointLightPbrParams, CompileError> {
+    spec.pbr_params()
+}
+
+/// Free-function helper deriving PBR spot light parameters from a spec.
+pub fn spot_light_pbr_params(spec: &SpotLightSpec) -> Result<SpotLightPbrParams, CompileError> {
+    spec.pbr_params()
 }
 
 /// Ambient light declaration.
@@ -764,6 +999,8 @@ pub enum LightSpec {
     Directional(DirectionalLightSpec),
     /// Positional point light.
     Point(PointLightSpec),
+    /// Positional spot light.
+    Spot(SpotLightSpec),
     /// Uniform ambient light.
     Ambient(AmbientLightSpec),
     /// HDR environment map light (`path` + optional `intensity`).
@@ -790,6 +1027,7 @@ impl<'de> Deserialize<'de> for LightSpec {
             "directional" => serde_yaml_ng::from_value::<DirectionalLightSpec>(payload)
                 .map(LightSpec::Directional),
             "point" => serde_yaml_ng::from_value::<PointLightSpec>(payload).map(LightSpec::Point),
+            "spot" => serde_yaml_ng::from_value::<SpotLightSpec>(payload).map(LightSpec::Spot),
             "ambient" => {
                 serde_yaml_ng::from_value::<AmbientLightSpec>(payload).map(LightSpec::Ambient)
             }
@@ -797,7 +1035,7 @@ impl<'de> Deserialize<'de> for LightSpec {
                 serde_yaml_ng::from_value::<EnvironmentSpec>(payload).map(LightSpec::Environment)
             }
             other => Err(de::Error::custom(format!(
-                "unknown light type `{other}`; expected directional, point, ambient, or environment"
+                "unknown light type `{other}`; expected directional, point, spot, ambient, or environment"
             ))),
         };
         parsed.map_err(de::Error::custom)
@@ -820,7 +1058,7 @@ pub enum NormalizedLight {
         /// Directional shadow-map edge length in texels.
         shadow_map_size: u32,
     },
-    /// Point light: world position, color, intensity.
+    /// Point light: world position, color, intensity, and range cutoff.
     Point {
         /// World position.
         pos: Vec3,
@@ -828,7 +1066,11 @@ pub enum NormalizedLight {
         color: [f64; 3],
         /// Intensity multiplier.
         intensity: f64,
+        /// Finite range cutoff (`> 0`).
+        range: f64,
     },
+    /// Spot light: world position, target, color, intensity, range, cone angles.
+    Spot(NormalizedSpotLight),
     /// Ambient light: color, intensity.
     Ambient {
         /// RGB color in `[0, 1]`.
@@ -897,12 +1139,27 @@ impl LightSpec {
                         return Err(err(format!("light pos[{i}] must be finite")));
                     }
                 }
+                if let Some(range) = spec.range {
+                    if !range.is_finite() || range <= 0.0 {
+                        return Err(err(format!(
+                            "point light range must be finite and > 0, found {range}"
+                        )));
+                    }
+                }
+                let range = spec.range.unwrap_or(DEFAULT_POINT_LIGHT_RANGE);
+                if !range.is_finite() || range <= 0.0 {
+                    return Err(err(format!(
+                        "point light range must be finite and > 0, found {range}"
+                    )));
+                }
                 Ok(NormalizedLight::Point {
                     pos: spec.pos,
                     color: check_color(&spec.color)?,
                     intensity: check_intensity(spec.intensity)?,
+                    range,
                 })
             }
+            Self::Spot(spec) => Ok(NormalizedLight::Spot(spec.normalize()?)),
             Self::Ambient(spec) => Ok(NormalizedLight::Ambient {
                 color: check_color(&spec.color)?,
                 intensity: check_intensity(spec.intensity)?,
@@ -1998,6 +2255,21 @@ pub fn render_model3d(
     Ok(buffer)
 }
 
+fn point_light_window_attenuation(distance: f64, range: f64) -> f64 {
+    if !distance.is_finite() || distance < 0.0 || !range.is_finite() || range <= 0.0 {
+        return 0.0;
+    }
+    let ratio = distance / range;
+    if ratio >= 1.0 {
+        return 0.0;
+    }
+    let ratio2 = ratio * ratio;
+    let ratio4 = ratio2 * ratio2;
+    let window = (1.0 - ratio4).clamp(0.0, 1.0);
+    let d2 = (distance * distance).max(1.0e-6);
+    (window * window) / d2
+}
+
 pub(crate) fn shade_pixel(
     material: &Material3d,
     base: [f64; 3],
@@ -2043,12 +2315,13 @@ pub(crate) fn shade_pixel(
                 pos,
                 color,
                 intensity,
+                range,
             } => {
                 let to_light = v_sub(*pos, world);
                 let dist2 = v_dot(to_light, to_light);
                 let dist = sqrt_f64(dist2.max(0.0));
                 let l = v_normalize(to_light);
-                let attenuation = 1.0 / (1.0 + 0.05 * dist2);
+                let attenuation = point_light_window_attenuation(dist, *range);
                 let ndl = v_dot(normal, l).max(0.0);
                 for c in 0..3 {
                     diffuse[c] += color[c] * intensity * ndl * attenuation;
@@ -2060,7 +2333,35 @@ pub(crate) fn shade_pixel(
                         specular[c] += color[c] * intensity * spec * attenuation;
                     }
                 }
-                let _ = dist;
+            }
+            NormalizedLight::Spot(spot) => {
+                let to_light = v_sub(spot.pos, world);
+                let dist2 = v_dot(to_light, to_light);
+                let dist = sqrt_f64(dist2.max(0.0));
+                let l = v_normalize(to_light);
+                let axis = v_normalize(v_sub(spot.target, spot.pos));
+                let cos_angle = v_dot(axis, [-l[0], -l[1], -l[2]]);
+                let (sin_i, cos_i) = crate::math::sin_cos_deg(spot.inner_angle_deg);
+                let (sin_o, cos_o) = crate::math::sin_cos_deg(spot.outer_angle_deg);
+                let _ = (sin_i, sin_o);
+                let cone = if (cos_i - cos_o).abs() <= 1e-12 {
+                    if cos_angle >= cos_o { 1.0 } else { 0.0 }
+                } else {
+                    let t = ((cos_angle - cos_o) / (cos_i - cos_o)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let attenuation = point_light_window_attenuation(dist, spot.range) * cone;
+                let ndl = v_dot(normal, l).max(0.0);
+                for c in 0..3 {
+                    diffuse[c] += spot.color[c] * spot.intensity * ndl * attenuation;
+                }
+                if material.shading == Shading::BlinnPhong && ndl > 0.0 {
+                    let half = v_normalize(v_add(l, view));
+                    let spec = pow_f64(v_dot(normal, half).max(0.0), material.shininess);
+                    for c in 0..3 {
+                        specular[c] += spot.color[c] * spot.intensity * spec * attenuation;
+                    }
+                }
             }
             NormalizedLight::Environment(_) => {}
         }
@@ -2281,6 +2582,44 @@ elements:
         let center = (32 * 64 + 32) * 3;
         assert_eq!(&pixels[center..center + 3], &[255, 255, 255]);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn spot_and_point_specs_normalize_to_pbr_params() -> Result<(), Box<dyn std::error::Error>> {
+        let point: PointLightSpec = serde_yaml_ng::from_str("pos: [1, 2, 3]\nrange: 5")?;
+        let point_params = point.pbr_params()?;
+        assert_eq!(point_params.pos, [1.0, 2.0, 3.0]);
+        assert_eq!(point_params.color, [1.0, 1.0, 1.0]);
+        assert_eq!(point_params.range, 5.0);
+        let default_point: PointLightSpec = serde_yaml_ng::from_str("pos: [1, 2, 3]")?;
+        assert_eq!(default_point.pbr_params()?.range, DEFAULT_POINT_LIGHT_RANGE);
+        let bad_range: PointLightSpec = serde_yaml_ng::from_str("pos: [0, 0, 0]\nrange: 0")?;
+        assert!(bad_range.pbr_params().is_err());
+
+        let spot: SpotLightSpec = serde_yaml_ng::from_str(
+            "pos: [0, 0, 5]\ntarget: [0, 0, 0]\nrange: 8\ninner_angle_deg: 10\nouter_angle_deg: 25",
+        )?;
+        let normalized = spot.normalize()?;
+        assert_eq!(normalized.color, [1.0, 1.0, 1.0]);
+        assert_eq!(normalized.intensity, 1.0);
+        let spot_params = spot_light_pbr_params(&spot)?;
+        assert_eq!(spot_params.target, [0.0, 0.0, 0.0]);
+        assert_eq!(spot_params.range, 8.0);
+        assert_eq!(spot_params.inner_angle_deg, 10.0);
+        assert_eq!(spot_params.outer_angle_deg, 25.0);
+        assert_eq!(normalized.pbr_params(), spot_params);
+        // Unknown YAML fields fail loudly.
+        let unknown: Result<SpotLightSpec, _> =
+            serde_yaml_ng::from_str("pos: [0, 0, 5]\ntarget: [0, 0, 0]\nbogus: 1");
+        assert!(unknown.is_err());
+        // Invalid cone geometry and degenerate direction fail loudly.
+        let mut invalid = spot.clone();
+        invalid.inner_angle_deg = 30.0;
+        assert!(invalid.normalize().is_err());
+        let mut degenerate = spot;
+        degenerate.target = degenerate.pos;
+        assert!(degenerate.normalize().is_err());
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | Field            | Size  | Format         | Description                                                                         |
 |------------------|-------|----------------|-------------------------------------------------------------------------------------|
 | Magic            | 4 bytes | `b"RBV2"`      | Fixed identifier for v0.2 binary format.                                            |
-| Version          | 2 bytes | u16 LE         | Must be `2`. Decoders must reject version != 2 with `IrError::UnsupportedVersion`. |
+| Version          | 2 bytes | u16 LE         | Must be `3` (`V2_FORMAT_VERSION = 3`; Wave A extended `set_lighting`/`draw_mesh3d`). Decoders reject version != 3 with `IrError::UnsupportedV2Version`. |
 | Width            | 4 bytes | u32 LE         | Framebuffer width in pixels; must be non-zero.                                      |
 | Height           | 4 bytes | u32 LE         | Framebuffer height in pixels; must be non-zero.                                     |
 | Frame index      | 8 bytes | u64 LE        | Zero-based integer frame index.                                                     |
@@ -32,9 +32,11 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | 0x08 | `push_target` | (no additional fields)                                                                                                                                                              |
 | 0x09 | `pop_target`  | (no additional fields)                                                                                                                                                              |
 | 0x0D | `set_velocity` | `corners: [[f64; 2] LE; 4]` (per-corner screen-space velocity in pixels per frame for `TL, TR, BR, BL`; applies to the immediately following `draw_quad3d`)                       |
-| 0x0E | `set_lighting` | `has_directional: u8`, optional `dir: [f64;3] LE, color: [f64;3] LE, intensity: f64 LE, cast_shadow: u8`, `ambient_color: [f64;3] LE, ambient_intensity: f64 LE, shadow_map_size: u32 LE`, `has_environment: u8`, optional `environment_map: u32 LE, environment_intensity: f64 LE` |
-| 0x0F | `draw_mesh3d` | `mesh: u32 LE, transform: [f64;16] LE (row-major affine 4x4), base_color: [f64;3] LE, metallic: f64 LE, roughness: f64 LE, emissive: [f64;3] LE, opacity: u8, depth_test: u8, base_color_texture: Option<u32>, metallic_roughness_texture: Option<u32>, normal_map: Option<u32>, normal_scale: f64 LE` |
+| 0x0E | `set_lighting` | `has_directional: u8`, optional `dir/color/intensity/cast_shadow`, `ambient_color/intensity`, `shadow_map_size`, `has_environment: u8`, optional `environment map/intensity`, then Appended in v3: `point_count: u32` + 8 f64 per point (`pos xyz, color rgb, intensity, range`) and `spot_count: u32` + 13 f64 per spot (`pos xyz, target xyz, color rgb, intensity, range, inner_angle_deg, outer_angle_deg`) |
+| 0x0F | `draw_mesh3d` | `mesh: u32 LE, transform: [f64;16] LE, base_color[3], metallic, roughness, emissive[3], opacity: u8, depth_test: u8, base_color_texture: Option<u32>, metallic_roughness_texture: Option<u32>, normal_map: Option<u32>, normal_scale: f64 LE`, then v3 appended `has_velocity: u8` (+ optional `velocity.x: f64 LE, velocity.y: f64 LE` screen pixels/frame written to the velocity buffer) |
 | 0x10 | `draw_custom3d` | `shader: u32 LE, instances: u32 LE, seed: u64 LE, bounds_min: [f64;3] LE, bounds_max: [f64;3] LE, size_world: f64 LE, speed: f64 LE, params: [f64;16] LE, depth_test: u8` |
+| 0x11 | `draw_path` | `path: u32 LE`, `has_fill: u8` (+`fill: [u8;4]`), `has_stroke: u8` (+`stroke: [u8;4]`), `stroke_width: f64 LE`, `join: u8` (0 miter,1 round,2 bevel), `cap: u8` (0 butt,1 round,2 square), `dash_count: u32 LE`, `dash: [f64; dash_count] LE`, `dash_offset: f64 LE`, `trim_start: f64 LE`, `trim_end: f64 LE`, `opacity: u8` (straight-alpha 4x4 supersampled canvas fill+stroke, nonzero winding; see `specs/wave-a/track3.md`) |
+| 0x12 | `working_space` | `space: u8` (0 `linear_rec709`, 1 `acescg`); converts the active linear-HDR accumulation buffer from the current working space to `space` (multiple conversion ops are allowed and paired around grading) |
 
 ### Validation at decode time
 
@@ -95,7 +97,7 @@ Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. 
 | `id`             | `u32`           | Pool slot index.                                                              |
 
 `.rseq` v2 containers serialize `ResourcePoolV2.meshes` and `ResourcePoolV2.shaders`
-(format version 6) as Zstd-compressed little-endian `u32`/`f64` streams
+(format version 7) as Zstd-compressed little-endian `u32`/`f64` streams
 (`vertex_count`, vertices, `index_count`, indices, `normal_count`, normals,
 `texcoord_count`, texcoords, `tangent_count`, tangents; then `shader_count`, per shader `id u32`, `stage u8`,
 `raw_len u64`, `stored_len u64`, WGSL UTF-8 bytes) alongside textures, 3D LUTs, and curve LUTs.
@@ -142,7 +144,29 @@ quoted `TITLE`, required `LUT_3D_SIZE`, optional `DOMAIN_MIN`/`DOMAIN_MAX`
 lines. Unknown directives, `LUT_1D_SIZE`, duplicates, non-finite values,
 inverted domains, bad sizes, and wrong entry counts fail loudly with line
 numbers. Inputs outside the domain clamp to the cube border; interpolation is
-deterministic trilinear in red, green, blue order (mirrored by WGSL).
+deterministic trilinear (default) or tetrahedral (opt-in per op / YAML `interpolation`), mirrored by WGSL.
+
+### Vector path resources (`ResourcePoolV2.paths`)
+
+`PathV2 { id, subpaths: Vec<PathSubpathV2{points: Vec<[f64;2]>, closed}>, sha256 }`
+is content-addressed over its subpath geometry. Every polyline has >= 2 finite
+points, the pool enforces `id == slot`, and `OpV2::DrawPath(DrawPathV2)` carries
+straight RGBA fill/stroke colors, stroke width, join/cap tokens, dash array +
+offset, trim start/end, and opacity. CPU golden tessellation/trim/dash/join/cap
+lives in `rastr_ir::path::prepare_path` and is mirrored pixel-for-pixel by the
+WGSL 4x4 supersampled path shader (see `specs/wave-a/track3.md`).
+
+### Hue curve LUT resources (`ResourcePoolV2.hue_curves`)
+
+`HueCurveLutV2 { id, size (2..=4096), values: [[sat_multiplier, hue_offset_turns]; size], sha256 }`
+is content-addressed over sample bits. `sat_multiplier` is validated in
+`[0, 2]` (identity 1.0) and `hue_offset_turns` in `[-1, 1]` (identity 0.0).
+
+### `.rseq` v2 resource serialization (format version 7)
+
+`RSEQ_V2_VERSION` is 7. In addition to textures/environments/luts/curves/meshes/shaders,
+the container serializes `hue_curves` (Zstd little-endian `f64` pairs) and
+`paths` (subpath count, closed byte, point count, `f64 x/y` pairs, SHA-256).
 
 ### WGSL shader resources (`ResourcePoolV2.shaders`)
 
@@ -321,9 +345,13 @@ The CPU golden executor and the WGSL GPU executor implement the same clean-room 
 `.rir` v0.2 canonical text:
 
 ```text
-set_lighting <0|1> <dir x> <dir y> <dir z> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size> <env_id|none> <env_intensity>
-draw_mesh3d <mesh_id> <16 transform f64> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale>
+set_lighting <0|1> <dir x> <dir y> <dir z> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size> <env_id|none> <env_intensity> <point_count> <8 f64 per point> <spot_count> <13 f64 per spot>
+draw_mesh3d <mesh_id> <16 transform f64> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale> <velocity none|<dx> <dy>>
+working_space <linear_rec709|acescg>
+draw_path <path_id> <fill|none> <stroke|none> <stroke_width> <join> <cap> <dash|none> <dash_offset> <trim_start> <trim_end> <opacity>
 ```
+
+`postop` tokens added: `postop lut3d <lut_id> <strength> <trilinear|tetrahedral>`, `postop hue_curves <lut_id>`, `postop hsl_qualifier <hue_center_deg> <hue_range_deg> <sat_min> <sat_max> <luma_min> <luma_max> <softness> <alpha|alpha_inverted|luma|luma_inverted>`.
 
 With directional presence `0`, all directional fields must be zero; with `1`, `dir`/`color`/`intensity`/`cast` are encoded explicitly. Environment token `none` requires intensity `0.0`. `draw_mesh3d` and `set_lighting` round-trip byte-for-byte through `disasm_v2` / `asm_v2`.
 
@@ -373,6 +401,12 @@ Display-space deterministic ops added in this phase:
 - `FilmGrain { amount }` — stateless monochrome additive grain on straight RGB: `delta = (unit * 2 - 1) * amount` where `unit = mix32(...) & 0x00FFFFFF / 16777215` is a 32-bit integer avalanche hash of `(frame_seed, x, y)` and `frame_seed = low32(frame_index) ^ high32(frame_index) * 0x9e3779b9`. `amount` in `[0, 1]`; `0` is a bit-identical identity.
 - `ChromaticAberration { strength }` — radial lateral chromatic aberration: for each pixel center offset `d` from the frame center, `shift = strength * clamp(|d| / half_diagonal, 0, 1)`, red is bilinearly resampled at `center + d * (1 + shift)` and blue at `center + d * (1 - shift)`, green and alpha come from the center pixel. `strength` in `[0, 1]`; `0` is a bit-identical identity.
 
+Wave A color additions:
+- `Lut3D { lut_id, strength, interpolation }` — `interpolation` token `trilinear` (default) or `tetrahedral`, persisted as a trailing byte on post-op tag 13 and printed as `postop lut3d <lut_id> <strength> <trilinear|tetrahedral>`; CPU/WGSL tetrahedral selection uses the six face branches documented in `specs/wave-a/track2.md`.
+- `HueCurves { lut_id }` — post-op tag 18, linear-HDR HSL hue rotation from the Hue-vs-Hue curve plus saturation scaling from the Hue-vs-Sat curve (pool `ResourcePoolV2.hue_curves`).
+- `HslQualifier { hue_center_deg, hue_range_deg, sat_min, sat_max, luma_min, luma_max, softness, matte_mode }` — post-op tag 19, display-space chroma-key matte generator using `MatteMode` semantics (`alpha`, `alpha_inverted`, `luma`, `luma_inverted`).
+- `SetWorkingSpace` opcode 0x12 with `WorkingSpace` `linear_rec709`/`acescg` gates the same GradingKind path as above; default `linear_rec709` emits no conversion ops so existing output remains bit-identical.
+
 `ColorGrade`, `Lut3D`, and `Curves` are linear-HDR operations and require an active `BeginShutter` accumulation; using them on the display canvas fails loudly. In `.rir` text they disassemble to `postop color_grade <12 values>`, `postop lut3d <lut_id> <strength>`, and `postop curves <lut_id> <true|false>`.
 
 Global YAML `post_effects` map `primary_grade` (aliases `primary_color_grade`, `lift_gamma_gain`, `color_wheels`; `color_grade` also maps here when any of `lift`/`gamma`/`gain`/`offset` is supplied as a color-wheel field) to `ColorGrade`, `lut3d` (aliases `cube_lut`, `lut`; `path` resolved against the scene base dir) to `Lut3D`, and `curves` (`rgb` and/or `luma` monotonic control points) to `Curves`. They are emitted in the linear-HDR chain before `ToneMap`; remaining display effects are emitted after `ToneMap` in declared order. When a scene has no physical camera optics but uses linear grading, the emitter wraps rendering in a single-sample shutter accumulation. `--plan` prints the exact linear math for each global post effect.
@@ -393,7 +427,7 @@ Display-space post operations (on the active display canvas) are:
 
 The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`, `postop custom_shader <shader_id> <16 f64 params>`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass. `draw_custom3d <shader_id> <instances> <seed> <min x y z> <max x y z> <size_world> <speed> <16 params> <depth_on|depth_off>` encodes the scene_3d instanced pass.
 
-### `.rseq` v2 GOP + delta encoding (format version 6)
+### `.rseq` v2 GOP + delta encoding (format version 7)
 
 Header after `frame_count` carries `gop_size: u32` (> 0) and `gop_count: u32`
 (`ceil(frame_count / gop_size)`), followed by pools (textures, environments,

@@ -12,6 +12,9 @@
 //!
 //! See `specs/ir-v0.2.md` for the normative specification.
 
+use crate::color::{HslQualifier, QualifierMatteMode, WorkingSpace};
+use crate::lut::LutInterpolation;
+use crate::path::{DrawPathV2, LineCap, LineJoin, PathV2};
 pub use crate::shader::{MAX_SHADER_SOURCE_BYTES, ShaderStageV2, ShaderV2};
 use crate::{FrameHeader, IrError, Rational};
 use sha2::{Digest, Sha256};
@@ -20,7 +23,7 @@ use sha2::{Digest, Sha256};
 pub const V2_MAGIC: [u8; 4] = *b"RBV2";
 
 /// Current `.rbc` v0.2 format version.
-pub const V2_FORMAT_VERSION: u16 = 2;
+pub const V2_FORMAT_VERSION: u16 = 3;
 
 /// Fixed size of the `.rbc` v0.2 header in bytes.
 pub const V2_HEADER_LEN: usize = 34;
@@ -66,6 +69,15 @@ pub const OPCODE_V2_SET_LIGHTING: u8 = 0x0E;
 pub const OPCODE_V2_DRAW_MESH3D: u8 = 0x0F;
 /// Opcode tag for [`OpV2::DrawCustom3D`].
 pub const OPCODE_V2_DRAW_CUSTOM3D: u8 = 0x10;
+/// Opcode tag for [`OpV2::DrawPath`].
+pub const OPCODE_V2_DRAW_PATH: u8 = 0x11;
+/// Opcode tag for [`OpV2::SetWorkingSpace`].
+pub const OPCODE_V2_SET_WORKING_SPACE: u8 = 0x12;
+
+/// Maximum number of point lights accepted by [`LightingV2`].
+pub const MAX_POINT_LIGHTS_V2: usize = 32;
+/// Maximum number of spot lights accepted by [`LightingV2`].
+pub const MAX_SPOT_LIGHTS_V2: usize = 32;
 
 /// Maximum number of instances allowed in one [`OpV2::DrawCustom3D`].
 pub const MAX_CUSTOM3D_INSTANCES: u32 = 4096;
@@ -681,6 +693,8 @@ pub enum PostOpV2 {
         lut_id: u32,
         /// Linear mix strength `0..=1` between input (`0`) and LUT output (`1`).
         strength: f64,
+        /// LUT interpolation kernel (`trilinear` default or `tetrahedral`).
+        interpolation: LutInterpolation,
     },
     /// Linear-light 1D RGB / Luma curve lookup from
     /// [`ResourcePoolV2::curves`].
@@ -689,6 +703,32 @@ pub enum PostOpV2 {
         lut_id: u32,
         /// When true, the luma curve is applied after the RGB curves.
         luma: bool,
+    },
+    /// Linear-light Hue-vs-Sat and Hue-vs-Hue parametric curves from
+    /// [`ResourcePoolV2::hue_curves`].
+    HueCurves {
+        /// Pool slot index of the baked hue curve LUT resource.
+        lut_id: u32,
+    },
+    /// Display-space HSL qualifier / chroma-key matte generator integrated
+    /// with the four existing matte modes.
+    HslQualifier {
+        /// Hue selection center in degrees (`[0, 360]`).
+        hue_center_deg: f64,
+        /// Hue selection half-width in degrees (`(0, 180]`).
+        hue_range_deg: f64,
+        /// Lower saturation bound (`[0, 1]`).
+        sat_min: f64,
+        /// Upper saturation bound (`[0, 1]`, `> sat_min`).
+        sat_max: f64,
+        /// Lower Rec.709 luminance bound (`[0, 1]`).
+        luma_min: f64,
+        /// Upper Rec.709 luminance bound (`[0, 1]`, `> luma_min`).
+        luma_max: f64,
+        /// Soft-edge falloff width (`[0, 1]`).
+        softness: f64,
+        /// Matte extraction mode.
+        matte_mode: QualifierMatteMode,
     },
     /// Deterministic display-space film grain.
     ///
@@ -806,6 +846,42 @@ pub struct LightingV2 {
     pub environment: Option<EnvironmentRefV2>,
     /// Square shadow-map resolution in texels.
     pub shadow_map_size: u32,
+    /// Deterministic point lights with inverse-square + smooth range cutoff.
+    pub point_lights: Vec<PointLightV2>,
+    /// Deterministic spot lights with range attenuation + smooth cone falloff.
+    pub spot_lights: Vec<SpotLightV2>,
+}
+
+/// Positional point light for physically-based mesh shading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointLightV2 {
+    /// World-space light position.
+    pub pos: [f64; 3],
+    /// Linear RGB light color (each channel finite and `>= 0`).
+    pub color: [f64; 3],
+    /// Non-negative radiance multiplier.
+    pub intensity: f64,
+    /// Finite positive range cutoff.
+    pub range: f64,
+}
+
+/// Positional spot light for physically-based mesh shading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpotLightV2 {
+    /// World-space light position.
+    pub pos: [f64; 3],
+    /// World-space cone target (must differ from `pos`).
+    pub target: [f64; 3],
+    /// Linear RGB light color (each channel finite and `>= 0`).
+    pub color: [f64; 3],
+    /// Non-negative radiance multiplier.
+    pub intensity: f64,
+    /// Finite positive range cutoff.
+    pub range: f64,
+    /// Inner cone half-angle in degrees (`0 < inner <= outer`).
+    pub inner_angle_deg: f64,
+    /// Outer cone half-angle in degrees (`inner <= outer <= 180`).
+    pub outer_angle_deg: f64,
 }
 
 /// Metallic/roughness PBR material parameters for [`DrawMesh3DV2`].
@@ -876,6 +952,9 @@ pub struct DrawMesh3DV2 {
     pub opacity: u8,
     /// When true, participate in the shared Z-buffer.
     pub depth_test: bool,
+    /// Optional per-object screen-space velocity in pixels per frame
+    /// (written to the velocity buffer for `VelocityMotionBlur`).
+    pub velocity: Option<[f64; 2]>,
 }
 
 /// A single undrawn instruction in a v0.2 frame program.
@@ -941,6 +1020,13 @@ pub enum OpV2 {
     /// Renders instanced depth-tested 3D billboards with a `scene_3d` custom
     /// WGSL shader.
     DrawCustom3D(DrawCustom3DV2),
+    /// Rasterizes an anti-aliased vector path in canvas pixel coordinates.
+    DrawPath(DrawPathV2),
+    /// Declares the linear working space for subsequent linear-HDR ops.
+    SetWorkingSpace {
+        /// Requested linear working space.
+        space: WorkingSpace,
+    },
     /// Composites another render target onto the active canvas.
     CompositeTarget {
         /// Source target identifier.
@@ -998,6 +1084,7 @@ impl ProgramV2 {
         let mut target_depth: usize = 0;
         let mut max_target_id: usize = 0;
         let mut lighting_set = false;
+        let mut working_space_seen = false;
         for (op_index, op) in self.ops.iter().enumerate() {
             match op {
                 OpV2::Clear { .. } => {}
@@ -1073,6 +1160,16 @@ impl ProgramV2 {
                     }
                     validate_custom3d_draw(op_index, draw)?;
                 }
+                OpV2::DrawPath(draw) => {
+                    draw.validate().map_err(|error| IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_path: {}", error.message),
+                    })?;
+                }
+                OpV2::SetWorkingSpace { space } => {
+                    let _ = space;
+                    working_space_seen = true;
+                }
                 OpV2::PushTarget => {
                     if target_depth >= MAX_TARGET_DEPTH {
                         return Err(IrError::InvalidOpV2 {
@@ -1126,6 +1223,7 @@ impl ProgramV2 {
                 OpV2::EndShutterSample => {}
             }
         }
+        let _ = working_space_seen;
         if target_depth != 0 {
             return Err(IrError::InvalidOpV2 {
                 op_index: self.ops.len().saturating_sub(1),
@@ -1190,6 +1288,27 @@ impl ProgramV2 {
                     return Err(IrError::InvalidOpV2 {
                         op_index,
                         message: format!("curves references missing curve lut pool slot {lut_id}"),
+                    });
+                }
+            }
+            if let OpV2::PostOp(PostOpV2::HueCurves { lut_id }) = op {
+                if pool.hue_curve_lut(*lut_id).is_none() {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "hue_curves references missing curve lut pool slot {lut_id}"
+                        ),
+                    });
+                }
+            }
+            if let OpV2::DrawPath(draw) = op {
+                if pool.path(draw.path).is_none() {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_path references missing path pool slot {}",
+                            draw.path
+                        ),
                     });
                 }
             }
@@ -1503,6 +1622,126 @@ fn validate_lighting(op_index: usize, lighting: &LightingV2) -> Result<(), IrErr
             });
         }
     }
+    if lighting.point_lights.len() > MAX_POINT_LIGHTS_V2 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "set_lighting point_lights count {} exceeds maximum {MAX_POINT_LIGHTS_V2}",
+                lighting.point_lights.len()
+            ),
+        });
+    }
+    for (index, point) in lighting.point_lights.iter().enumerate() {
+        if point.pos.iter().any(|value| !value.is_finite()) {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!("set_lighting point_lights[{index}] pos must be finite"),
+            });
+        }
+        for (channel, value) in point.color.iter().enumerate() {
+            if !value.is_finite() || *value < 0.0 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "set_lighting point_lights[{index}] color channel {channel} must be finite and >= 0, found {value}"
+                    ),
+                });
+            }
+        }
+        if !point.intensity.is_finite() || point.intensity < 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting point_lights[{index}] intensity must be finite and >= 0, found {}",
+                    point.intensity
+                ),
+            });
+        }
+        if !point.range.is_finite() || point.range <= 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting point_lights[{index}] range must be finite and > 0, found {}",
+                    point.range
+                ),
+            });
+        }
+    }
+    if lighting.spot_lights.len() > MAX_SPOT_LIGHTS_V2 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "set_lighting spot_lights count {} exceeds maximum {MAX_SPOT_LIGHTS_V2}",
+                lighting.spot_lights.len()
+            ),
+        });
+    }
+    for (index, spot) in lighting.spot_lights.iter().enumerate() {
+        if spot.pos.iter().any(|value| !value.is_finite())
+            || spot.target.iter().any(|value| !value.is_finite())
+        {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!("set_lighting spot_lights[{index}] pos and target must be finite"),
+            });
+        }
+        let axis = [
+            spot.target[0] - spot.pos[0],
+            spot.target[1] - spot.pos[1],
+            spot.target[2] - spot.pos[2],
+        ];
+        let len_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting spot_lights[{index}] target must differ from pos, length^2={len_sq}"
+                ),
+            });
+        }
+        for (channel, value) in spot.color.iter().enumerate() {
+            if !value.is_finite() || *value < 0.0 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "set_lighting spot_lights[{index}] color channel {channel} must be finite and >= 0, found {value}"
+                    ),
+                });
+            }
+        }
+        if !spot.intensity.is_finite() || spot.intensity < 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting spot_lights[{index}] intensity must be finite and >= 0, found {}",
+                    spot.intensity
+                ),
+            });
+        }
+        if !spot.range.is_finite() || spot.range <= 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting spot_lights[{index}] range must be finite and > 0, found {}",
+                    spot.range
+                ),
+            });
+        }
+        if !spot.inner_angle_deg.is_finite()
+            || !spot.outer_angle_deg.is_finite()
+            || spot.inner_angle_deg <= 0.0
+            || spot.inner_angle_deg > spot.outer_angle_deg
+            || spot.outer_angle_deg > 180.0
+        {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting spot_lights[{index}] angles must satisfy 0 < inner <= outer <= 180, found inner={} outer={}",
+                    spot.inner_angle_deg, spot.outer_angle_deg
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1597,6 +1836,14 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
                 material.normal_scale
             ),
         });
+    }
+    if let Some(velocity) = mesh.velocity {
+        if velocity.iter().any(|value| !value.is_finite()) {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: "draw_mesh3d velocity must be finite".to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -1799,7 +2046,33 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
             }
             vec![*strength]
         }
-        PostOpV2::Curves { .. } => Vec::new(),
+        PostOpV2::Curves { .. } | PostOpV2::HueCurves { .. } => Vec::new(),
+        PostOpV2::HslQualifier {
+            hue_center_deg,
+            hue_range_deg,
+            sat_min,
+            sat_max,
+            luma_min,
+            luma_max,
+            softness,
+            ..
+        } => {
+            HslQualifier {
+                hue_center_deg: *hue_center_deg,
+                hue_range_deg: *hue_range_deg,
+                sat_min: *sat_min,
+                sat_max: *sat_max,
+                luma_min: *luma_min,
+                luma_max: *luma_max,
+                softness: *softness,
+            }
+            .validate()
+            .map_err(|message| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("hsl qualifier {message}"),
+            })?;
+            Vec::new()
+        }
         PostOpV2::FilmGrain { amount } => {
             if !amount.is_finite() || !(0.0..=1.0).contains(amount) {
                 return Err(IrError::InvalidOpV2 {
@@ -1990,10 +2263,15 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
                 write_f64(out, *value);
             }
         }
-        PostOpV2::Lut3D { lut_id, strength } => {
+        PostOpV2::Lut3D {
+            lut_id,
+            strength,
+            interpolation,
+        } => {
             out.push(13);
             write_u32(out, *lut_id);
             write_f64(out, *strength);
+            out.push(interpolation.to_u8());
         }
         PostOpV2::Curves { lut_id, luma } => {
             out.push(14);
@@ -2016,6 +2294,34 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
                     write_f64(out, *value);
                 }
             }
+        }
+        PostOpV2::HueCurves { lut_id } => {
+            out.push(18);
+            write_u32(out, *lut_id);
+        }
+        PostOpV2::HslQualifier {
+            hue_center_deg,
+            hue_range_deg,
+            sat_min,
+            sat_max,
+            luma_min,
+            luma_max,
+            softness,
+            matte_mode,
+        } => {
+            out.push(19);
+            for value in [
+                *hue_center_deg,
+                *hue_range_deg,
+                *sat_min,
+                *sat_max,
+                *luma_min,
+                *luma_max,
+                *softness,
+            ] {
+                write_f64(out, value);
+            }
+            out.push(matte_mode.to_u8());
         }
     }
 }
@@ -2162,10 +2468,23 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
                 offset: channels[3],
             })
         }
-        13 => Ok(PostOpV2::Lut3D {
-            lut_id: cursor.read_u32("lut3d lut_id")?,
-            strength: read_f(cursor, "lut3d strength")?,
-        }),
+        13 => {
+            let lut_id = cursor.read_u32("lut3d lut_id")?;
+            let strength = read_f(cursor, "lut3d strength")?;
+            let interp_byte = cursor.read_u8("lut3d interpolation")?;
+            let interpolation =
+                LutInterpolation::from_u8(interp_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "lut3d interpolation byte {interp_byte} is not a valid interpolation"
+                    ),
+                })?;
+            Ok(PostOpV2::Lut3D {
+                lut_id,
+                strength,
+                interpolation,
+            })
+        }
         14 => Ok(PostOpV2::Curves {
             lut_id: cursor.read_u32("curves lut_id")?,
             luma: match cursor.read_u8("curves luma flag")? {
@@ -2194,6 +2513,36 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
                 }
             }
             Ok(PostOpV2::CustomShader { shader_id, params })
+        }
+        18 => Ok(PostOpV2::HueCurves {
+            lut_id: cursor.read_u32("hue_curves lut_id")?,
+        }),
+        19 => {
+            let hue_center_deg = read_f(cursor, "hsl_qualifier hue_center_deg")?;
+            let hue_range_deg = read_f(cursor, "hsl_qualifier hue_range_deg")?;
+            let sat_min = read_f(cursor, "hsl_qualifier sat_min")?;
+            let sat_max = read_f(cursor, "hsl_qualifier sat_max")?;
+            let luma_min = read_f(cursor, "hsl_qualifier luma_min")?;
+            let luma_max = read_f(cursor, "hsl_qualifier luma_max")?;
+            let softness = read_f(cursor, "hsl_qualifier softness")?;
+            let matte_byte = cursor.read_u8("hsl_qualifier matte_mode")?;
+            let matte_mode =
+                QualifierMatteMode::from_u8(matte_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "hsl_qualifier matte_mode byte {matte_byte} is not a valid matte mode"
+                    ),
+                })?;
+            Ok(PostOpV2::HslQualifier {
+                hue_center_deg,
+                hue_range_deg,
+                sat_min,
+                sat_max,
+                luma_min,
+                luma_max,
+                softness,
+                matte_mode,
+            })
         }
         other => Err(IrError::InvalidOpV2 {
             op_index,
@@ -2664,6 +3013,24 @@ impl Lut3DV2 {
             rgb,
         )
     }
+
+    /// Samples this LUT with an explicit deterministic interpolation kernel.
+    pub fn sample_with(
+        &self,
+        interpolation: LutInterpolation,
+        rgb: [f64; 3],
+    ) -> Result<[f64; 3], crate::lut::LutError> {
+        match interpolation {
+            LutInterpolation::Trilinear => self.sample(rgb),
+            LutInterpolation::Tetrahedral => crate::lut::tetrahedral_sample(
+                self.size,
+                self.domain_min,
+                self.domain_max,
+                &self.values,
+                rgb,
+            ),
+        }
+    }
 }
 
 fn lut3d_hash(
@@ -2804,6 +3171,95 @@ fn sample_curve_channel(values: &[[f64; 4]], channel: usize, input: f64) -> f64 
 }
 
 fn curve_lut_hash(size: u32, values: &[[f64; 4]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    for entry in values {
+        for value in entry {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// A content-addressed Hue-vs-Sat / Hue-vs-Hue curve lookup table resource.
+///
+/// Each sample stores `[hue_vs_sat_multiplier, hue_vs_hue_offset_turns]` for
+/// input hue fraction `i / (size - 1)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HueCurveLutV2 {
+    /// Pool slot index (must equal the position in [`ResourcePoolV2::hue_curves`]).
+    pub id: u32,
+    /// Number of baked samples (`2..=4096`).
+    pub size: u32,
+    /// Baked `[sat_multiplier, hue_offset_turns]` samples.
+    pub values: Vec<[f64; 2]>,
+    /// SHA-256 content address over size and table values.
+    pub sha256: [u8; 32],
+}
+
+impl HueCurveLutV2 {
+    /// Constructs a validated hue curve LUT resource.
+    pub fn new(id: u32, size: u32, values: Vec<[f64; 2]>) -> Result<Self, IrError> {
+        let sha256 = hue_curve_lut_hash(size, &values);
+        let curve = Self {
+            id,
+            size,
+            values,
+            sha256,
+        };
+        curve.validate()?;
+        Ok(curve)
+    }
+
+    /// Validates sample count, value bounds, and content ID.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if !(2..=4096).contains(&self.size) {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "hue curve lut {} size {} must be within 2..=4096",
+                    self.id, self.size
+                ),
+            });
+        }
+        if self.values.len() != self.size as usize {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "hue curve lut {} has {} samples, expected {}",
+                    self.id,
+                    self.values.len(),
+                    self.size
+                ),
+            });
+        }
+        for (index, entry) in self.values.iter().enumerate() {
+            if !entry[0].is_finite() || !(0.0..=2.0).contains(&entry[0]) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "hue curve lut {} sample {index} saturation multiplier {} must be finite within [0, 2]",
+                        self.id, entry[0]
+                    ),
+                });
+            }
+            if !entry[1].is_finite() || !(-1.0..=1.0).contains(&entry[1]) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "hue curve lut {} sample {index} hue offset {} must be finite within [-1, 1]",
+                        self.id, entry[1]
+                    ),
+                });
+            }
+        }
+        let digest = hue_curve_lut_hash(self.size, &self.values);
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("hue curve lut {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn hue_curve_lut_hash(size: u32, values: &[[f64; 2]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(size.to_le_bytes());
     for entry in values {
@@ -3073,6 +3529,10 @@ pub struct ResourcePoolV2 {
     pub curves: Vec<CurveLutV2>,
     /// User WGSL shader resources indexed by pool slot.
     pub shaders: Vec<ShaderV2>,
+    /// Content-addressed vector path resources indexed by pool slot.
+    pub paths: Vec<PathV2>,
+    /// Content-addressed hue curve LUT resources indexed by pool slot.
+    pub hue_curves: Vec<HueCurveLutV2>,
 }
 
 impl ResourcePoolV2 {
@@ -3144,6 +3604,22 @@ impl ResourcePoolV2 {
         usize::try_from(id)
             .ok()
             .and_then(|slot| self.shaders.get(slot))
+    }
+
+    /// Returns the vector path at pool slot `id`, if present.
+    #[must_use]
+    pub fn path(&self, id: u32) -> Option<&PathV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.paths.get(slot))
+    }
+
+    /// Returns the hue curve LUT at pool slot `id`, if present.
+    #[must_use]
+    pub fn hue_curve_lut(&self, id: u32) -> Option<&HueCurveLutV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.hue_curves.get(slot))
     }
 
     /// Validates every resource and enforces `id == slot index` invariants.
@@ -3250,6 +3726,34 @@ impl ResourcePoolV2 {
                 });
             }
             shader.validate()?;
+        }
+        for (slot, path) in self.paths.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "path pool exceeds u32 slot indices".to_string(),
+            })?;
+            if path.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("path slot {slot} has id {}, expected {expected}", path.id),
+                });
+            }
+            path.validate()
+                .map_err(|error| IrError::InvalidResourceV2 {
+                    message: format!("path {}: {}", path.id, error.message),
+                })?;
+        }
+        for (slot, curve) in self.hue_curves.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "hue curve lut pool exceeds u32 slot indices".to_string(),
+            })?;
+            if curve.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "hue curve lut slot {slot} has id {}, expected {expected}",
+                        curve.id
+                    ),
+                });
+            }
+            curve.validate()?;
         }
         Ok(())
     }
@@ -3445,6 +3949,43 @@ fn encode_op_v2_into(out: &mut Vec<u8>, op: &OpV2) -> Result<(), IrError> {
                 }
                 None => out.push(0),
             }
+            let point_count =
+                u32::try_from(lighting.point_lights.len()).map_err(|_| IrError::InvalidOpV2 {
+                    op_index: 0,
+                    message: "set_lighting point_lights count overflows u32".to_string(),
+                })?;
+            write_u32(out, point_count);
+            for point in &lighting.point_lights {
+                for value in point.pos {
+                    write_f64(out, value);
+                }
+                for value in point.color {
+                    write_f64(out, value);
+                }
+                write_f64(out, point.intensity);
+                write_f64(out, point.range);
+            }
+            let spot_count =
+                u32::try_from(lighting.spot_lights.len()).map_err(|_| IrError::InvalidOpV2 {
+                    op_index: 0,
+                    message: "set_lighting spot_lights count overflows u32".to_string(),
+                })?;
+            write_u32(out, spot_count);
+            for spot in &lighting.spot_lights {
+                for value in spot.pos {
+                    write_f64(out, value);
+                }
+                for value in spot.target {
+                    write_f64(out, value);
+                }
+                for value in spot.color {
+                    write_f64(out, value);
+                }
+                write_f64(out, spot.intensity);
+                write_f64(out, spot.range);
+                write_f64(out, spot.inner_angle_deg);
+                write_f64(out, spot.outer_angle_deg);
+            }
         }
         OpV2::DrawMesh3D(mesh) => {
             out.push(OPCODE_V2_DRAW_MESH3D);
@@ -3468,6 +4009,14 @@ fn encode_op_v2_into(out: &mut Vec<u8>, op: &OpV2) -> Result<(), IrError> {
             write_opt_u32(out, mesh.material.metallic_roughness_texture);
             write_opt_u32(out, mesh.material.normal_map);
             write_f64(out, mesh.material.normal_scale);
+            match mesh.velocity {
+                Some(velocity) => {
+                    out.push(1);
+                    write_f64(out, velocity[0]);
+                    write_f64(out, velocity[1]);
+                }
+                None => out.push(0),
+            }
         }
         OpV2::DrawCustom3D(draw) => {
             out.push(OPCODE_V2_DRAW_CUSTOM3D);
@@ -3500,6 +4049,46 @@ fn encode_op_v2_into(out: &mut Vec<u8>, op: &OpV2) -> Result<(), IrError> {
             out.push(blend.to_u8());
             out.push(*opacity);
             out.push(matte.to_u8());
+        }
+        OpV2::DrawPath(draw) => {
+            out.push(OPCODE_V2_DRAW_PATH);
+            write_u32(out, draw.path);
+            match draw.fill {
+                Some(fill) => {
+                    out.push(1);
+                    out.extend_from_slice(&fill);
+                }
+                None => out.push(0),
+            }
+            match draw.stroke {
+                Some(stroke) => {
+                    out.push(1);
+                    out.extend_from_slice(&stroke);
+                }
+                None => out.push(0),
+            }
+            write_f64(out, draw.stroke_width);
+            out.push(draw.join.to_u8());
+            out.push(draw.cap.to_u8());
+            let dash_count = u32::try_from(draw.dash.len()).map_err(|_| IrError::InvalidOpV2 {
+                op_index: 0,
+                message: "draw_path dash count overflows u32".to_string(),
+            })?;
+            write_u32(out, dash_count);
+            for value in &draw.dash {
+                write_f64(out, *value);
+            }
+            write_f64(out, draw.dash_offset);
+            write_f64(out, draw.trim_start);
+            write_f64(out, draw.trim_end);
+            out.push(draw.opacity);
+        }
+        OpV2::SetWorkingSpace { space } => {
+            out.push(OPCODE_V2_SET_WORKING_SPACE);
+            out.push(match space {
+                WorkingSpace::LinearRec709 => 0,
+                WorkingSpace::AcesCg => 1,
+            });
         }
         OpV2::PushTarget => {
             out.push(OPCODE_V2_PUSH_TARGET);
@@ -3828,6 +4417,76 @@ fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrErr
                     });
                 }
             };
+            let point_count = cursor.read_u32("set_lighting point_count")?;
+            if point_count as usize > MAX_POINT_LIGHTS_V2 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "set_lighting point_count {point_count} exceeds maximum {MAX_POINT_LIGHTS_V2}"
+                    ),
+                });
+            }
+            let mut point_lights = Vec::with_capacity(point_count as usize);
+            for _ in 0..point_count {
+                let pos = [
+                    cursor.read_f64("set_lighting point pos.x")?,
+                    cursor.read_f64("set_lighting point pos.y")?,
+                    cursor.read_f64("set_lighting point pos.z")?,
+                ];
+                let color = [
+                    cursor.read_f64("set_lighting point color.r")?,
+                    cursor.read_f64("set_lighting point color.g")?,
+                    cursor.read_f64("set_lighting point color.b")?,
+                ];
+                let intensity = cursor.read_f64("set_lighting point intensity")?;
+                let range = cursor.read_f64("set_lighting point range")?;
+                point_lights.push(PointLightV2 {
+                    pos,
+                    color,
+                    intensity,
+                    range,
+                });
+            }
+            let spot_count = cursor.read_u32("set_lighting spot_count")?;
+            if spot_count as usize > MAX_SPOT_LIGHTS_V2 {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "set_lighting spot_count {spot_count} exceeds maximum {MAX_SPOT_LIGHTS_V2}"
+                    ),
+                });
+            }
+            let mut spot_lights = Vec::with_capacity(spot_count as usize);
+            for _ in 0..spot_count {
+                let pos = [
+                    cursor.read_f64("set_lighting spot pos.x")?,
+                    cursor.read_f64("set_lighting spot pos.y")?,
+                    cursor.read_f64("set_lighting spot pos.z")?,
+                ];
+                let target = [
+                    cursor.read_f64("set_lighting spot target.x")?,
+                    cursor.read_f64("set_lighting spot target.y")?,
+                    cursor.read_f64("set_lighting spot target.z")?,
+                ];
+                let color = [
+                    cursor.read_f64("set_lighting spot color.r")?,
+                    cursor.read_f64("set_lighting spot color.g")?,
+                    cursor.read_f64("set_lighting spot color.b")?,
+                ];
+                let intensity = cursor.read_f64("set_lighting spot intensity")?;
+                let range = cursor.read_f64("set_lighting spot range")?;
+                let inner_angle_deg = cursor.read_f64("set_lighting spot inner_angle_deg")?;
+                let outer_angle_deg = cursor.read_f64("set_lighting spot outer_angle_deg")?;
+                spot_lights.push(SpotLightV2 {
+                    pos,
+                    target,
+                    color,
+                    intensity,
+                    range,
+                    inner_angle_deg,
+                    outer_angle_deg,
+                });
+            }
             OpV2::SetLighting(LightingV2 {
                 directional,
                 ambient: AmbientLightV2 {
@@ -3836,6 +4495,8 @@ fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrErr
                 },
                 environment,
                 shadow_map_size,
+                point_lights,
+                spot_lights,
             })
         }
         OPCODE_V2_DRAW_MESH3D => {
@@ -3876,6 +4537,22 @@ fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrErr
                 read_opt_u32(cursor, op_index, "draw_mesh3d metallic_roughness_texture")?;
             let normal_map = read_opt_u32(cursor, op_index, "draw_mesh3d normal_map")?;
             let normal_scale = cursor.read_f64("draw_mesh3d normal_scale")?;
+            let velocity_byte = cursor.read_u8("draw_mesh3d velocity presence")?;
+            let velocity = match velocity_byte {
+                0 => None,
+                1 => Some([
+                    cursor.read_f64("draw_mesh3d velocity.x")?,
+                    cursor.read_f64("draw_mesh3d velocity.y")?,
+                ]),
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_mesh3d velocity presence byte {other} must be 0 or 1"
+                        ),
+                    });
+                }
+            };
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh,
                 transform,
@@ -3891,6 +4568,7 @@ fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrErr
                 },
                 opacity,
                 depth_test,
+                velocity,
             })
         }
         OPCODE_V2_DRAW_CUSTOM3D => {
@@ -3937,6 +4615,83 @@ fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrErr
                 params,
                 depth_test,
             })
+        }
+        OPCODE_V2_DRAW_PATH => {
+            let path = cursor.read_u32("draw_path path")?;
+            let has_fill = cursor.read_u8("draw_path has_fill")?;
+            let fill = match has_fill {
+                0 => None,
+                1 => Some(cursor.read_array::<4>("draw_path fill")?),
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_path has_fill byte {other} must be 0 or 1"),
+                    });
+                }
+            };
+            let has_stroke = cursor.read_u8("draw_path has_stroke")?;
+            let stroke = match has_stroke {
+                0 => None,
+                1 => Some(cursor.read_array::<4>("draw_path stroke")?),
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_path has_stroke byte {other} must be 0 or 1"),
+                    });
+                }
+            };
+            let stroke_width = cursor.read_f64("draw_path stroke_width")?;
+            let join_byte = cursor.read_u8("draw_path join")?;
+            let join = LineJoin::from_u8(join_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("draw_path join byte {join_byte} is not a valid line join"),
+            })?;
+            let cap_byte = cursor.read_u8("draw_path cap")?;
+            let cap = LineCap::from_u8(cap_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("draw_path cap byte {cap_byte} is not a valid line cap"),
+            })?;
+            let dash_count_u32 = cursor.read_u32("draw_path dash_count")?;
+            let dash_count =
+                usize::try_from(dash_count_u32).map_err(|_| IrError::IntegerOutOfRange {
+                    value: u64::from(dash_count_u32),
+                    context: "draw_path dash_count",
+                })?;
+            let mut dash = Vec::with_capacity(dash_count);
+            for _ in 0..dash_count {
+                dash.push(cursor.read_f64("draw_path dash")?);
+            }
+            let dash_offset = cursor.read_f64("draw_path dash_offset")?;
+            let trim_start = cursor.read_f64("draw_path trim_start")?;
+            let trim_end = cursor.read_f64("draw_path trim_end")?;
+            let opacity = cursor.read_u8("draw_path opacity")?;
+            OpV2::DrawPath(DrawPathV2 {
+                path,
+                fill,
+                stroke,
+                stroke_width,
+                join,
+                cap,
+                dash,
+                dash_offset,
+                trim_start,
+                trim_end,
+                opacity,
+            })
+        }
+        OPCODE_V2_SET_WORKING_SPACE => {
+            let space_byte = cursor.read_u8("working_space space")?;
+            let space = match space_byte {
+                0 => WorkingSpace::LinearRec709,
+                1 => WorkingSpace::AcesCg,
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("working space byte {other} is not a valid working space"),
+                    });
+                }
+            };
+            OpV2::SetWorkingSpace { space }
         }
         OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
         OPCODE_V2_POP_TARGET => OpV2::PopTarget,
@@ -4114,14 +4869,48 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     None => ("none".to_string(), 0.0),
                 };
                 out.push_str(&format!(
-                    "{:?} {:?} {:?} {:?} {} {env_token} {:?}\n",
+                    "{:?} {:?} {:?} {:?} {} {env_token} {:?} {}",
                     lighting.ambient.color[0],
                     lighting.ambient.color[1],
                     lighting.ambient.color[2],
                     lighting.ambient.intensity,
                     lighting.shadow_map_size,
-                    env_intensity
+                    env_intensity,
+                    lighting.point_lights.len()
                 ));
+                for point in &lighting.point_lights {
+                    out.push_str(&format!(
+                        " {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                        point.pos[0],
+                        point.pos[1],
+                        point.pos[2],
+                        point.color[0],
+                        point.color[1],
+                        point.color[2],
+                        point.intensity,
+                        point.range
+                    ));
+                }
+                out.push_str(&format!(" {}", lighting.spot_lights.len()));
+                for spot in &lighting.spot_lights {
+                    out.push_str(&format!(
+                        " {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                        spot.pos[0],
+                        spot.pos[1],
+                        spot.pos[2],
+                        spot.target[0],
+                        spot.target[1],
+                        spot.target[2],
+                        spot.color[0],
+                        spot.color[1],
+                        spot.color[2],
+                        spot.intensity,
+                        spot.range,
+                        spot.inner_angle_deg,
+                        spot.outer_angle_deg
+                    ));
+                }
+                out.push('\n');
             }
             OpV2::DrawMesh3D(mesh) => {
                 out.push_str(&format!("draw_mesh3d {}", mesh.mesh));
@@ -4155,6 +4944,12 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     format_opt(mesh.material.normal_map),
                     mesh.material.normal_scale
                 ));
+                match mesh.velocity {
+                    Some(velocity) => {
+                        out.push_str(&format!(" velocity {:?} {:?}", velocity[0], velocity[1]));
+                    }
+                    None => out.push_str(" velocity none"),
+                }
                 out.push('\n');
             }
             OpV2::DrawCustom3D(draw) => {
@@ -4179,6 +4974,37 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                 } else {
                     " depth_off\n"
                 });
+            }
+            OpV2::DrawPath(draw) => {
+                let opt_rgba = |value: Option<[u8; 4]>| match value {
+                    Some(rgba) => format_rgba(rgba),
+                    None => "none".to_string(),
+                };
+                let dash = if draw.dash.is_empty() {
+                    "none".to_string()
+                } else {
+                    draw.dash
+                        .iter()
+                        .map(|value| format!("{value:?}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                out.push_str(&format!(
+                    "draw_path {} {} {} {:?} {} {} {dash} {:?} {:?} {:?} {}\n",
+                    draw.path,
+                    opt_rgba(draw.fill),
+                    opt_rgba(draw.stroke),
+                    draw.stroke_width,
+                    draw.join.token(),
+                    draw.cap.token(),
+                    draw.dash_offset,
+                    draw.trim_start,
+                    draw.trim_end,
+                    draw.opacity
+                ));
+            }
+            OpV2::SetWorkingSpace { space } => {
+                out.push_str(&format!("working_space {}\n", space.as_str()));
             }
             OpV2::CompositeTarget {
                 source,
@@ -4305,10 +5131,31 @@ fn format_post_op(post_op: &PostOpV2) -> String {
             offset[1],
             offset[2]
         ),
-        PostOpV2::Lut3D { lut_id, strength } => {
-            format!("postop lut3d {lut_id} {strength:?}")
+        PostOpV2::Lut3D {
+            lut_id,
+            strength,
+            interpolation,
+        } => {
+            format!(
+                "postop lut3d {lut_id} {strength:?} {}",
+                interpolation.as_str()
+            )
         }
         PostOpV2::Curves { lut_id, luma } => format!("postop curves {lut_id} {luma}"),
+        PostOpV2::HueCurves { lut_id } => format!("postop hue_curves {lut_id}"),
+        PostOpV2::HslQualifier {
+            hue_center_deg,
+            hue_range_deg,
+            sat_min,
+            sat_max,
+            luma_min,
+            luma_max,
+            softness,
+            matte_mode,
+        } => format!(
+            "postop hsl_qualifier {hue_center_deg:?} {hue_range_deg:?} {sat_min:?} {sat_max:?} {luma_min:?} {luma_max:?} {softness:?} {}",
+            matte_mode.as_str()
+        ),
         PostOpV2::FilmGrain { amount } => format!("postop film_grain {amount:?}"),
         PostOpV2::ChromaticAberration { strength } => {
             format!("postop chromatic_aberration {strength:?}")
@@ -4699,12 +5546,15 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
             }))
         }
         "set_lighting" => {
-            expect_token_count(
-                tokens,
-                17,
-                line,
-                "set_lighting <0|1> <dir xyz> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size> <env_id|none> <env_intensity>",
-            )?;
+            if tokens.len() < 19 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "expected at least 19 tokens for `set_lighting <0|1> <dir xyz> <r g b> <intensity> <cast> <amb r g b> <amb intensity> <shadow_map_size> <env|none> <env_intensity> <point_count> <points...> <spot_count> <spots...>`, found {}",
+                        tokens.len()
+                    ),
+                ));
+            }
             let has_directional = match tokens[1] {
                 "0" => false,
                 "1" => true,
@@ -4770,6 +5620,119 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                     intensity: parse_f64(tokens[16], line, "set_lighting environment intensity")?,
                 })
             };
+            let mut cursor = 17_usize;
+            let parse_count =
+                |tokens: &[&str], cursor: &mut usize, what: &str| -> Result<usize, IrError> {
+                    if *cursor >= tokens.len() {
+                        return Err(text_error(
+                            line,
+                            format!("set_lighting missing {what} count token"),
+                        ));
+                    }
+                    let count = parse_usize(tokens[*cursor], line, what)?;
+                    *cursor += 1;
+                    Ok(count)
+                };
+            let point_count = parse_count(tokens, &mut cursor, "point_lights")?;
+            if point_count > MAX_POINT_LIGHTS_V2 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "set_lighting point_lights count {point_count} exceeds maximum {MAX_POINT_LIGHTS_V2}"
+                    ),
+                ));
+            }
+            if tokens.len() < cursor + point_count * 8 + 1 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "set_lighting declares {point_count} point light(s) but line has {} token(s)",
+                        tokens.len()
+                    ),
+                ));
+            }
+            let mut point_lights = Vec::with_capacity(point_count);
+            for _ in 0..point_count {
+                let pos = [
+                    parse_f64(tokens[cursor], line, "set_lighting point pos.x")?,
+                    parse_f64(tokens[cursor + 1], line, "set_lighting point pos.y")?,
+                    parse_f64(tokens[cursor + 2], line, "set_lighting point pos.z")?,
+                ];
+                let color = [
+                    parse_f64(tokens[cursor + 3], line, "set_lighting point color.r")?,
+                    parse_f64(tokens[cursor + 4], line, "set_lighting point color.g")?,
+                    parse_f64(tokens[cursor + 5], line, "set_lighting point color.b")?,
+                ];
+                let intensity =
+                    parse_f64(tokens[cursor + 6], line, "set_lighting point intensity")?;
+                let range = parse_f64(tokens[cursor + 7], line, "set_lighting point range")?;
+                cursor += 8;
+                point_lights.push(PointLightV2 {
+                    pos,
+                    color,
+                    intensity,
+                    range,
+                });
+            }
+            let spot_count = parse_count(tokens, &mut cursor, "spot_lights")?;
+            if spot_count > MAX_SPOT_LIGHTS_V2 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "set_lighting spot_lights count {spot_count} exceeds maximum {MAX_SPOT_LIGHTS_V2}"
+                    ),
+                ));
+            }
+            if tokens.len() != cursor + spot_count * 13 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "set_lighting expected {} tokens (header 17 + point token(s) + 1 + spot token(s) + {spot_count} spot(s) x 13), found {}",
+                        cursor + spot_count * 13,
+                        tokens.len()
+                    ),
+                ));
+            }
+            let mut spot_lights = Vec::with_capacity(spot_count);
+            for _ in 0..spot_count {
+                let pos = [
+                    parse_f64(tokens[cursor], line, "set_lighting spot pos.x")?,
+                    parse_f64(tokens[cursor + 1], line, "set_lighting spot pos.y")?,
+                    parse_f64(tokens[cursor + 2], line, "set_lighting spot pos.z")?,
+                ];
+                let target = [
+                    parse_f64(tokens[cursor + 3], line, "set_lighting spot target.x")?,
+                    parse_f64(tokens[cursor + 4], line, "set_lighting spot target.y")?,
+                    parse_f64(tokens[cursor + 5], line, "set_lighting spot target.z")?,
+                ];
+                let color = [
+                    parse_f64(tokens[cursor + 6], line, "set_lighting spot color.r")?,
+                    parse_f64(tokens[cursor + 7], line, "set_lighting spot color.g")?,
+                    parse_f64(tokens[cursor + 8], line, "set_lighting spot color.b")?,
+                ];
+                let intensity = parse_f64(tokens[cursor + 9], line, "set_lighting spot intensity")?;
+                let range = parse_f64(tokens[cursor + 10], line, "set_lighting spot range")?;
+                let inner_angle_deg = parse_f64(
+                    tokens[cursor + 11],
+                    line,
+                    "set_lighting spot inner_angle_deg",
+                )?;
+                let outer_angle_deg = parse_f64(
+                    tokens[cursor + 12],
+                    line,
+                    "set_lighting spot outer_angle_deg",
+                )?;
+                cursor += 13;
+                spot_lights.push(SpotLightV2 {
+                    pos,
+                    target,
+                    color,
+                    intensity,
+                    range,
+                    inner_angle_deg,
+                    outer_angle_deg,
+                });
+            }
             Ok(OpV2::SetLighting(LightingV2 {
                 directional,
                 ambient: AmbientLightV2 {
@@ -4778,15 +5741,20 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 },
                 environment,
                 shadow_map_size,
+                point_lights,
+                spot_lights,
             }))
         }
         "draw_mesh3d" => {
-            expect_token_count(
-                tokens,
-                32,
-                line,
-                "draw_mesh3d <mesh_id> <16 matrix f64> <base r g b> <metallic> <roughness> <emissive r g b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale>",
-            )?;
+            if tokens.len() != 32 && tokens.len() != 34 && tokens.len() != 35 {
+                return Err(text_error(
+                    line,
+                    format!(
+                        "expected 32, 34, or 35 token(s) for `draw_mesh3d <mesh_id> <16 matrix f64> <base r g b> <metallic> <roughness> <emissive r g b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale> [velocity none|<dx> <dy>]`, found {}",
+                        tokens.len()
+                    ),
+                ));
+            }
             let mesh = parse_u32(tokens[1], line, "draw_mesh3d mesh")?;
             let mut transform = [[0.0_f64; 4]; 4];
             for (index, row) in transform.iter_mut().enumerate() {
@@ -4831,6 +5799,36 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 parse_opt(tokens[29], "draw_mesh3d metallic_roughness_texture")?;
             let normal_map = parse_opt(tokens[30], "draw_mesh3d normal_map")?;
             let normal_scale = parse_f64(tokens[31], line, "draw_mesh3d normal_scale")?;
+            let velocity = match tokens.len() {
+                32 => None,
+                34 => {
+                    if tokens[32] != "velocity" || tokens[33] != "none" {
+                        return Err(text_error(
+                            line,
+                            format!(
+                                "draw_mesh3d velocity tokens must be `velocity none`, found `{} {}`",
+                                tokens[32], tokens[33]
+                            ),
+                        ));
+                    }
+                    None
+                }
+                _ => {
+                    if tokens[32] != "velocity" {
+                        return Err(text_error(
+                            line,
+                            format!(
+                                "draw_mesh3d token 32 must be `velocity`, found `{}`",
+                                tokens[32]
+                            ),
+                        ));
+                    }
+                    Some([
+                        parse_f64(tokens[33], line, "draw_mesh3d velocity.x")?,
+                        parse_f64(tokens[34], line, "draw_mesh3d velocity.y")?,
+                    ])
+                }
+            };
             Ok(OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh,
                 transform,
@@ -4846,6 +5844,7 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 },
                 opacity,
                 depth_test,
+                velocity,
             }))
         }
         "draw_custom3d" => {
@@ -4901,6 +5900,64 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 params,
                 depth_test,
             }))
+        }
+        "draw_path" => {
+            expect_token_count(
+                tokens,
+                12,
+                line,
+                "draw_path <path_id> <fill|none> <stroke|none> <stroke_width> <join> <cap> <dash|none> <dash_offset> <trim_start> <trim_end> <opacity>",
+            )?;
+            let path = parse_u32(tokens[1], line, "draw_path path")?;
+            let parse_color_opt = |token: &str, _what: &str| -> Result<Option<[u8; 4]>, IrError> {
+                if token == "none" {
+                    Ok(None)
+                } else {
+                    Ok(Some(parse_rgba(token, line)?))
+                }
+            };
+            let fill = parse_color_opt(tokens[2], "draw_path fill")?;
+            let stroke = parse_color_opt(tokens[3], "draw_path stroke")?;
+            let stroke_width = parse_f64(tokens[4], line, "draw_path stroke_width")?;
+            let join = LineJoin::parse_token(tokens[5]).ok_or_else(|| {
+                text_error(line, format!("unknown draw_path join `{}`", tokens[5]))
+            })?;
+            let cap = LineCap::parse_token(tokens[6]).ok_or_else(|| {
+                text_error(line, format!("unknown draw_path cap `{}`", tokens[6]))
+            })?;
+            let dash = if tokens[7] == "none" {
+                Vec::new()
+            } else {
+                let mut values = Vec::new();
+                for part in tokens[7].split(',') {
+                    values.push(parse_f64(part, line, "draw_path dash")?);
+                }
+                values
+            };
+            let dash_offset = parse_f64(tokens[8], line, "draw_path dash_offset")?;
+            let trim_start = parse_f64(tokens[9], line, "draw_path trim_start")?;
+            let trim_end = parse_f64(tokens[10], line, "draw_path trim_end")?;
+            let opacity = parse_u8(tokens[11], line, "draw_path opacity")?;
+            Ok(OpV2::DrawPath(DrawPathV2 {
+                path,
+                fill,
+                stroke,
+                stroke_width,
+                join,
+                cap,
+                dash,
+                dash_offset,
+                trim_start,
+                trim_end,
+                opacity,
+            }))
+        }
+        "working_space" => {
+            expect_token_count(tokens, 2, line, "working_space <linear_rec709|acescg>")?;
+            let space = WorkingSpace::parse_token(tokens[1]).ok_or_else(|| {
+                text_error(line, format!("unknown working_space token `{}`", tokens[1]))
+            })?;
+            Ok(OpV2::SetWorkingSpace { space })
         }
         "composite_target" => {
             expect_token_count(
@@ -5070,10 +6127,49 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
             })
         }
         "lut3d" => {
-            expect_token_count(tokens, 4, line, "postop lut3d <lut_id> <strength>")?;
+            expect_token_count(
+                tokens,
+                5,
+                line,
+                "postop lut3d <lut_id> <strength> <trilinear|tetrahedral>",
+            )?;
+            let interpolation = LutInterpolation::parse_token(tokens[4]).ok_or_else(|| {
+                text_error(line, format!("unknown lut3d interpolation `{}`", tokens[4]))
+            })?;
             Ok(PostOpV2::Lut3D {
                 lut_id: parse_u32(tokens[2], line, "lut3d lut_id")?,
                 strength: parse_f64(tokens[3], line, "lut3d strength")?,
+                interpolation,
+            })
+        }
+        "hue_curves" => {
+            expect_token_count(tokens, 3, line, "postop hue_curves <lut_id>")?;
+            Ok(PostOpV2::HueCurves {
+                lut_id: parse_u32(tokens[2], line, "hue_curves lut_id")?,
+            })
+        }
+        "hsl_qualifier" => {
+            expect_token_count(
+                tokens,
+                10,
+                line,
+                "postop hsl_qualifier <hue_center_deg> <hue_range_deg> <sat_min> <sat_max> <luma_min> <luma_max> <softness> <alpha|alpha_inverted|luma|luma_inverted>",
+            )?;
+            let matte_mode = QualifierMatteMode::parse_token(tokens[9]).ok_or_else(|| {
+                text_error(
+                    line,
+                    format!("unknown hsl_qualifier matte_mode `{}`", tokens[9]),
+                )
+            })?;
+            Ok(PostOpV2::HslQualifier {
+                hue_center_deg: parse_f64(tokens[2], line, "hsl_qualifier hue_center_deg")?,
+                hue_range_deg: parse_f64(tokens[3], line, "hsl_qualifier hue_range_deg")?,
+                sat_min: parse_f64(tokens[4], line, "hsl_qualifier sat_min")?,
+                sat_max: parse_f64(tokens[5], line, "hsl_qualifier sat_max")?,
+                luma_min: parse_f64(tokens[6], line, "hsl_qualifier luma_min")?,
+                luma_max: parse_f64(tokens[7], line, "hsl_qualifier luma_max")?,
+                softness: parse_f64(tokens[8], line, "hsl_qualifier softness")?,
+                matte_mode,
             })
         }
         "film_grain" => {
@@ -5556,7 +6652,7 @@ mod tests {
         };
         let bytes = encode_rbc_v2(&program)?;
         assert_eq!(&bytes[0..4], b"RBV2");
-        assert_eq!(&bytes[4..6], &2_u16.to_le_bytes());
+        assert_eq!(&bytes[4..6], &V2_FORMAT_VERSION.to_le_bytes());
         assert_eq!(&bytes[6..10], &0x0403_0201_u32.to_le_bytes());
         assert_eq!(&bytes[10..14], &0x0807_0605_u32.to_le_bytes());
         assert_eq!(&bytes[14..22], &0x100f_0e0d_0c0b_0a09_u64.to_le_bytes());
@@ -5603,10 +6699,10 @@ mod tests {
     #[test]
     fn decode_rejects_unsupported_version() -> Result<(), IrError> {
         let mut bytes = encode_rbc_v2(&sample_program())?;
-        bytes[4..6].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[4..6].copy_from_slice(&4_u16.to_le_bytes());
         assert_eq!(
             decode_rbc_v2(&bytes),
-            Err(IrError::UnsupportedV2Version { found: 3 })
+            Err(IrError::UnsupportedV2Version { found: 4 })
         );
         Ok(())
     }
@@ -5866,6 +6962,8 @@ mod tests {
                 OpV2::PostOp(PostOpV2::Lut3D {
                     lut_id: 3,
                     strength: 0.75,
+
+                    interpolation: crate::lut::LutInterpolation::Trilinear,
                 }),
                 OpV2::PostOp(PostOpV2::Curves {
                     lut_id: 2,
@@ -6134,6 +7232,7 @@ mod tests {
             ops: vec![OpV2::PostOp(PostOpV2::Lut3D {
                 lut_id: 0,
                 strength: 1.5,
+                interpolation: crate::lut::LutInterpolation::Trilinear,
             })],
         };
         assert!(matches!(
@@ -6154,8 +7253,9 @@ mod tests {
                 intensity: 0.4,
             },
             shadow_map_size: 512,
-
             environment: None,
+            point_lights: Vec::new(),
+            spot_lights: Vec::new(),
         }
     }
 
@@ -6180,6 +7280,7 @@ mod tests {
             },
             opacity: 255,
             depth_test: true,
+            velocity: None,
         }
     }
 
@@ -6216,6 +7317,10 @@ mod tests {
                     },
                     shadow_map_size: 64,
                     environment: None,
+
+                    point_lights: Vec::new(),
+
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(sample_mesh_draw()),
             ],
@@ -6558,5 +7663,198 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         };
         assert!(bad_program.validate_references(&pool).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn wave_a_ops_round_trip_binary_and_rir() -> Result<(), IrError> {
+        let path = crate::path::PathV2::new(
+            0,
+            vec![crate::path::PathSubpathV2 {
+                points: vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]],
+                closed: true,
+            }],
+        )
+        .map_err(|error| IrError::InvalidResourceV2 {
+            message: error.message,
+        })?;
+        let mesh = MeshV2::new(
+            0,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+            Vec::new(),
+            Vec::new(),
+        )?;
+        let lut = Lut3DV2::new(
+            0,
+            2,
+            [0.0; 3],
+            [1.0; 3],
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+            ],
+        )?;
+        let hue_curve = HueCurveLutV2::new(0, 2, vec![[1.0, 0.0], [1.0, 0.0]])?;
+        let pool = ResourcePoolV2 {
+            paths: vec![path],
+            meshes: vec![mesh],
+            luts: vec![lut],
+            hue_curves: vec![hue_curve],
+            ..ResourcePoolV2::default()
+        };
+        let mut lighting = sample_lighting();
+        lighting.point_lights.push(PointLightV2 {
+            pos: [1.0, 2.0, 3.0],
+            color: [1.0, 0.8, 0.6],
+            intensity: 2.5,
+            range: 12.0,
+        });
+        lighting.spot_lights.push(SpotLightV2 {
+            pos: [-1.0, 4.0, 2.0],
+            target: [0.0, 0.0, 0.0],
+            color: [0.3, 0.6, 1.0],
+            intensity: 3.5,
+            range: 18.0,
+            inner_angle_deg: 15.0,
+            outer_angle_deg: 35.0,
+        });
+        let mut mesh = sample_mesh_draw();
+        mesh.velocity = Some([2.5, -1.25]);
+        let program = ProgramV2 {
+            header: header(16, 16),
+            ops: vec![
+                OpV2::SetCamera(camera()),
+                OpV2::SetLighting(lighting),
+                OpV2::DrawMesh3D(mesh),
+                OpV2::DrawPath(crate::path::DrawPathV2 {
+                    path: 0,
+                    fill: Some([200, 100, 50, 255]),
+                    stroke: Some([250, 240, 230, 200]),
+                    stroke_width: 1.5,
+                    join: crate::path::LineJoin::Round,
+                    cap: crate::path::LineCap::Square,
+                    dash: vec![3.0, 1.5],
+                    dash_offset: 0.75,
+                    trim_start: 0.1,
+                    trim_end: 0.9,
+                    opacity: 220,
+                }),
+                OpV2::SetWorkingSpace {
+                    space: WorkingSpace::AcesCg,
+                },
+                OpV2::PostOp(PostOpV2::Lut3D {
+                    lut_id: 0,
+                    strength: 0.8,
+                    interpolation: LutInterpolation::Tetrahedral,
+                }),
+                OpV2::PostOp(PostOpV2::HueCurves { lut_id: 0 }),
+                OpV2::PostOp(PostOpV2::HslQualifier {
+                    hue_center_deg: 210.0,
+                    hue_range_deg: 60.0,
+                    sat_min: 0.2,
+                    sat_max: 1.0,
+                    luma_min: 0.1,
+                    luma_max: 0.9,
+                    softness: 0.25,
+                    matte_mode: QualifierMatteMode::LumaInverted,
+                }),
+                OpV2::SetWorkingSpace {
+                    space: WorkingSpace::LinearRec709,
+                },
+            ],
+        };
+        // Reference validation only concerns DrawPath's path slot; pool paths validates.
+        let check_pool = pool.clone();
+        check_pool.validate()?;
+        program.validate_references(&check_pool)?;
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = disasm_v2(&program);
+        assert!(text.contains("draw_path 0 "), "{text}");
+        assert!(text.contains("working_space acescg"));
+        assert!(text.contains("postop lut3d 0 0.8 tetrahedral"));
+        assert!(text.contains("postop hue_curves 0"));
+        assert!(text.contains("postop hsl_qualifier "));
+        assert!(text.contains("velocity 2.5 -1.25"));
+        assert_eq!(asm_v2(&text)?, program);
+        Ok(())
+    }
+
+    #[test]
+    fn wave_a_validation_rejects_bad_local_lights_paths_and_qualifiers() {
+        let mut lighting = sample_lighting();
+        lighting.point_lights.push(PointLightV2 {
+            pos: [0.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 0.0,
+        });
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(lighting),
+                OpV2::DrawMesh3D(sample_mesh_draw()),
+            ],
+        };
+        assert!(matches!(
+            program.validate(),
+            Err(IrError::InvalidOpV2 { op_index: 0, .. })
+        ));
+        let mut spot_lighting = sample_lighting();
+        spot_lighting.spot_lights.push(SpotLightV2 {
+            pos: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 5.0,
+            inner_angle_deg: 10.0,
+            outer_angle_deg: 20.0,
+        });
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(spot_lighting),
+                OpV2::DrawMesh3D(sample_mesh_draw()),
+            ],
+        };
+        assert!(program.validate().is_err());
+        let bad_path = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::DrawPath(crate::path::DrawPathV2 {
+                path: 0,
+                fill: Some([255, 255, 255, 255]),
+                stroke: None,
+                stroke_width: 0.0,
+                join: crate::path::LineJoin::Miter,
+                cap: crate::path::LineCap::Butt,
+                dash: vec![2.0],
+                dash_offset: 0.0,
+                trim_start: 0.9,
+                trim_end: 0.2,
+                opacity: 255,
+            })],
+        };
+        assert!(bad_path.validate().is_err());
+        let bad_qualifier = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![OpV2::PostOp(PostOpV2::HslQualifier {
+                hue_center_deg: 0.0,
+                hue_range_deg: 30.0,
+                sat_min: 0.8,
+                sat_max: 0.2,
+                luma_min: 0.0,
+                luma_max: 1.0,
+                softness: 0.0,
+                matte_mode: QualifierMatteMode::Alpha,
+            })],
+        };
+        assert!(bad_qualifier.validate().is_err());
     }
 }

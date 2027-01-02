@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! 0      4   magic = b"RSV2"
-//! 4      2   version = 6
+//! 4      2   version = 7
 //! 6      4   width
 //! 10     4   height
 //! 14     4   fps numerator
@@ -19,7 +19,7 @@
 //! ...    4   environment_count
 //! ...        environments: id u32, width u32, height u32, 4 lengths u64,
 //!            raw_len u64, stored_len u64, stored f32 table bytes (Zstd if smaller)
-//! ...    4   lut3d_count / curves / meshes (with tangents) / shaders pools
+//! ...    4   lut3d_count / curves / hue_curves / meshes (with tangents) / shaders / paths pools
 //! ...        frame table: frame_count x {kind u8, data_offset u64, raw_len u64,
 //!            stored_len u64} (25 bytes each)
 //! ...        gop table: gop_count x {start_frame u64, frame_count u32,
@@ -30,10 +30,11 @@
 //! ```
 //! ```
 
+use crate::path::{PathSubpathV2, PathV2};
 use crate::shader::{ShaderStageV2, ShaderV2};
 use crate::v2::{
-    ColorSpace, CurveLutV2, EnvironmentV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2, ResourcePoolV2,
-    TextureV2, decode_op_v2, decode_rbc_v2, encode_op_v2, encode_rbc_v2,
+    ColorSpace, CurveLutV2, EnvironmentV2, HueCurveLutV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2,
+    ResourcePoolV2, TextureV2, decode_op_v2, decode_rbc_v2, encode_op_v2, encode_rbc_v2,
 };
 use crate::{FrameHeader, IrError, Rational};
 use zstd_rs::{CompressionConfig, Compressor, Decompressor};
@@ -41,7 +42,7 @@ use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 /// Magic prefix of every `.rseq` v2 container.
 pub const RSEQ_V2_MAGIC: [u8; 4] = *b"RSV2";
 /// Current `.rseq` v2 format version.
-pub const RSEQ_V2_VERSION: u16 = 6;
+pub const RSEQ_V2_VERSION: u16 = 7;
 /// Default GOP checkpoint interval in frames for `.rseq` v2 delta encoding.
 pub const DEFAULT_RSEQ_V2_GOP_SIZE: u32 = 24;
 const FRAME_ENTRY_LEN: usize = 25;
@@ -423,6 +424,68 @@ pub fn encode_rseq_v2_with_gop_size(
         out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&stored_len.to_le_bytes());
         out.extend_from_slice(stored);
+    }
+
+    let hue_curve_count =
+        u32::try_from(pool.hue_curves.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "hue_curve_count",
+        })?;
+    out.extend_from_slice(&hue_curve_count.to_le_bytes());
+    for curve in &pool.hue_curves {
+        curve.validate()?;
+        out.extend_from_slice(&curve.id.to_le_bytes());
+        out.extend_from_slice(&curve.size.to_le_bytes());
+        let mut raw = Vec::with_capacity(curve.values.len().saturating_mul(16));
+        for entry in &curve.values {
+            for value in entry {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let compressed = compress_bytes(&raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "hue_curve raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "hue_curve stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
+    }
+    let path_count =
+        u32::try_from(pool.paths.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "path_count",
+        })?;
+    out.extend_from_slice(&path_count.to_le_bytes());
+    for path in &pool.paths {
+        path.validate().map_err(|error| IrError::SequenceFormat {
+            message: format!("path {}: {}", path.id, error.message),
+        })?;
+        out.extend_from_slice(&path.id.to_le_bytes());
+        let subpath_count =
+            u32::try_from(path.subpaths.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "path subpath_count",
+            })?;
+        out.extend_from_slice(&subpath_count.to_le_bytes());
+        for subpath in &path.subpaths {
+            out.push(u8::from(subpath.closed));
+            let point_count =
+                u32::try_from(subpath.points.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "path point_count",
+                })?;
+            out.extend_from_slice(&point_count.to_le_bytes());
+            for point in &subpath.points {
+                out.extend_from_slice(&point[0].to_le_bytes());
+                out.extend_from_slice(&point[1].to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&path.sha256);
     }
 
     // Build GOP keyframe + lossless delta payloads.
@@ -980,6 +1043,96 @@ fn decode_prefix(bytes: &[u8]) -> Result<(PrefixInfo, ResourcePoolV2, usize), Ir
         })?;
         shaders.push(ShaderV2::new(id, stage, source)?);
     }
+    let hue_curve_count = cursor.read_u32("hue_curve_count")?;
+    let mut hue_curves = Vec::with_capacity(hue_curve_count as usize);
+    for slot in 0..hue_curve_count {
+        let id = cursor.read_u32("hue_curve id")?;
+        let size = cursor.read_u32("hue_curve size")?;
+        let raw_len = cursor.read_u64("hue_curve raw_len")? as usize;
+        let stored_len = cursor.read_u64("hue_curve stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "hue_curve slot {slot}: stored_len {stored_len} outside 1..={raw_len}"
+                ),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "hue_curve payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        if raw.len() % 16 != 0 {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "hue_curve slot {slot}: raw byte length {} is not a multiple of 16",
+                    raw.len()
+                ),
+            });
+        }
+        let mut values = Vec::with_capacity(raw.len() / 16);
+        for chunk in raw.chunks_exact(16) {
+            let mut entry = [0.0_f64; 2];
+            for (channel, slot_bytes) in chunk.chunks_exact(8).enumerate() {
+                let mut bytes = [0_u8; 8];
+                bytes.copy_from_slice(slot_bytes);
+                entry[channel] = f64::from_le_bytes(bytes);
+            }
+            values.push(entry);
+        }
+        hue_curves.push(HueCurveLutV2::new(id, size, values)?);
+    }
+    let path_count = cursor.read_u32("path_count")?;
+    let mut paths = Vec::with_capacity(path_count as usize);
+    for slot in 0..path_count {
+        let id = cursor.read_u32("path id")?;
+        let subpath_count = cursor.read_u32("path subpath_count")?;
+        if subpath_count as usize > 1_000_000 {
+            return Err(IrError::SequenceFormat {
+                message: format!("path slot {slot}: subpath_count {subpath_count} exceeds limit"),
+            });
+        }
+        let mut subpaths = Vec::with_capacity(subpath_count as usize);
+        for subpath_index in 0..subpath_count {
+            let closed = match cursor.read_u8("path closed")? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(IrError::SequenceFormat {
+                        message: format!(
+                            "path slot {slot} subpath {subpath_index}: closed byte {other} must be 0 or 1"
+                        ),
+                    });
+                }
+            };
+            let point_count = cursor.read_u32("path point_count")?;
+            if point_count as usize > 10_000_000 {
+                return Err(IrError::SequenceFormat {
+                    message: format!(
+                        "path slot {slot} subpath {subpath_index}: point_count {point_count} exceeds limit"
+                    ),
+                });
+            }
+            let mut points = Vec::with_capacity(point_count as usize);
+            for _ in 0..point_count {
+                let x = f64::from_le_bytes(cursor.read_array::<8>("path point x")?);
+                let y = f64::from_le_bytes(cursor.read_array::<8>("path point y")?);
+                points.push([x, y]);
+            }
+            subpaths.push(PathSubpathV2 { points, closed });
+        }
+        let sha256 = cursor.read_array::<32>("path sha256")?;
+        let path = PathV2 {
+            id,
+            subpaths,
+            sha256,
+        };
+        path.validate().map_err(|error| IrError::SequenceFormat {
+            message: format!("path slot {slot}: {}", error.message),
+        })?;
+        paths.push(path);
+    }
     let pool = ResourcePoolV2 {
         textures,
         environments,
@@ -987,6 +1140,8 @@ fn decode_prefix(bytes: &[u8]) -> Result<(PrefixInfo, ResourcePoolV2, usize), Ir
         luts,
         curves,
         shaders,
+        paths,
+        hue_curves,
         ..ResourcePoolV2::default()
     };
     pool.validate()?;
@@ -1706,6 +1861,8 @@ mod tests {
                 OpV2::PostOp(crate::v2::PostOpV2::Lut3D {
                     lut_id: 0,
                     strength: 0.5,
+
+                    interpolation: crate::lut::LutInterpolation::Trilinear,
                 }),
                 OpV2::PostOp(crate::v2::PostOpV2::Curves {
                     lut_id: 0,
@@ -1751,6 +1908,10 @@ mod tests {
                     },
                     shadow_map_size: 64,
                     environment: None,
+
+                    point_lights: Vec::new(),
+
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(crate::v2::DrawMesh3DV2 {
                     mesh: 0,
@@ -1772,6 +1933,8 @@ mod tests {
                     },
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
             ],
         };
@@ -1865,6 +2028,10 @@ fn fs_main(
                     },
                     shadow_map_size: 64,
                     environment: None,
+
+                    point_lights: Vec::new(),
+
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawCustom3D(crate::v2::DrawCustom3DV2 {
                     shader: 1,
@@ -1941,6 +2108,9 @@ fn fs_main(
                         intensity: 1.25,
                     }),
                     shadow_map_size: 64,
+
+                    point_lights: Vec::new(),
+                    spot_lights: Vec::new(),
                 }),
                 OpV2::DrawMesh3D(crate::v2::DrawMesh3DV2 {
                     mesh: 0,
@@ -1962,6 +2132,8 @@ fn fs_main(
                     },
                     opacity: 255,
                     depth_test: true,
+
+                    velocity: None,
                 }),
             ],
         };
@@ -2026,6 +2198,62 @@ fn fs_main(
         );
         assert!(decode_rseq_v2_frame(&delta_bytes, 12).is_err());
         assert!(encode_rseq_v2_with_gop_size(&programs, &pool, None, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rseq_v2_round_trips_path_and_hue_curve_pools() -> Result<(), IrError> {
+        let path = crate::path::PathV2::new(
+            0,
+            vec![crate::path::PathSubpathV2 {
+                points: vec![[0.0, 0.0], [4.0, 1.0], [2.0, 5.0]],
+                closed: true,
+            }],
+        )
+        .map_err(|error| IrError::InvalidResourceV2 {
+            message: error.message,
+        })?;
+        let hue_values: Vec<[f64; 2]> = (0..16)
+            .map(|i| {
+                let t = i as f64 / 15.0;
+                [0.5 + t, -0.5 + t]
+            })
+            .collect();
+        let hue = HueCurveLutV2::new(0, 16, hue_values)?;
+        let pool = ResourcePoolV2 {
+            paths: vec![path],
+            hue_curves: vec![hue],
+            ..ResourcePoolV2::default()
+        };
+        let programs = vec![ProgramV2 {
+            header: FrameHeader {
+                width: 16,
+                height: 16,
+                frame_index: 0,
+                rate: Rational { num: 24, den: 1 },
+            },
+            ops: vec![
+                OpV2::DrawPath(crate::path::DrawPathV2 {
+                    path: 0,
+                    fill: Some([10, 20, 30, 255]),
+                    stroke: None,
+                    stroke_width: 0.0,
+                    join: crate::path::LineJoin::Miter,
+                    cap: crate::path::LineCap::Butt,
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                    opacity: 255,
+                }),
+                OpV2::PostOp(crate::v2::PostOpV2::HueCurves { lut_id: 0 }),
+            ],
+        }];
+        let bytes = encode_rseq_v2(&programs, &pool, None)?;
+        let decoded = decode_rseq_v2(&bytes)?;
+        assert_eq!(decoded.pool.paths, pool.paths);
+        assert_eq!(decoded.pool.hue_curves, pool.hue_curves);
+        assert_eq!(decoded.frames, programs);
         Ok(())
     }
 }

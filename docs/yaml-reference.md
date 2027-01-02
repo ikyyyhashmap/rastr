@@ -18,6 +18,7 @@ semantics are in [../specs/compiler.md](../specs/compiler.md) and
 | `canvas` | mapping (`CanvasSpec`) | yes | — | Dimensions, rational FPS, frame count, background. |
 | `elements` | list of `ElementSpec` | yes | — | Drawables in painter's order (bottom to top). May be empty (background only). |
 | `post_effects` | list of effects | no | `[]` | Global effect stack applied to the whole frame. |
+| `working_space` | string | no | `linear_rec709` | Opt-in linear working space: `linear_rec709` (bit-identical default) or `acescg` (converts to ACEScg around the linear-HDR grade chain via explicit Rec.709 <-> ACEScg matrices, then back to Rec.709 before tone mapping). PQ/HLG are not implemented. |
 | `compositions` | mapping `name -> {elements: [...]}` | no | `{}` | Reusable pre-compositions invoked with `use_comp`. |
 | `camera3d` | mapping | no | default camera | Declarative 3D camera (`pos`, `target`, `up`, `fov_deg`, `near`, `far`; all keyframeable). Optional `environment: path` or `{path, intensity}` selects a Radiance `.hdr` environment replacing studio IBL. |
 | `lights` | list of light mappings | no | `[]` | `directional: {dir, cast_shadow?, shadow_map_size?}`, `point: {pos}`, `ambient`, and `environment: {path, intensity?}` each with optional `color` (`#rrggbb`) and `intensity`. IR v0.2 PBR supports directional, ambient, and HDR environment (`camera3d.environment` or `lights: [type: environment]`; at most one). |
@@ -493,12 +494,11 @@ shape:
   RGBA buffer and resizes it into `dim`. `fit` is `contain` (default,
   letterboxed), `cover` (cropped) or `stretch`. Relative paths resolve from the
   scene YAML directory.
-- `svg_path`: `{type: svg_path, data, fill?, stroke?}` parses `M/L/H/V/C/Q/Z`
+- `svg_path`: `{type: svg_path, data, fill?, stroke?, dash?, dash_offset?, trim_start?, trim_end?, trim_offset?}` parses `M/L/H/V/C/Q/Z`
   and their relative lowercase forms, flattens Béziers deterministically
   (tolerance 0.25, recursion depth <= 8), fits the path bounds into `dim`
   preserving aspect ratio, and rasterizes nonzero-winding fill plus optional
-  `stroke: {color, width}` (width in element pixels). At least one of `fill` or
-  `stroke` is required; if `fill` is omitted the element `fill` is used.
+  `stroke: {color, width, join?, cap?}` (width in element pixels; `join` = `miter|round|bevel`, default `miter`; `cap` = `butt|round|square`, default `butt`). Optional `dash` is an even-length list of positive pixel lengths, `dash_offset` shifts the pattern; existing `trim_*` channels animate the arc-length window. `data` is either a string or a non-empty morph keyframe list `[{frame: <u64>, data: "<svg path>"}]` with strictly increasing frames and compatible command topology (incompatible command kinds/counts/subpaths fail loudly). At least one of `fill` or `stroke` is required; if `fill` is omitted the element `fill` is used. In `--emit-v2`, plain 2D `svg_path` elements lower to `DrawPath` vector ops (content-addressed `PathV2` pool) with CPU/GPU anti-aliased parity; 3D/masked/effected cases use the rasterized-texture fallback.
 - `video`: `{type: video, path, start_frame?, speed?, loop_clip?}` samples an
   external video clip by shelling out to `ffmpeg` per needed frame (raw PPM
   piped to a deterministic temp cache keyed by resolved path, frame index,
@@ -507,7 +507,7 @@ shape:
   `1/1` (default `1/1`), `loop_clip` (default false) wraps modulo the clip
   frame count (probed once with `ffprobe`). Frames are rendered with `contain`
   fit into `dim`.
-- `model3d`: `{type: model3d, path, material?}` — supports `.obj` (material required) and glTF 2.0 `.gltf`/`.glb` (material optional; embedded/referenced PBR material and `baseColorTexture` / `metallicRoughnessTexture` / `normalTexture` are used automatically). Material fields: `base_color` (required when `material` is given), `shading?`, `shininess?`, `metallic?`, `roughness?`, `emissive?`, `base_color_texture?`, `metallic_roughness_texture?`, `normal_map?`, `normal_scale?` (default `1.0`). IR v0.2 renders PBR `DrawMesh3D` with sRGB-decoded base color, linear metallic/roughness (`G` roughness, `B` metallic), and tangent-space normal mapping; normal maps without mesh normals/texcoords fail loudly. Legacy v0.1 software shading uses `shading`/`shininess` and ignores textures.
+- `model3d`: `{type: model3d, path, material?}` — supports `.obj` (material required) and glTF 2.0 `.gltf`/`.glb` (material optional; embedded/referenced PBR material and `baseColorTexture` / `metallicRoughnessTexture` / `normalTexture` are used automatically). glTF 2.0 skeletal skinning (`skins`, `JOINTS_0`/`WEIGHTS_0`, `inverseBindMatrices`), morph targets (`targets`, `mesh.weights`, `node.weights`, weights animation), and node TRS animations (LINEAR/STEP) are evaluated deterministically at the integer frame and rational fps (`GltfModel::evaluate_mesh`); unsupported accessor types/interpolation fail loudly. `model3d` never requires `pos`/`dim` (they default explicitly as documented above). Material fields: `base_color` (required when `material` is given), `shading?`, `shininess?`, `metallic?`, `roughness?`, `emissive?`, `base_color_texture?`, `metallic_roughness_texture?`, `normal_map?`, `normal_scale?` (default `1.0`). IR v0.2 renders PBR `DrawMesh3D` with sRGB-decoded base color, linear metallic/roughness (`G` roughness, `B` metallic), and tangent-space normal mapping; normal maps without mesh normals/texcoords fail loudly. Legacy v0.1 software shading uses `shading`/`shininess` and ignores textures.
   For `.obj`, loads vertices `v`, optional normals `vn`, faces `f` with
   fan triangulation and automatic face normals when `vn` is missing; malformed
   indices are explicit errors) and runs the deterministic software 3D pipeline:
@@ -567,6 +567,10 @@ in per-element `effects` (alias `post_effects`). Each effect is a mapping with
 | `stroke` | `width?`, `color?`, `opacity?` | Outer layer-style stroke via alpha dilation: width default `2` (max 32), color default `#ffffff`, opacity default `1`. |
 | `film_grain` | `amount?` | Display-space deterministic film grain seeded by `(frame_index, x, y)`; amount in `[0, 1]` (default `0.08`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
 | `chromatic_aberration` | `strength?` (alias `amount?`) | Display-space radial lateral chromatic aberration (red scaled out, blue scaled in, bilinear resample); strength in `[0, 1]` (default `0.012`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
+| `primary_grade` | `lift?`, `gamma?`, `gain?`, `offset?` | Linear-light Lift/Gamma/Gain/Offset color wheels (aliases `primary_color_grade`, `lift_gamma_gain`, `color_wheels`); global `post_effects` only (`--emit-v2`). |
+| `lut3d` | `path`, `strength?`, `interpolation?` | Linear-light `.cube` 3D LUT (`strength` in `[0, 1]`, default 1; `interpolation` = `trilinear` default or `tetrahedral`). Strict `.cube` parsing; global `post_effects` only (`--emit-v2`). |
+| `curves` | `rgb?`, `luma?`, `hue_vs_sat?`, `hue_vs_hue?` | Monotone cubic parametric curves baked into 1024-sample LUTs: `rgb`/`luma` map `[0,1]->[0,1]`; `hue_vs_sat` maps hue fraction to saturation multiplier in `[0,2]` (identity `1.0`); `hue_vs_hue` maps hue fraction to hue offset turns in `[-1,1]` (identity `0.0`). Global `post_effects` only (`--emit-v2`). |
+| `hsl_qualifier` | `hue_center_deg`, `hue_range_deg`, `sat_min`, `sat_max`, `luma_min`, `luma_max`, `softness?`, `matte_mode?` | Display-space HSL chroma-key matte generator (aliases `hsl_key`, `chroma_key`). `hue_range_deg` in `(0,180]`, `0 <= sat_min < sat_max <= 1`, `0 <= luma_min < luma_max <= 1`, `softness` in `[0,1]` (default 0); `matte_mode` = `alpha` (default), `alpha_inverted`, `luma`, `luma_inverted`. Global `post_effects` only (`--emit-v2`). |
 
 Compact forms work too:
 
@@ -656,7 +660,8 @@ camera3d:
 lights:
   - {type: ambient, color: "#30364a", intensity: 1.0}
   - {type: directional, dir: [0.4, 0.8, 1.0], color: "#ffffff", intensity: 1.3}
-  - {type: point, pos: [2.5, 1.8, 3.0], color: "#66d9ff", intensity: 2.2}
+  - {type: point, pos: [2.5, 1.8, 3.0], color: "#66d9ff", intensity: 2.2, range: 12.0}
+  - {type: spot, pos: [-2.0, 2.0, 3.0], target: [0, 0, 0], color: "#ffaa55", intensity: 8.0, range: 14.0, inner_angle_deg: 18.0, outer_angle_deg: 40.0}
 fog: {color: "#080d1a", near: 8.0, far: 20.0}
 elements:
   - id: cube
@@ -678,7 +683,7 @@ elements:
 
 - `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur; `shutter: {angle_deg, phase_deg, samples}` enables linear-HDR temporal shutter integration with stateless adaptive sample counts (static frames `<= 0.25 px` use one center sample bit-identical to `samples: 1`, larger motion scales in powers of two up to `samples` with target step `<= 0.5 px`); `lens`, `bloom`, `exposure_ev`, and `tone_map` enable the physical camera path. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
 - **Unified 3D layers:** Any element with `is_3d: true` (or nonzero `z`/`rotate_x`/`rotate_y`/`rotate_z`) or any scene with `camera3d` renders through the shared 3D world: 2D layers become perspective-correct textured quads rasterized into the same deterministic `f64` Z-buffer as `.obj` meshes, with full 3D parent hierarchies, opaque geometry first, then back-to-front depth-sorted alpha-blended quads. Pure 2D scenes (no 3D flags/camera) keep the fast 2D path byte-for-byte.
-- `lights`: each has `type: directional | point | ambient`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the v0.1 3D renderer uses full ambient white; IR v0.2 PBR mesh elements fail loudly when no directional/ambient light is declared. Directional lights accept optional `cast_shadow` (default `false`) and `shadow_map_size` (`32..=2048`, default `512`).
+- `lights`: each has `type: directional | point | spot | ambient | environment`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the v0.1 3D renderer uses full ambient white; IR v0.2 PBR mesh elements fail loudly when no directional/point/spot/ambient/environment light is declared. Directional lights accept optional `cast_shadow` (default `false`) and `shadow_map_size` (`32..=2048`, default `512`). Point lights accept optional `range` (finite `> 0`, default `10.0`) and contribute inverse-square attenuation with a smooth range cutoff. Spot lights require `pos` and `target` (must differ) and accept `color`, `intensity`, `range` (default `10.0`), `inner_angle_deg` (default `20.0`), and `outer_angle_deg` (default `35.0`) with `0 < inner <= outer <= 180`; shading uses the same range attenuation multiplied by a smoothstep cone falloff. Local point/spot lights add to directional and ambient/IBL shading and are implemented identically on CPU and GPU.
 - `fog`: linear depth fog on camera distance between `near` and `far` with `0 <= near < far`; blends model pixels toward `color`.
 - `transform3d`: `pos` and `scale` are `AnimVec3` (`[x,y,z]`, scalar, `{from,to,curve}` or keyframes); `rot_x`, `rot_y`, `rot_z` are `AnimScalar`; a `track:` sub-block provides keyframe tracks for any of those channels. Local matrix order is `T(pos) * Rz(rot_z) * Ry(rot_y) * Rx(rot_x) * S(scale)`.
 - The model renders into a viewport-sized premultiplied RGBA buffer equal to the element `dim`, then composites through the normal 2D pipeline.

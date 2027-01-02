@@ -14,6 +14,7 @@ use crate::scene3d::{
 };
 use crate::sim::{MoveEffect, NormalizedSimulation, SimulationSpec};
 use rastr_audio::{AudioClip, AudioClipSpec};
+use rastr_ir::color::WorkingSpace;
 use rastr_ir::{Rational, Rgb};
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
@@ -48,6 +49,9 @@ pub struct SceneSpec {
     /// Optional master audio effect chain (aliases: `audio_fx`, `master_fx`).
     #[serde(default, alias = "audio_fx", alias = "master_fx")]
     pub fx: Vec<rastr_audio::AudioFx>,
+    /// Opt-in linear working space (`linear_rec709` default or `acescg`).
+    #[serde(default)]
+    pub working_space: Option<String>,
 }
 
 /// A reusable composition definition (pre-comp).
@@ -814,6 +818,8 @@ pub struct NormalizedScene {
     pub audio: Vec<AudioClip>,
     /// Validated master audio effect chain.
     pub audio_fx: Vec<rastr_audio::AudioFx>,
+    /// Opt-in linear working space (`LinearRec709` default, `AcesCg` opt-in).
+    pub working_space: WorkingSpace,
     /// Directory used to resolve relative asset paths (scene YAML directory).
     pub base_dir: std::path::PathBuf,
 }
