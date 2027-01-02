@@ -393,6 +393,26 @@ pub(crate) fn parse_anim_scalar(value: &serde_yaml_ng::Value) -> Result<AnimScal
     let map = value
         .as_mapping()
         .ok_or_else(|| "expected a number or a mapping".to_string())?;
+    let expr_value = map
+        .get(serde_yaml_ng::Value::String("expr".to_string()))
+        .or_else(|| map.get(serde_yaml_ng::Value::String("expression".to_string())));
+    if let Some(expr_value) = expr_value {
+        let has_expr = map.contains_key(serde_yaml_ng::Value::String("expr".to_string()));
+        let has_expression =
+            map.contains_key(serde_yaml_ng::Value::String("expression".to_string()));
+        if has_expr && has_expression {
+            return Err(
+                "scalar expression cannot specify both `expr` and `expression`".to_string(),
+            );
+        }
+        reject_unknown_keys(map, &["expr", "expression"])?;
+        let source = expr_value
+            .as_str()
+            .ok_or_else(|| "scalar `expr` must be a string".to_string())?
+            .to_string();
+        let program = crate::expr::ExprProgram::parse(&source)?;
+        return Ok(AnimScalar::Expr { source, program });
+    }
     if map.contains_key(serde_yaml_ng::Value::String("keyframes".to_string())) {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

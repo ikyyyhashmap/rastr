@@ -8,7 +8,11 @@
 //! Schlick Fresnel. No external or GPL/proprietary code is used.
 
 use crate::BackendError;
-use rastr_ir::v2::{AmbientLightV2, LightingV2, OpV2, PbrMaterialV2, ProgramV2, ResourcePoolV2};
+use rastr_ir::post::srgb_to_linear;
+use rastr_ir::v2::{
+    AmbientLightV2, ColorSpace, EnvironmentV2, LightingV2, MeshV2, OpV2, PbrMaterialV2, ProgramV2,
+    ResourcePoolV2, TextureV2,
+};
 
 /// Normalized depth bias applied during PCF shadow comparison.
 pub const SHADOW_BIAS: f64 = 0.0025;
@@ -181,6 +185,148 @@ pub fn ggx_brdf(
     PbrBrdfTerms { diffuse, specular }
 }
 
+/// Deterministic bilinear texture sample (clamped) matching the WGSL sampler.
+#[must_use]
+pub fn sample_texture(texture: &TextureV2, uv: [f64; 2]) -> [f64; 4] {
+    let width = texture.width as usize;
+    let height = texture.height as usize;
+    if width == 0 || height == 0 {
+        return [0.0; 4];
+    }
+    let x = uv[0] * width as f64 - 0.5;
+    let y = uv[1] * height as f64 - 0.5;
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let x0_i = x0 as i64;
+    let y0_i = y0 as i64;
+    let max_x = i64::from(texture.width) - 1;
+    let max_y = i64::from(texture.height) - 1;
+    let fetch = |ix: i64, iy: i64| -> [f64; 4] {
+        let cx = ix.clamp(0, max_x) as usize;
+        let cy = iy.clamp(0, max_y) as usize;
+        let base = (cy * width + cx) * 4;
+        match texture.pixels.get(base..base + 4) {
+            Some(pixel) => [
+                f64::from(pixel[0]) / 255.0,
+                f64::from(pixel[1]) / 255.0,
+                f64::from(pixel[2]) / 255.0,
+                f64::from(pixel[3]) / 255.0,
+            ],
+            None => [0.0; 4],
+        }
+    };
+    let c00 = fetch(x0_i, y0_i);
+    let c10 = fetch(x0_i + 1, y0_i);
+    let c01 = fetch(x0_i, y0_i + 1);
+    let c11 = fetch(x0_i + 1, y0_i + 1);
+    let mut out = [0.0; 4];
+    for channel in 0..4 {
+        let top = c00[channel] + (c10[channel] - c00[channel]) * fx;
+        let bottom = c01[channel] + (c11[channel] - c01[channel]) * fx;
+        out[channel] = top + (bottom - top) * fy;
+    }
+    out
+}
+
+/// Computes deterministic per-vertex tangent frames `[x, y, z, sign]` from
+/// positions, texcoords, normals, and triangle indices.
+#[must_use]
+pub fn compute_mesh_tangents(mesh: &MeshV2) -> Vec<[f64; 4]> {
+    let count = mesh.vertices.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    if !mesh.tangents.is_empty() && mesh.tangents.len() == count {
+        return mesh.tangents.clone();
+    }
+    let mut accum_t = vec![[0.0_f64; 3]; count];
+    let mut accum_b = vec![[0.0_f64; 3]; count];
+    if !mesh.texcoords.is_empty() && mesh.texcoords.len() == count {
+        for triangle in mesh.indices.chunks_exact(3) {
+            let i0 = triangle[0] as usize;
+            let i1 = triangle[1] as usize;
+            let i2 = triangle[2] as usize;
+            if i0 >= count || i1 >= count || i2 >= count {
+                continue;
+            }
+            let p0 = mesh.vertices[i0];
+            let p1 = mesh.vertices[i1];
+            let p2 = mesh.vertices[i2];
+            let uv0 = mesh.texcoords[i0];
+            let uv1 = mesh.texcoords[i1];
+            let uv2 = mesh.texcoords[i2];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let du1 = uv1[0] - uv0[0];
+            let dv1 = uv1[1] - uv0[1];
+            let du2 = uv2[0] - uv0[0];
+            let dv2 = uv2[1] - uv0[1];
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() <= 1.0e-18 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let t = [
+                (e1[0] * dv2 - e2[0] * dv1) * inv,
+                (e1[1] * dv2 - e2[1] * dv1) * inv,
+                (e1[2] * dv2 - e2[2] * dv1) * inv,
+            ];
+            let b = [
+                (e2[0] * du1 - e1[0] * du2) * inv,
+                (e2[1] * du1 - e1[1] * du2) * inv,
+                (e2[2] * du1 - e1[2] * du2) * inv,
+            ];
+            for index in [i0, i1, i2] {
+                for axis in 0..3 {
+                    accum_t[index][axis] += t[axis];
+                    accum_b[index][axis] += b[axis];
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let n = if !mesh.normals.is_empty() && mesh.normals.len() == count {
+            normalize(mesh.normals[index]).unwrap_or([0.0, 0.0, 1.0])
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let mut t = accum_t[index];
+        t = [
+            t[0] - n[0] * dot(n, t),
+            t[1] - n[1] * dot(n, t),
+            t[2] - n[2] * dot(n, t),
+        ];
+        let t = match normalize(t) {
+            Some(value) => value,
+            None => {
+                let helper = if n[1].abs() > 0.999 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                normalize(cross(helper, n)).unwrap_or([1.0, 0.0, 0.0])
+            }
+        };
+        let b = accum_b[index];
+        let sign = if dot(cross(n, t), b) < 0.0 { -1.0 } else { 1.0 };
+        out.push([t[0], t[1], t[2], sign]);
+    }
+    out
+}
+
+/// Transforms a direction by the upper-left 3x3 block of an affine transform.
+#[must_use]
+pub fn transform_direction(m: &[[f64; 4]; 4], v: [f64; 3]) -> Option<[f64; 3]> {
+    normalize([
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ])
+}
+
 /// Evaluates the full PBR radiance for one surface point (linear RGB).
 ///
 /// `world_normal` need not be normalized and is flipped toward the viewer for
@@ -191,10 +337,11 @@ pub fn ggx_brdf(
 /// exceed `1.0` so a downstream tone mapper (ACES / Reinhard / AgX) can roll
 /// them off smoothly instead of clipping at display white.
 ///
-/// Ambient lighting is a deterministic hemispheric studio gradient (see
-/// [`StudioEnvironment`]): diffuse uses the exact hemispheric irradiance and
-/// specular uses a GGX roughness-weighted environment reflection with
-/// roughness-aware Schlick Fresnel.
+/// Ambient lighting without an HDR environment uses the deterministic
+/// hemispheric studio gradient (see [`StudioEnvironment`]). When
+/// `lighting.environment` references an HDR environment resource, the analytic
+/// studio gradient is replaced by the precomputed irradiance, GGX prefiltered
+/// specular cube map, and split-sum BRDF LUT.
 #[must_use]
 pub fn shade_pbr(
     world_pos: [f64; 3],
@@ -204,9 +351,67 @@ pub fn shade_pbr(
     lighting: &LightingV2,
     shadow_factor: f64,
 ) -> [f64; 3] {
-    let Some(n) = normalize(world_normal) else {
-        return material.emissive;
-    };
+    shade_pbr_resolved(
+        world_pos,
+        world_normal,
+        camera_pos,
+        None,
+        material,
+        lighting,
+        shadow_factor,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Evaluates textured PBR radiance for one fragment, sampling base-color,
+/// metallic-roughness, and tangent-space normal maps from `pool` and using the
+/// HDR environment resource when present in `lighting.environment`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn shade_pbr_textured(
+    world_pos: [f64; 3],
+    world_normal: [f64; 3],
+    tangent_world: Option<[f64; 4]>,
+    texcoord: Option<[f64; 2]>,
+    camera_pos: [f64; 3],
+    material: &PbrMaterialV2,
+    lighting: &LightingV2,
+    pool: &ResourcePoolV2,
+    shadow_factor: f64,
+) -> [f64; 3] {
+    let environment = lighting.environment.as_ref().and_then(|reference| {
+        pool.environment(reference.map)
+            .map(|environment| (environment, reference.intensity))
+    });
+    shade_pbr_resolved(
+        world_pos,
+        world_normal,
+        camera_pos,
+        tangent_world,
+        material,
+        lighting,
+        shadow_factor,
+        Some(pool),
+        texcoord,
+        environment,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shade_pbr_resolved(
+    world_pos: [f64; 3],
+    world_normal: [f64; 3],
+    camera_pos: [f64; 3],
+    tangent_world: Option<[f64; 4]>,
+    material: &PbrMaterialV2,
+    lighting: &LightingV2,
+    shadow_factor: f64,
+    pool: Option<&ResourcePoolV2>,
+    texcoord: Option<[f64; 2]>,
+    environment: Option<(&EnvironmentV2, f64)>,
+) -> [f64; 3] {
     let Some(v) = normalize([
         camera_pos[0] - world_pos[0],
         camera_pos[1] - world_pos[1],
@@ -214,14 +419,83 @@ pub fn shade_pbr(
     ]) else {
         return material.emissive;
     };
-    let n = if dot(n, v) < 0.0 {
-        [-n[0], -n[1], -n[2]]
-    } else {
-        n
+    let Some(mut n) = normalize(world_normal) else {
+        return material.emissive;
     };
+    if dot(n, v) < 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+    }
+
+    // Resolve material textures per glTF semantics.
+    let mut base_color = material.base_color;
+    let mut metallic = material.metallic.clamp(0.0, 1.0);
+    let mut roughness = material.roughness.clamp(0.02, 1.0);
+    if let (Some(pool), Some(uv)) = (pool, texcoord) {
+        if let Some(texture_id) = material.base_color_texture {
+            if let Some(texture) = pool.texture(texture_id) {
+                let texel = sample_texture(texture, uv);
+                let rgb = if texture.color_space == ColorSpace::Srgb {
+                    [
+                        srgb_to_linear(texel[0]),
+                        srgb_to_linear(texel[1]),
+                        srgb_to_linear(texel[2]),
+                    ]
+                } else {
+                    [texel[0], texel[1], texel[2]]
+                };
+                for channel in 0..3 {
+                    base_color[channel] *= rgb[channel];
+                }
+            }
+        }
+        if let Some(texture_id) = material.metallic_roughness_texture {
+            if let Some(texture) = pool.texture(texture_id) {
+                let texel = sample_texture(texture, uv);
+                metallic = (metallic * texel[2]).clamp(0.0, 1.0);
+                roughness = (roughness * texel[1]).clamp(0.02, 1.0);
+            }
+        }
+        if let Some(texture_id) = material.normal_map {
+            if let (Some(texture), Some(tangent)) = (pool.texture(texture_id), tangent_world) {
+                let texel = sample_texture(texture, uv);
+                let scale = material.normal_scale;
+                let local = [
+                    (texel[0] * 2.0 - 1.0) * scale,
+                    (texel[1] * 2.0 - 1.0) * scale,
+                    texel[2] * 2.0 - 1.0,
+                ];
+                let raw_t = [tangent[0], tangent[1], tangent[2]];
+                let t_dot_n = dot(raw_t, n);
+                let t_ortho = [
+                    raw_t[0] - n[0] * t_dot_n,
+                    raw_t[1] - n[1] * t_dot_n,
+                    raw_t[2] - n[2] * t_dot_n,
+                ];
+                if let Some(t) = normalize(t_ortho) {
+                    let b_raw = cross(n, t);
+                    let b = [
+                        b_raw[0] * tangent[3],
+                        b_raw[1] * tangent[3],
+                        b_raw[2] * tangent[3],
+                    ];
+                    let perturbed = [
+                        t[0] * local[0] + b[0] * local[1] + n[0] * local[2],
+                        t[1] * local[0] + b[1] * local[1] + n[1] * local[2],
+                        t[2] * local[0] + b[2] * local[1] + n[2] * local[2],
+                    ];
+                    if let Some(mapped) = normalize(perturbed) {
+                        n = if dot(mapped, v) < 0.0 {
+                            [-mapped[0], -mapped[1], -mapped[2]]
+                        } else {
+                            mapped
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     let n_dot_v = dot(n, v).max(1.0e-6);
-    let metallic = material.metallic.clamp(0.0, 1.0);
-    let roughness = material.roughness.clamp(0.02, 1.0);
     let mut out = material.emissive;
 
     if let Some(dir) = &lighting.directional {
@@ -237,7 +511,7 @@ pub fn shade_pbr(
                     n_dot_l,
                     dot(n, h),
                     dot(v, h),
-                    material.base_color,
+                    base_color,
                     metallic,
                     roughness,
                 );
@@ -256,20 +530,43 @@ pub fn shade_pbr(
         }
     }
 
-    // Hemispheric studio-gradient IBL (diffuse irradiance + GGX roughness-
-    // weighted specular environment reflection).
-    let studio = StudioEnvironment::from_ambient(&lighting.ambient);
-    let irradiance = studio.diffuse_irradiance(n);
-    let reflect_y = 2.0 * n_dot_v * n[1] - v[1];
-    let reflected = studio.specular_reflection(reflect_y, n[1], roughness);
-    let grazing = (1.0 - n_dot_v).powi(5);
-    for channel in 0..3 {
-        let f0 = 0.04 * (1.0 - metallic) + material.base_color[channel] * metallic;
-        let fresnel = f0 + ((1.0 - roughness).max(f0) - f0) * grazing;
-        let diffuse_ambient =
-            material.base_color[channel] * (1.0 - metallic) * (1.0 - fresnel) * irradiance[channel];
-        let specular_ambient = fresnel * reflected[channel];
-        out[channel] += diffuse_ambient + specular_ambient;
+    if let Some((environment, intensity)) = environment {
+        let irradiance = rastr_ir::ibl::sample_irradiance_map(&environment.irradiance, n);
+        let reflect = [
+            2.0 * n_dot_v * n[0] - v[0],
+            2.0 * n_dot_v * n[1] - v[1],
+            2.0 * n_dot_v * n[2] - v[2],
+        ];
+        let prefiltered = rastr_ir::ibl::sample_prefilter(
+            &environment.prefilter,
+            rastr_ir::v2::ENV_PREFILTER_SIZE,
+            rastr_ir::v2::ENV_PREFILTER_LEVELS,
+            reflect,
+            roughness,
+        );
+        let brdf = rastr_ir::ibl::sample_brdf_lut(&environment.brdf_lut, n_dot_v, roughness);
+        for channel in 0..3 {
+            let f0 = 0.04 * (1.0 - metallic) + base_color[channel] * metallic;
+            let specular = prefiltered[channel] * (f0 * brdf[0] + brdf[1]);
+            let diffuse = base_color[channel] * (1.0 - metallic) * irradiance[channel];
+            out[channel] += (diffuse + specular) * intensity;
+        }
+    } else {
+        // Hemispheric studio-gradient IBL (diffuse irradiance + GGX roughness-
+        // weighted specular environment reflection).
+        let studio = StudioEnvironment::from_ambient(&lighting.ambient);
+        let irradiance = studio.diffuse_irradiance(n);
+        let reflect_y = 2.0 * n_dot_v * n[1] - v[1];
+        let reflected = studio.specular_reflection(reflect_y, n[1], roughness);
+        let grazing = (1.0 - n_dot_v).powi(5);
+        for channel in 0..3 {
+            let f0 = 0.04 * (1.0 - metallic) + base_color[channel] * metallic;
+            let fresnel = f0 + ((1.0 - roughness).max(f0) - f0) * grazing;
+            let diffuse_ambient =
+                base_color[channel] * (1.0 - metallic) * (1.0 - fresnel) * irradiance[channel];
+            let specular_ambient = fresnel * reflected[channel];
+            out[channel] += diffuse_ambient + specular_ambient;
+        }
     }
     out
 }
@@ -906,6 +1203,10 @@ mod tests {
             metallic: 1.0,
             roughness: 0.05,
             emissive: [0.0; 3],
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_map: None,
+            normal_scale: 1.0,
         };
         let lighting = LightingV2 {
             directional: Some(rastr_ir::v2::DirectionalLightV2 {
@@ -919,6 +1220,7 @@ mod tests {
                 intensity: 0.0,
             },
             shadow_map_size: 256,
+            environment: None,
         };
         let radiance = shade_pbr(
             [0.0, 0.0, 0.0],

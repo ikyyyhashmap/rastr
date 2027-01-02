@@ -216,6 +216,16 @@ pub enum CompileError {
         /// Validation message.
         message: String,
     },
+    /// Expression evaluation or validation failed.
+    #[error("element `{id}`: invalid expression `{field}`: {message}")]
+    InvalidExpression {
+        /// Element id or synthetic owner.
+        id: String,
+        /// Field name.
+        field: String,
+        /// Actionable message.
+        message: String,
+    },
     /// Invalid easing curve.
     #[error("element `{id}`: invalid curve `{field}`: {message}")]
     InvalidCurve {

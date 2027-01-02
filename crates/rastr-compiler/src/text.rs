@@ -50,21 +50,25 @@ pub struct TextRasterParams<'a> {
     pub local_time: f64,
     /// Element local frame range used for tween animator progress.
     pub local_range: [u64; 2],
+    /// Scene rational frame rate used to evaluate expression channels.
+    pub fps: rastr_ir::Rational,
 }
 
 impl TextAnimator {
     /// Samples this animator's global progress in `[0, 1]`.
-    fn sample_progress(&self, time: f64, range: [u64; 2]) -> f64 {
-        let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
-        let raw = match &self.progress {
-            crate::spec::AnimScalar::Static(value) => *value,
-            crate::spec::AnimScalar::Tween { from, to, curve } => {
-                let e = curve.apply(u);
-                from + (to - from) * e
-            }
-            crate::spec::AnimScalar::Track(track) => track.sample_f64(time),
-        };
-        raw.clamp(0.0, 1.0)
+    fn sample_progress(
+        &self,
+        time: f64,
+        range: [u64; 2],
+        fps: rastr_ir::Rational,
+    ) -> Result<f64, CompileError> {
+        crate::eval::sample_anim_scalar(&self.progress, time, range, fps)
+            .map(|value| value.clamp(0.0, 1.0))
+            .map_err(|message| CompileError::InvalidExpression {
+                id: "<text>".to_string(),
+                field: "animator.progress".to_string(),
+                message,
+            })
     }
 
     fn unit_local_progress(&self, global: f64, unit_index: usize, unit_count: usize) -> f64 {
@@ -76,17 +80,22 @@ impl TextAnimator {
     }
 
     /// Samples the optional color-sweep selector channel in `[0, 1]`.
-    fn sample_selector_start(&self, time: f64, range: [u64; 2]) -> Option<f64> {
-        let selector = self.selector_start.as_ref()?;
-        let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
-        let raw = match selector {
-            crate::spec::AnimScalar::Static(value) => *value,
-            crate::spec::AnimScalar::Tween { from, to, curve } => {
-                from + (to - from) * curve.apply(u)
-            }
-            crate::spec::AnimScalar::Track(track) => track.sample_f64(time),
+    fn sample_selector_start(
+        &self,
+        time: f64,
+        range: [u64; 2],
+        fps: rastr_ir::Rational,
+    ) -> Result<Option<f64>, CompileError> {
+        let Some(selector) = self.selector_start.as_ref() else {
+            return Ok(None);
         };
-        Some(raw.clamp(0.0, 1.0))
+        crate::eval::sample_anim_scalar(selector, time, range, fps)
+            .map(|value| Some(value.clamp(0.0, 1.0)))
+            .map_err(|message| CompileError::InvalidExpression {
+                id: "<text>".to_string(),
+                field: "animator.selector_start".to_string(),
+                message,
+            })
     }
 }
 
@@ -96,15 +105,14 @@ fn animator_color(
     total_chars: usize,
     time: f64,
     range: [u64; 2],
-) -> Option<[f64; 3]> {
+    fps: rastr_ir::Rational,
+) -> Result<Option<[f64; 3]>, CompileError> {
     let total = total_chars.max(1) as f64;
     let position = (char_index as f64 + 0.5) / total;
     let mut selected = None;
     for animator in animators {
-        let (Some(color), Some(start)) = (
-            animator.selector_color,
-            animator.sample_selector_start(time, range),
-        ) else {
+        let start = animator.sample_selector_start(time, range, fps)?;
+        let (Some(color), Some(start)) = (animator.selector_color, start) else {
             continue;
         };
         if position >= start {
@@ -115,7 +123,7 @@ fn animator_color(
             ]);
         }
     }
-    selected
+    Ok(selected)
 }
 
 fn word_indices(text: &str) -> Vec<usize> {
@@ -147,12 +155,13 @@ fn animator_factors(
     total_words: usize,
     time: f64,
     range: [u64; 2],
-) -> (f64, f64, f64) {
+    fps: rastr_ir::Rational,
+) -> Result<(f64, f64, f64), CompileError> {
     let mut opacity = 1.0_f64;
     let mut scale = 1.0_f64;
     let mut y_offset = 0.0_f64;
     for animator in animators {
-        let global = animator.sample_progress(time, range);
+        let global = animator.sample_progress(time, range, fps)?;
         let (unit_index, unit_count) = match animator.unit {
             TextAnimatorUnit::Char => (
                 char_indices.get(char_index).copied().unwrap_or(0),
@@ -168,7 +177,7 @@ fn animator_factors(
         scale *= animator.scale[0] + (animator.scale[1] - animator.scale[0]) * local;
         y_offset += animator.y_offset[0] + (animator.y_offset[1] - animator.y_offset[0]) * local;
     }
-    (opacity.clamp(0.0, 1.0), scale.max(0.0), y_offset)
+    Ok((opacity.clamp(0.0, 1.0), scale.max(0.0), y_offset))
 }
 
 /// Rasterizes a text shape into a premultiplied RGBA buffer of approximately
@@ -307,7 +316,8 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                     total_words,
                     params.local_time,
                     params.local_range,
-                );
+                    params.fps,
+                )?;
                 let Some((face_index, glyph_id)) = resolve_glyph(&faces, ch) else {
                     pen_x += font_size * 0.5 + letter_spacing;
                     continue;
@@ -341,7 +351,8 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                         total_chars,
                         params.local_time,
                         params.local_range,
-                    )
+                        params.fps,
+                    )?
                     .unwrap_or(color);
                     fill_contours(&mut buffer, &combined, glyph_color, opacity);
                 }
@@ -426,7 +437,8 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                     total_words,
                     params.local_time,
                     params.local_range,
-                );
+                    params.fps,
+                )?;
                 if let Some(glyph) = BASIC_FONTS.get(ch) {
                     if opacity > 0.0 && anim_scale > 0.0 {
                         let gx0 = pen_x;
@@ -461,7 +473,8 @@ pub fn rasterize_text(params: &TextRasterParams<'_>) -> Result<RgbaBuffer, Compi
                                     total_chars,
                                     params.local_time,
                                     params.local_range,
-                                )
+                                    params.fps,
+                                )?
                                 .unwrap_or(color);
                                 buffer.blend_pixel_straight(
                                     px as usize,
@@ -746,6 +759,7 @@ mod tests {
             animators: &[],
             local_time: 0.0,
             local_range: [0, 1],
+            fps: rastr_ir::Rational { num: 30, den: 1 },
         }
     }
 
@@ -809,11 +823,25 @@ mod tests {
             selector_start: Some(crate::spec::AnimScalar::Static(0.75)),
         };
         assert_eq!(
-            animator_color(std::slice::from_ref(&sweep), 0, 4, 0.0, [0, 1]),
+            animator_color(
+                std::slice::from_ref(&sweep),
+                0,
+                4,
+                0.0,
+                [0, 1],
+                rastr_ir::Rational { num: 30, den: 1 },
+            )?,
             None
         );
-        let value = animator_color(std::slice::from_ref(&sweep), 3, 4, 0.0, [0, 1])
-            .ok_or("trailing character should be selected")?;
+        let value = animator_color(
+            std::slice::from_ref(&sweep),
+            3,
+            4,
+            0.0,
+            [0, 1],
+            rastr_ir::Rational { num: 30, den: 1 },
+        )?
+        .ok_or("trailing character should be selected")?;
         assert!((value[0] - 156.0 / 255.0).abs() < 1e-12);
         assert_eq!(value[0], value[1]);
         assert_eq!(value[1], value[2]);
@@ -972,6 +1000,7 @@ mod tests {
             animators: &[],
             local_time: 0.0,
             local_range: [0, 1],
+            fps: rastr_ir::Rational { num: 30, den: 1 },
         })?;
         let without_fallback = rasterize_text(&TextRasterParams {
             id: "t",
@@ -990,6 +1019,7 @@ mod tests {
             animators: &[],
             local_time: 0.0,
             local_range: [0, 1],
+            fps: rastr_ir::Rational { num: 30, den: 1 },
         })?;
         let covered =
             |buffer: &RgbaBuffer| -> usize { buffer.pixels.iter().filter(|p| p[3] > 0.0).count() };
@@ -1015,6 +1045,7 @@ mod tests {
             animators: &[],
             local_time: 0.0,
             local_range: [0, 1],
+            fps: rastr_ir::Rational { num: 30, den: 1 },
         })?;
         assert_eq!(with_fallback, again);
         Ok(())
@@ -1044,6 +1075,7 @@ mod tests {
             animators: &[],
             local_time: 0.0,
             local_range: [0, 1],
+            fps: rastr_ir::Rational { num: 30, den: 1 },
         });
         assert!(
             result.is_err(),

@@ -36,8 +36,6 @@ post_effects:
 elements:
   - id: ground
     range: [0, 1]
-    pos: [0, 0]
-    dim: [512, 512]
     shape:
       type: model3d
       path: assets/plane.obj
@@ -50,8 +48,6 @@ elements:
       scale: [1.0, 1.0, 1.0]
   - id: gold_sphere
     range: [0, 1]
-    pos: [0, 0]
-    dim: [512, 512]
     shape:
       type: model3d
       path: assets/sphere.obj
@@ -64,8 +60,6 @@ elements:
       scale: [0.8, 0.8, 0.8]
   - id: matte_sphere
     range: [0, 1]
-    pos: [0, 0]
-    dim: [512, 512]
     shape:
       type: model3d
       path: assets/sphere.obj
@@ -78,8 +72,6 @@ elements:
       scale: [0.7, 0.7, 0.7]
   - id: rough_cube
     range: [0, 1]
-    pos: [0, 0]
-    dim: [512, 512]
     shape:
       type: model3d
       path: assets/cube.obj
@@ -94,8 +86,6 @@ elements:
       scale: [0.68, 0.68, 0.68]
   - id: bokeh_particles
     range: [0, 1]
-    pos: [0, 0]
-    dim: [512, 512]
     shape:
       type: custom_shader_3d
       stage: scene_3d

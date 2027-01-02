@@ -317,3 +317,32 @@ elements:
   The bounding-box fit always comes from the untrimmed path so line-draw
   animation stays fixed in place. Identity trim `(0, 1, 0)` is bit-identical to
   untrimmed rendering.
+
+
+## Textured glTF 2.0 PBR, HDR environment IBL, and expression channels
+
+- **glTF 2.0 loader (`rastr-compiler::gltf`)**: pure-safe JSON/GLB parser with
+  strict validation for triangle primitives (`POSITION`, optional `NORMAL`,
+  `TEXCOORD_0`, indexed or non-indexed), node transforms (matrix or TRS),
+  external/data-URI buffers, and embedded/external PNG/JPEG PBR textures
+  (`baseColorTexture`, `metallicRoughnessTexture`, `normalTexture`). Sparse
+  accessors, normalized integer attributes, non-triangle modes, multiple
+  materials, alpha-mapped base color, malformed GLB chunks, and out-of-range
+  accessors fail loudly. Textures are interned into `ResourcePoolV2.textures`
+  with SHA-256 dedup; normal maps require mesh normals and texcoords.
+- **PBR textures and normal mapping**: CPU golden (`rastr-backend::pbr`) and
+  WGSL mesh shaders sample base-color (sRGB decoded), metallic-roughness
+  (`G` = roughness, `B` = metallic), and tangent-space normal maps using
+  deterministic bilinear filtering and identical per-vertex tangent frame math
+  (`compute_mesh_tangents`), achieving CPU/GPU parity MAE <= 1.
+- **HDR IBL**: `rastr_ir::parse_hdr` loads Radiance `.hdr` (RGBE, flat/new RLE)
+  into `EnvironmentV2`, precomputing deterministic diffuse irradiance, GGX
+  prefiltered specular cube maps, and a split-sum BRDF LUT. `camera3d.environment`
+  or `lights: [{type: environment}]` (at most one; conflicts fail loudly) emits
+  `set_lighting ... environment`, replacing the studio-gradient IBL; omitting
+  it keeps the analytic studio default.
+- **Expression channels**: `AnimScalar::Expr` parses `{expr: "..."}` with a
+  sandboxed recursive-descent evaluator (arithmetic, `sin`, `cos`, `clamp`,
+  `lerp`, variables `frame`, `fps`, `t`). Evaluation is pure/deterministic and
+  fallible: syntax errors fail at parse, runtime domain errors fail at compile
+  with `CompileError::InvalidExpression`.

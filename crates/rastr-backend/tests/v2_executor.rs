@@ -711,6 +711,7 @@ fn pbr_executor_roughness_and_metallic_response() -> Result<(), Box<dyn std::err
                         intensity: 0.0,
                     },
                     shadow_map_size: 64,
+                    environment: None,
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 0,
@@ -720,6 +721,10 @@ fn pbr_executor_roughness_and_metallic_response() -> Result<(), Box<dyn std::err
                         metallic,
                         roughness,
                         emissive: [0.0, 0.0, 0.0],
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        normal_map: None,
+                        normal_scale: 1.0,
                     },
                     opacity: 255,
                     depth_test: true,
@@ -855,6 +860,7 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
                         intensity: 0.0,
                     },
                     shadow_map_size: 256,
+                    environment: None,
                 }),
                 OpV2::DrawMesh3D(DrawMesh3DV2 {
                     mesh: 0,
@@ -864,6 +870,10 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
                         metallic: 0.0,
                         roughness: 0.7,
                         emissive: [0.0, 0.0, 0.0],
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        normal_map: None,
+                        normal_scale: 1.0,
                     },
                     opacity: 255,
                     depth_test: true,
@@ -876,6 +886,10 @@ fn directional_pcf_shadow_casts_soft_shadow_on_receiver() -> Result<(), Box<dyn 
                         metallic: 0.0,
                         roughness: 0.5,
                         emissive: [0.0, 0.0, 0.0],
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        normal_map: None,
+                        normal_scale: 1.0,
                     },
                     opacity: 255,
                     depth_test: true,
@@ -960,6 +974,7 @@ fn hdr_mesh_radiance_rolls_off_through_tonemap_without_display_clipping()
                     intensity: 0.0,
                 },
                 shadow_map_size: 64,
+                environment: None,
             }),
             OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh: 0,
@@ -969,6 +984,10 @@ fn hdr_mesh_radiance_rolls_off_through_tonemap_without_display_clipping()
                     metallic: 1.0,
                     roughness: 0.35,
                     emissive: [0.0, 0.0, 0.0],
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    normal_map: None,
+                    normal_scale: 1.0,
                 },
                 opacity: 255,
                 depth_test: true,
@@ -1254,6 +1273,7 @@ fn fs_main(
             intensity: 1.0,
         },
         shadow_map_size: 64,
+        environment: None,
     };
     let camera_post = ProgramV2 {
         header: header(8, 8),
@@ -1308,6 +1328,351 @@ fn fs_main(
     assert!(
         matches!(err, BackendError::UnsupportedV2Op { op_index: 3, op } if op.contains("draw_custom3d")),
         "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+fn textured_scene_parts() -> Result<
+    (
+        rastr_ir::v2::MeshV2,
+        Vec<TextureV2>,
+        rastr_ir::v2::EnvironmentV2,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use rastr_ir::v2::{EnvironmentV2, MeshV2};
+    let mesh = MeshV2::new(
+        0,
+        vec![
+            [-2.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![[0.0, 0.0, 1.0]; 4],
+        vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    )?;
+    let base_pixels: Vec<u8> = (0..16 * 16)
+        .flat_map(|i| {
+            let x = (i % 16) as u8;
+            let y = (i / 16) as u8;
+            let checker = if ((x / 4) + (y / 4)) % 2 == 0 {
+                220
+            } else {
+                60
+            };
+            [checker, 255 - checker, 140, 255]
+        })
+        .collect();
+    let base = TextureV2::new(
+        0,
+        16,
+        16,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::Srgb,
+        base_pixels,
+    )?;
+    let mr_pixels: Vec<u8> = (0..16 * 16)
+        .flat_map(|i| {
+            let x = (i % 16) as u8;
+            [0, 128 + x * 4, 230, 255]
+        })
+        .collect();
+    let mr = TextureV2::new(
+        1,
+        16,
+        16,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::LinearHdr,
+        mr_pixels,
+    )?;
+    let normal_pixels: Vec<u8> = (0..16 * 16)
+        .flat_map(|i| {
+            let x = (i % 16) as f64 / 15.0;
+            let y = (i / 16) as f64 / 15.0;
+            let nx = (0.5 + 0.35 * (x - 0.5)).clamp(0.0, 1.0);
+            let ny = (0.5 + 0.35 * (y - 0.5)).clamp(0.0, 1.0);
+            [(nx * 255.0) as u8, (ny * 255.0) as u8, 250, 255]
+        })
+        .collect();
+    let normal = TextureV2::new(
+        2,
+        16,
+        16,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::LinearHdr,
+        normal_pixels,
+    )?;
+    // Equirect environment with a bright red lobe at +Z and dim blue elsewhere.
+    let width = 32_u32;
+    let height = 16_u32;
+    let mut source = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let v = (y as f32 + 0.5) / height as f32;
+            let du = (u - 0.75).abs();
+            let dv = (v - 0.5).abs();
+            if du < 0.08 && dv < 0.14 {
+                source.push([4.0, 0.12, 0.04]);
+            } else {
+                source.push([0.05, 0.08, 0.20]);
+            }
+        }
+    }
+    let environment = EnvironmentV2::new(0, width, height, source)?;
+    Ok((mesh, vec![base, mr, normal], environment))
+}
+
+#[test]
+fn textured_pbr_normal_map_and_validation_fail_loudly() -> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{
+        AmbientLightV2, DirectionalLightV2, DrawMesh3DV2, LightingV2, MeshV2, PbrMaterialV2,
+    };
+    let (mesh, textures, _environment) = textured_scene_parts()?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![mesh],
+        textures,
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let render = |material: PbrMaterialV2| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let program = ProgramV2 {
+            header: header(64, 64),
+            ops: vec![
+                OpV2::Clear { rgb: [0, 0, 0] },
+                OpV2::SetCamera(camera(4.0, 60.0)),
+                OpV2::SetLighting(LightingV2 {
+                    directional: Some(DirectionalLightV2 {
+                        dir: [0.3, 0.4, 1.0],
+                        color: [1.0, 1.0, 1.0],
+                        intensity: 2.0,
+                        cast_shadow: false,
+                    }),
+                    ambient: AmbientLightV2 {
+                        color: [0.2, 0.2, 0.25],
+                        intensity: 0.4,
+                    },
+                    environment: None,
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawMesh3D(DrawMesh3DV2 {
+                    mesh: 0,
+                    transform: identity,
+                    material,
+                    opacity: 255,
+                    depth_test: true,
+                }),
+            ],
+        };
+        Ok(execute_frame_v2(&program, &pool)?)
+    };
+    let plain = PbrMaterialV2 {
+        base_color: [0.8, 0.8, 0.8],
+        metallic: 0.0,
+        roughness: 0.5,
+        emissive: [0.0; 3],
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+        normal_map: None,
+        normal_scale: 1.0,
+    };
+    let textured = PbrMaterialV2 {
+        base_color: [1.0, 1.0, 1.0],
+        metallic: 0.8,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        base_color_texture: Some(0),
+        metallic_roughness_texture: Some(1),
+        normal_map: Some(2),
+        normal_scale: 1.5,
+    };
+    let plain_pixels = render(plain)?;
+    let textured_pixels = render(textured.clone())?;
+    let textured_again = render(textured)?;
+    assert_eq!(
+        textured_pixels, textured_again,
+        "textured PBR must be deterministic"
+    );
+    assert_ne!(plain_pixels, textured_pixels);
+    // Checker base-color texture must create distinct colors across the quad.
+    let left = rgba_at(&textured_pixels, 64, 20, 32);
+    let right = rgba_at(&textured_pixels, 64, 44, 32);
+    assert!(
+        left[..3] != right[..3],
+        "baseColorTexture must modulate surface color spatially: {left:?} vs {right:?}"
+    );
+    // Normal map without UVs/normals fails loudly, both at validation and execution.
+    let no_uv = MeshV2::new(
+        0,
+        vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+        vec![0, 1, 2],
+        Vec::new(),
+        Vec::new(),
+    )?;
+    let bad_pool = ResourcePoolV2 {
+        meshes: vec![no_uv],
+        textures: textured_scene_parts()?.1,
+        ..ResourcePoolV2::default()
+    };
+    let mut bad_material = textured_scene_material();
+    bad_material.normal_map = Some(2);
+    let bad_program = ProgramV2 {
+        header: header(32, 32),
+        ops: vec![
+            OpV2::SetCamera(camera(4.0, 60.0)),
+            OpV2::SetLighting(LightingV2 {
+                directional: None,
+                ambient: AmbientLightV2 {
+                    color: [0.2, 0.2, 0.2],
+                    intensity: 1.0,
+                },
+                environment: None,
+                shadow_map_size: 64,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: bad_material,
+                opacity: 255,
+                depth_test: true,
+            }),
+        ],
+    };
+    let validation = bad_program.validate_references(&bad_pool);
+    assert!(
+        matches!(validation, Err(IrError::InvalidOpV2 { .. })),
+        "normal map without UVs/normals must fail validation: {validation:?}"
+    );
+    let execution = execute_frame_v2(&bad_program, &bad_pool);
+    assert!(
+        execution.is_err(),
+        "normal map without UVs/normals must fail execution: {execution:?}"
+    );
+    // Missing texture slot fails loudly.
+    let mut missing = textured_scene_material();
+    missing.base_color_texture = Some(99);
+    let missing_program = ProgramV2 {
+        header: header(32, 32),
+        ops: vec![
+            OpV2::SetCamera(camera(4.0, 60.0)),
+            OpV2::SetLighting(LightingV2 {
+                directional: None,
+                ambient: AmbientLightV2 {
+                    color: [0.2, 0.2, 0.2],
+                    intensity: 1.0,
+                },
+                environment: None,
+                shadow_map_size: 64,
+            }),
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh: 0,
+                transform: identity,
+                material: missing,
+                opacity: 255,
+                depth_test: true,
+            }),
+        ],
+    };
+    assert!(missing_program.validate_references(&pool).is_err());
+    Ok(())
+}
+
+fn textured_scene_material() -> rastr_ir::v2::PbrMaterialV2 {
+    rastr_ir::v2::PbrMaterialV2 {
+        base_color: [1.0, 1.0, 1.0],
+        metallic: 0.8,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        base_color_texture: Some(0),
+        metallic_roughness_texture: Some(1),
+        normal_map: Some(2),
+        normal_scale: 1.5,
+    }
+}
+
+#[test]
+fn hdr_environment_ibl_metallic_mirror_reflects_and_is_deterministic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::v2::{DrawMesh3DV2, EnvironmentRefV2, LightingV2, PbrMaterialV2};
+    let (mesh, _textures, environment) = textured_scene_parts()?;
+    let pool = ResourcePoolV2 {
+        meshes: vec![mesh],
+        environments: vec![environment],
+        ..ResourcePoolV2::default()
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let render = |roughness: f64, environment_ref: Option<EnvironmentRefV2>| {
+        let program = ProgramV2 {
+            header: header(48, 48),
+            ops: vec![
+                OpV2::Clear { rgb: [0, 0, 0] },
+                OpV2::SetCamera(camera(4.0, 60.0)),
+                OpV2::SetLighting(LightingV2 {
+                    directional: None,
+                    ambient: rastr_ir::v2::AmbientLightV2 {
+                        color: [0.0; 3],
+                        intensity: 0.0,
+                    },
+                    environment: environment_ref,
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawMesh3D(DrawMesh3DV2 {
+                    mesh: 0,
+                    transform: identity,
+                    material: PbrMaterialV2 {
+                        base_color: [1.0, 1.0, 1.0],
+                        metallic: 1.0,
+                        roughness,
+                        emissive: [0.0; 3],
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        normal_map: None,
+                        normal_scale: 1.0,
+                    },
+                    opacity: 255,
+                    depth_test: true,
+                }),
+            ],
+        };
+        execute_frame_v2(&program, &pool)
+    };
+    let env_ref = Some(EnvironmentRefV2 {
+        map: 0,
+        intensity: 1.0,
+    });
+    let mirror = render(0.05, env_ref.clone())?;
+    let mirror_again = render(0.05, env_ref.clone())?;
+    assert_eq!(mirror, mirror_again, "HDR IBL must be deterministic");
+    let rough = render(0.9, env_ref)?;
+    let studio = render(0.05, None)?;
+    let center = |buffer: &[u8]| rgba_at(buffer, 48, 24, 24);
+    let mirror_px = center(&mirror);
+    let rough_px = center(&rough);
+    let studio_px = center(&studio);
+    assert_ne!(mirror, studio, "HDR environment must replace studio IBL");
+    assert!(
+        f64::from(mirror_px[0]) > f64::from(mirror_px[2]) * 2.0,
+        "roughness 0.05 metal must reflect the bright red +Z environment lobe: {mirror_px:?}"
+    );
+    assert!(
+        mirror_px[0] > rough_px[0],
+        "mirror reflection must be brighter in red than rough reflection: {mirror_px:?} vs {rough_px:?}"
+    );
+    assert!(
+        mirror_px[0] > studio_px[0] || mirror_px[2] != studio_px[2],
+        "environment reflection must differ from studio gradient: {mirror_px:?} vs {studio_px:?}"
     );
     Ok(())
 }

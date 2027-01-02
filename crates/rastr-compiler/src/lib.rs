@@ -25,6 +25,8 @@ pub mod effects;
 pub mod emit_v2;
 pub mod eval;
 pub mod expand;
+pub mod expr;
+pub mod gltf;
 pub mod keyframes;
 pub mod layers3d;
 pub mod lower;

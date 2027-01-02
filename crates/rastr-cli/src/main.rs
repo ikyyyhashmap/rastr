@@ -125,6 +125,10 @@ enum Command {
         /// Pack compiled frames (and audio if present) into a single `.rseq` container.
         #[arg(long)]
         emit_rseq: Option<PathBuf>,
+        /// GOP checkpoint interval in frames for `.rseq` v2 delta encoding
+        /// (default 24; `1` disables deltas).
+        #[arg(long)]
+        gop_size: Option<u32>,
         /// Worker threads for parallel frame compilation (default: available parallelism; >= 1).
         #[arg(long)]
         jobs: Option<usize>,
@@ -240,6 +244,7 @@ fn run(command: Command) -> Result<(), String> {
             cache_dir,
             stitch,
             emit_rseq,
+            gop_size,
             jobs,
             emit_v2,
             gpu,
@@ -251,6 +256,7 @@ fn run(command: Command) -> Result<(), String> {
             cache_dir: cache_dir.as_deref(),
             stitch: stitch.as_deref(),
             emit_rseq: emit_rseq.as_deref(),
+            gop_size,
             jobs,
             emit_v2,
             gpu,
@@ -564,6 +570,7 @@ struct CompileOptions<'a> {
     cache_dir: Option<&'a Path>,
     stitch: Option<&'a Path>,
     emit_rseq: Option<&'a Path>,
+    gop_size: Option<u32>,
     jobs: Option<usize>,
     emit_v2: bool,
     gpu: bool,
@@ -576,6 +583,9 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
     if options.gpu {
         return Err("`--gpu` requires `--emit-v2`".to_string());
     }
+    if options.gop_size.is_some() {
+        return Err("`--gop-size` requires `--emit-v2 --emit-rseq`".to_string());
+    }
     let CompileOptions {
         input,
         out_dir,
@@ -584,6 +594,7 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
         cache_dir,
         stitch,
         emit_rseq,
+        gop_size: _,
         jobs,
         emit_v2: _,
         gpu: _,
@@ -782,11 +793,15 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
         cache_dir,
         stitch,
         emit_rseq,
+        gop_size,
         jobs,
         emit_v2: _,
         gpu,
     } = options;
     ensure_v2_backend(gpu)?;
+    if gop_size == Some(0) {
+        return Err("`--gop-size` must be > 0".to_string());
+    }
     if let Some(jobs) = jobs {
         if jobs != 1 {
             return Err(format!(
@@ -822,7 +837,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             .compile_frame(0)
             .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
         let mut summary = format!(
-            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_meshes {}\nframe0_luts {}\nframe0_curves {}\nframe0_shaders {}\npost_effects {}\n",
+            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_environment {}\nframe0_meshes {}\nframe0_luts {}\nframe0_curves {}\nframe0_shaders {}\npost_effects {}\n",
             scene.width,
             scene.height,
             scene.fps.num,
@@ -836,6 +851,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                 .len(),
             program.ops.len(),
             compiler.pool().textures.len(),
+            compiler.pool().environments.len(),
             compiler.pool().meshes.len(),
             compiler.pool().luts.len(),
             compiler.pool().curves.len(),
@@ -857,19 +873,29 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                         ),
                         None => "none".to_string(),
                     };
+                    let environment = match &lighting.environment {
+                        Some(reference) => {
+                            format!("slot={} intensity={:?}", reference.map, reference.intensity)
+                        }
+                        None => "none".to_string(),
+                    };
                     summary.push_str(&format!(
-                        "lighting directional=({dir}) ambient_color={:?} ambient_intensity={:?} shadow_map_size={}\n",
+                        "lighting directional=({dir}) ambient_color={:?} ambient_intensity={:?} environment=({environment}) shadow_map_size={}\n",
                         lighting.ambient.color, lighting.ambient.intensity, lighting.shadow_map_size
                     ));
                 }
                 OpV2::DrawMesh3D(mesh) => {
                     summary.push_str(&format!(
-                        "pbr_mesh slot={} base_color={:?} metallic={:?} roughness={:?} emissive={:?} opacity={} depth_test={}\n",
+                        "pbr_mesh slot={} base_color={:?} metallic={:?} roughness={:?} emissive={:?} base_color_texture={:?} metallic_roughness_texture={:?} normal_map={:?} normal_scale={:?} opacity={} depth_test={}\n",
                         mesh.mesh,
                         mesh.material.base_color,
                         mesh.material.metallic,
                         mesh.material.roughness,
                         mesh.material.emissive,
+                        mesh.material.base_color_texture,
+                        mesh.material.metallic_roughness_texture,
+                        mesh.material.normal_map,
+                        mesh.material.normal_scale,
                         mesh.opacity,
                         mesh.depth_test
                     ));
@@ -916,9 +942,24 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             summary.push_str(
                 "pbr shading=ggx_metallic_roughness normals=per_vertex_interpolated_renormalized shadows=3x3_pcf hdr=linear_unclamped_before_grade_and_tonemap\n",
             );
-            summary.push_str(
-                "  pbr ibl=studio_gradient horizon_gain=0.9 sky_gradient_gain=0.5 diffuse_irradiance=horizon+gradient*(2/3)*n.y specular_reflection=horizon+gradient*mix(reflect_y,(2/3)*n.y,roughness^2) fresnel=f0+(max(1-roughness,f0)-f0)*(1-n.v)^5\n",
-            );
+            let environment_slot = program.ops.iter().find_map(|op| match op {
+                OpV2::SetLighting(lighting) => lighting.environment.as_ref().map(|e| e.map),
+                _ => None,
+            });
+            if let Some(slot) = environment_slot {
+                let (w, h) = compiler
+                    .pool()
+                    .environment(slot)
+                    .map(|env| (env.width, env.height))
+                    .unwrap_or((0, 0));
+                summary.push_str(&format!(
+                    "  pbr ibl=environment_hdr slot={slot} source={w}x{h} irradiance=cosine_hemisphere_64spp cube16x6 prefilter=ggx_importance_64spp cube16x6x5 brdf=split_sum_lut16x16 diffuse=base*(1-metallic)*irradiance specular=prefiltered*(f0*lut.x+lut.y) texture=base_srgb*base metallic_roughness=rgba.g_roughness*b_metallic normal_map=tangent_space_rgb2xyz*normal_scale\n",
+                ));
+            } else {
+                summary.push_str(
+                    "  pbr ibl=studio_gradient horizon_gain=0.9 sky_gradient_gain=0.5 diffuse_irradiance=horizon+gradient*(2/3)*n.y specular_reflection=horizon+gradient*mix(reflect_y,(2/3)*n.y,roughness^2) fresnel=f0+(max(1-roughness,f0)-f0)*(1-n.v)^5\n",
+                );
+            }
         }
         return write_stdout(&summary);
     }
@@ -1039,8 +1080,16 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
     if let Some(rseq_path) = emit_rseq {
         let programs = programs_for_rseq.as_deref().unwrap_or(&[]);
         let t_pack = std::time::Instant::now();
-        let bytes = encode_rseq_v2(programs, compiler.pool(), audio_wav.as_deref())
-            .map_err(|error| format!("failed to pack `{}`: {error}", rseq_path.display()))?;
+        let bytes = match gop_size {
+            Some(gop_size) => rastr_ir::encode_rseq_v2_with_gop_size(
+                programs,
+                compiler.pool(),
+                audio_wav.as_deref(),
+                gop_size,
+            ),
+            None => encode_rseq_v2(programs, compiler.pool(), audio_wav.as_deref()),
+        }
+        .map_err(|error| format!("failed to pack `{}`: {error}", rseq_path.display()))?;
         write_file(rseq_path, &bytes)?;
         println!(
             "packed {} ({} bytes) in {:.2}s",
@@ -1682,6 +1731,7 @@ elements:
             cache_dir: None,
             stitch: None,
             emit_rseq: Some(&rseq_path),
+            gop_size: None,
             jobs: Some(1),
             emit_v2: true,
             gpu: false,

@@ -78,6 +78,12 @@ fn push_mesh_vertex_bytes(out: &mut Vec<u8>, vertex: GpuMeshVertex) {
     for value in vertex.normal {
         out.extend_from_slice(&value.to_le_bytes());
     }
+    for value in vertex.uv {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in vertex.tangent {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
 }
 
 #[repr(C)]
@@ -93,6 +99,15 @@ struct MeshUniforms {
     basis_up: [f32; 4],
     basis_fwd: [f32; 4],
     bounds: [f32; 4],
+    tex_flags: [f32; 4],
+    env_params: [f32; 4],
+}
+
+#[derive(Clone)]
+struct CachedEnv {
+    irradiance: wgpu::TextureView,
+    prefilter: wgpu::TextureView,
+    brdf: wgpu::TextureView,
 }
 
 struct AccumState {
@@ -146,7 +161,10 @@ pub struct GpuExecutorV2 {
     sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
     white_view: wgpu::TextureView,
+    normal_view: wgpu::TextureView,
+    env_dummy_view: wgpu::TextureView,
     white_depth_view: wgpu::TextureView,
+    env_cache: HashMap<[u8; 32], CachedEnv>,
     quad_bgl: wgpu::BindGroupLayout,
     quad_blend_bgl: wgpu::BindGroupLayout,
     quad_pipelines: HashMap<QuadPipelineKey, wgpu::RenderPipeline>,
@@ -157,6 +175,7 @@ pub struct GpuExecutorV2 {
     curve_cache: HashMap<[u8; 32], wgpu::TextureView>,
     grading_bgls: HashMap<GradingKind, wgpu::BindGroupLayout>,
     mesh_bgl: wgpu::BindGroupLayout,
+    scene3d_bgl: wgpu::BindGroupLayout,
     mesh_pipelines: HashMap<u8, wgpu::RenderPipeline>,
     shadow_pipeline: wgpu::RenderPipeline,
     camera_custom_bgl: wgpu::BindGroupLayout,
@@ -234,6 +253,8 @@ impl GpuExecutorV2 {
             ],
         });
         let white_view = create_white_view(&device, &queue);
+        let normal_view = create_solid_view(&device, &queue, [128, 128, 255, 255]);
+        let env_dummy_view = create_float_dummy_view(&device, &queue);
         let white_depth_view = create_white_depth_view(&device);
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rastr-v2-gpu-vertex-arena"),
@@ -277,9 +298,106 @@ impl GpuExecutorV2 {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let mesh_pipelines = create_mesh_pipelines(&device, &mesh_bgl);
+        let scene3d_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rastr-v2-gpu-scene3d-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
         let shadow_pipeline = create_shadow_pipeline(&device);
         let camera_custom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rastr-v2-gpu-camera-custom-bgl"),
@@ -319,7 +437,10 @@ impl GpuExecutorV2 {
             sampler,
             shadow_sampler,
             white_view,
+            normal_view,
+            env_dummy_view,
             white_depth_view,
+            env_cache: HashMap::new(),
             quad_bgl,
             quad_blend_bgl,
             quad_pipelines: HashMap::new(),
@@ -330,6 +451,7 @@ impl GpuExecutorV2 {
             curve_cache: HashMap::new(),
             grading_bgls: HashMap::new(),
             mesh_bgl,
+            scene3d_bgl,
             mesh_pipelines,
             shadow_pipeline,
             camera_custom_bgl,
@@ -813,11 +935,74 @@ impl GpuExecutorV2 {
                         DepthMode::TestNoWrite
                     };
                     let pipeline = self.mesh_pipeline(depth_mode)?;
+                    let base_view = match draw.material.base_color_texture {
+                        Some(texture_id) => {
+                            let texture =
+                                pool.texture(texture_id)
+                                    .ok_or(BackendError::UnknownTexture {
+                                        op_index,
+                                        texture_id,
+                                    })?;
+                            self.cache_texture(texture)?.view
+                        }
+                        None => self.white_view.clone(),
+                    };
+                    let mr_view = match draw.material.metallic_roughness_texture {
+                        Some(texture_id) => {
+                            let texture =
+                                pool.texture(texture_id)
+                                    .ok_or(BackendError::UnknownTexture {
+                                        op_index,
+                                        texture_id,
+                                    })?;
+                            self.cache_texture(texture)?.view
+                        }
+                        None => self.white_view.clone(),
+                    };
+                    let normal_map_view = match draw.material.normal_map {
+                        Some(texture_id) => {
+                            let texture =
+                                pool.texture(texture_id)
+                                    .ok_or(BackendError::UnknownTexture {
+                                        op_index,
+                                        texture_id,
+                                    })?;
+                            self.cache_texture(texture)?.view
+                        }
+                        None => self.normal_view.clone(),
+                    };
+                    let base_is_srgb = draw
+                        .material
+                        .base_color_texture
+                        .and_then(|id| pool.texture(id))
+                        .is_some_and(|texture| {
+                            texture.color_space == rastr_ir::v2::ColorSpace::Srgb
+                        });
+                    let env_ref = active_lighting.environment.as_ref().and_then(|reference| {
+                        pool.environment(reference.map)
+                            .map(|environment| (environment, reference.intensity))
+                    });
+                    let env_views = match env_ref {
+                        Some((environment, _)) => Some(self.cache_environment(environment)?),
+                        None => None,
+                    };
                     let uniforms = build_mesh_uniforms(
                         draw,
                         active_lighting,
                         shadow_volume.as_ref(),
                         active_camera.pos,
+                        [
+                            f32::from(u8::from(draw.material.base_color_texture.is_some())),
+                            f32::from(u8::from(draw.material.metallic_roughness_texture.is_some())),
+                            f32::from(u8::from(draw.material.normal_map.is_some())),
+                            f32::from(u8::from(env_ref.is_some())),
+                        ],
+                        [
+                            env_ref.map_or(0.0, |(_, intensity)| intensity as f32),
+                            draw.material.normal_scale as f32,
+                            f32::from(u8::from(base_is_srgb)),
+                            0.0,
+                        ],
                     );
                     let uniform_bytes: Vec<u8> = uniforms
                         .base_color
@@ -831,6 +1016,8 @@ impl GpuExecutorV2 {
                         .chain(uniforms.basis_up.iter())
                         .chain(uniforms.basis_fwd.iter())
                         .chain(uniforms.bounds.iter())
+                        .chain(uniforms.tex_flags.iter())
+                        .chain(uniforms.env_params.iter())
                         .flat_map(|v| v.to_le_bytes())
                         .collect();
                     let (offset, size) = self.alloc_uniform(&uniform_bytes);
@@ -840,6 +1027,18 @@ impl GpuExecutorV2 {
                         None => std::num::NonZeroU64::MIN,
                     };
                     let shadow_binding = shadow_view.as_ref().unwrap_or(&self.white_depth_view);
+                    let env_irradiance = match &env_views {
+                        Some(views) => &views.irradiance,
+                        None => &self.env_dummy_view,
+                    };
+                    let env_prefilter = match &env_views {
+                        Some(views) => &views.prefilter,
+                        None => &self.env_dummy_view,
+                    };
+                    let env_brdf = match &env_views {
+                        Some(views) => &views.brdf,
+                        None => &self.env_dummy_view,
+                    };
                     let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("rastr-v2-gpu-mesh-bind-group"),
                         layout: &self.mesh_bgl,
@@ -859,6 +1058,34 @@ impl GpuExecutorV2 {
                             wgpu::BindGroupEntry {
                                 binding: 2,
                                 resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&base_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&mr_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(&normal_map_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::TextureView(env_irradiance),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: wgpu::BindingResource::TextureView(env_prefilter),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 9,
+                                resource: wgpu::BindingResource::TextureView(env_brdf),
                             },
                         ],
                     });
@@ -944,7 +1171,7 @@ impl GpuExecutorV2 {
                     let shadow_binding = shadow_view.as_ref().unwrap_or(&self.white_depth_view);
                     let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("rastr-v2-gpu-scene3d-custom-bind-group"),
-                        layout: &self.mesh_bgl,
+                        layout: &self.scene3d_bgl,
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
@@ -2348,6 +2575,48 @@ impl GpuExecutorV2 {
         Ok(cached)
     }
 
+    /// Uploads and caches a precomputed HDR environment's lookup tables by
+    /// content address.
+    fn cache_environment(
+        &mut self,
+        environment: &rastr_ir::v2::EnvironmentV2,
+    ) -> Result<CachedEnv, BackendError> {
+        if let Some(existing) = self.env_cache.get(&environment.sha256) {
+            return Ok(existing.clone());
+        }
+        let irr_size = rastr_ir::v2::ENV_IRRADIANCE_SIZE;
+        let pre_size = rastr_ir::v2::ENV_PREFILTER_SIZE;
+        let levels = rastr_ir::v2::ENV_PREFILTER_LEVELS;
+        let brdf_size = rastr_ir::v2::ENV_BRDF_SIZE;
+        let irradiance = create_rgba32f_view(
+            &self.device,
+            &self.queue,
+            irr_size,
+            irr_size * rastr_ir::v2::ENV_CUBE_FACES as u32,
+            &environment.irradiance,
+        );
+        let prefilter = create_rgba32f_view(
+            &self.device,
+            &self.queue,
+            pre_size,
+            pre_size * rastr_ir::v2::ENV_CUBE_FACES as u32 * levels,
+            &environment.prefilter,
+        );
+        let brdf_rgba: Vec<[f32; 4]> = environment
+            .brdf_lut
+            .iter()
+            .map(|pair| [pair[0], pair[1], 0.0, 1.0])
+            .collect();
+        let brdf = create_rgba32f_view(&self.device, &self.queue, brdf_size, brdf_size, &brdf_rgba);
+        let cached = CachedEnv {
+            irradiance,
+            prefilter,
+            brdf,
+        };
+        self.env_cache.insert(environment.sha256, cached.clone());
+        Ok(cached)
+    }
+
     fn scratch_tex(
         &mut self,
         width: u32,
@@ -2804,7 +3073,7 @@ impl GpuExecutorV2 {
             label: Some("rastr-v2-gpu-scene3d-custom-fragment"),
             source: wgpu::ShaderSource::Wgsl(shader.source.clone().into()),
         });
-        let layout = self.mesh_bgl.clone();
+        let layout = self.scene3d_bgl.clone();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rastr-v2-gpu-scene3d-custom-layout"),
             bind_group_layouts: &[&layout],
@@ -4351,9 +4620,19 @@ fn create_mesh_pipeline(
             offset: 28,
             shader_location: 2,
         },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 40,
+            shader_location: 3,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 48,
+            shader_location: 4,
+        },
     ];
     let vertex_layout = wgpu::VertexBufferLayout {
-        array_stride: 40,
+        array_stride: 64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vertex_attributes,
     };
@@ -4505,6 +4784,8 @@ fn build_mesh_uniforms(
     lighting: &LightingV2,
     shadow: Option<&pbr::ShadowVolume>,
     camera_pos: [f64; 3],
+    tex_flags: [f32; 4],
+    env_params: [f32; 4],
 ) -> MeshUniforms {
     let ambient_radiance = pbr::environment_radiance(&lighting.ambient);
     let (dir_dir, dir_color) = match &lighting.directional {
@@ -4589,12 +4870,18 @@ fn build_mesh_uniforms(
         basis_up,
         basis_fwd,
         bounds,
+        tex_flags,
+        env_params,
     }
 }
 
-fn create_white_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+fn create_solid_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pixel: [u8; 4],
+) -> wgpu::TextureView {
     let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("rastr-v2-gpu-white"),
+        label: Some("rastr-v2-gpu-solid"),
         size: wgpu::Extent3d {
             width: 1,
             height: 1,
@@ -4607,7 +4894,6 @@ fn create_white_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textur
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let white = [255_u8; 4];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &gpu_texture,
@@ -4615,7 +4901,7 @@ fn create_white_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textur
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &white,
+        &pixel,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4),
@@ -4628,6 +4914,64 @@ fn create_white_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textur
         },
     );
     gpu_texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_white_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    create_solid_view(device, queue, [255_u8; 4])
+}
+
+fn create_float_dummy_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let data = [[1.0_f32, 1.0, 1.0, 1.0]];
+    create_rgba32f_view(device, queue, 1, 1, &data)
+}
+
+fn create_rgba32f_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    pixels: &[[f32; 4]],
+) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rastr-v2-gpu-env-table"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut bytes = Vec::with_capacity(pixels.len() * 16);
+    for pixel in pixels {
+        for value in pixel {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 16),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// Executes a validated v0.2 frame program on the host GPU via `wgpu`.

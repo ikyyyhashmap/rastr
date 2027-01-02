@@ -56,13 +56,21 @@ impl SceneSpec {
             let elements = normalize_element_list(
                 &comp.elements,
                 self.canvas.frames,
+                self.canvas.width,
+                self.canvas.height,
                 &format!("comp:{name}"),
             )?;
             compositions.insert(name.clone(), NormalizedComp { elements });
         }
         validate_composition_cycles(&compositions, &self.elements)?;
 
-        let elements = normalize_element_list(&self.elements, self.canvas.frames, "scene")?;
+        let elements = normalize_element_list(
+            &self.elements,
+            self.canvas.frames,
+            self.canvas.width,
+            self.canvas.height,
+            "scene",
+        )?;
 
         for comp in compositions.values() {
             validate_scope_invariants(&comp.elements, self.canvas.frames)?;
@@ -79,7 +87,7 @@ impl SceneSpec {
             CompileError::Audio(rastr_audio::AudioError::InvalidFx { message })
         })?;
         let camera3d = match &self.camera3d {
-            Some(spec) => Some(spec.normalize()?),
+            Some(spec) => Some(spec.normalize(fps)?),
             None => None,
         };
         if let Some(camera) = &camera3d {
@@ -100,11 +108,34 @@ impl SceneSpec {
                 });
             }
         }
-        let lights = self
+        let mut environment = match self
+            .camera3d
+            .as_ref()
+            .and_then(|camera| camera.environment.as_ref())
+        {
+            Some(spec) => Some(spec.normalize()?),
+            None => None,
+        };
+        let raw_lights = self
             .lights
             .iter()
             .map(LightSpec::normalize)
             .collect::<Result<Vec<_>, _>>()?;
+        let mut lights = Vec::with_capacity(raw_lights.len());
+        for light in raw_lights {
+            match light {
+                crate::scene3d::NormalizedLight::Environment(env) => {
+                    if environment.is_some() {
+                        return Err(CompileError::InvalidGeometry {
+                            id: "<lights>".to_string(),
+                            message: "environment specified more than once (camera3d.environment and lights environment cannot both be set; only one environment is supported)".to_string(),
+                        });
+                    }
+                    environment = Some(env);
+                }
+                other => lights.push(other),
+            }
+        }
         let fog = match &self.fog {
             Some(spec) => Some(spec.normalize()?),
             None => None,
@@ -121,6 +152,7 @@ impl SceneSpec {
             compositions,
             camera3d,
             lights,
+            environment,
             fog,
             audio,
             audio_fx: self.fx.clone(),
@@ -134,6 +166,8 @@ impl SceneSpec {
 fn normalize_element_list(
     raw_elements: &[ElementSpec],
     canvas_frames: u64,
+    canvas_width: u32,
+    canvas_height: u32,
     scope: &str,
 ) -> Result<Vec<NormalizedElement>, CompileError> {
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -358,6 +392,10 @@ fn normalize_element_list(
             Some(SimulationSpec::ParticleEmitter(emitter)) => Some(emitter),
             _ => None,
         };
+        let is_3d_shape = matches!(
+            element.shape,
+            Some(ShapeSpec::Model3d { .. }) | Some(ShapeSpec::CustomShader3d { .. })
+        );
         let pos_inline = resolve_vec_channel(
             id,
             "pos",
@@ -369,6 +407,7 @@ fn normalize_element_list(
             Some(pos) => pos,
             None => match emitter_fallback.and_then(|emitter| emitter.pos) {
                 Some(pos) => AnimVec2::Static(pos),
+                None if is_3d_shape => AnimVec2::Static([0.0, 0.0]),
                 None => return Err(CompileError::MissingPos { id: id.clone() }),
             },
         };
@@ -383,6 +422,9 @@ fn normalize_element_list(
             Some(dim) => dim,
             None => match emitter_fallback.and_then(|emitter| emitter.dim) {
                 Some(dim) => AnimVec2::Static(dim),
+                None if is_3d_shape => {
+                    AnimVec2::Static([f64::from(canvas_width), f64::from(canvas_height)])
+                }
                 None => return Err(CompileError::MissingDim { id: id.clone() }),
             },
         };
@@ -459,8 +501,12 @@ fn normalize_element_list(
             }
             Some(ShapeSpec::LinearGradient { start, .. })
             | Some(ShapeSpec::GradientEllipse { start, .. }) => Some(*start),
-            Some(ShapeSpec::Model3d { material, .. }) => Some(material.base_color),
-            Some(ShapeSpec::CustomShader3d { .. })
+            Some(ShapeSpec::Model3d {
+                material: Some(material),
+                ..
+            }) => Some(material.base_color),
+            Some(ShapeSpec::Model3d { material: None, .. })
+            | Some(ShapeSpec::CustomShader3d { .. })
             | Some(ShapeSpec::Image { .. })
             | Some(ShapeSpec::Video { .. }) => Some(Rgb([255, 255, 255])),
             _ => None,
@@ -995,6 +1041,7 @@ fn validate_scalar_channel(id: &str, field: &str, anim: &AnimScalar) -> Result<(
             }
             Ok(())
         }
+        AnimScalar::Expr { .. } => Ok(()),
     }
 }
 
@@ -1021,6 +1068,7 @@ fn validate_opacity_channel(id: &str, anim: &AnimScalar) -> Result<(), CompileEr
             }
             Ok(())
         }
+        AnimScalar::Expr { .. } => Ok(()),
     }
 }
 
@@ -1652,6 +1700,131 @@ elements:
         assert!(matches!(
             spec.validate(),
             Err(CompileError::RepeatRangeOutOfBounds { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn three_d_shapes_default_omitted_pos_and_dim_while_two_d_stays_strict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 320
+  height: 180
+  fps: 30/1
+  frames: 2
+  background: \"#000000\"
+elements:
+  - id: model_default
+    range: [0, 2]
+    shape:
+      type: model3d
+      path: assets/cube.obj
+      material:
+        base_color: \"#ffffff\"
+  - id: model_explicit
+    range: [0, 2]
+    pos: [12, 34]
+    dim: [90, 80]
+    shape:
+      type: model3d
+      path: assets/cube.obj
+      material:
+        base_color: \"#ffffff\"
+  - id: shader_default
+    range: [0, 2]
+    shape:
+      type: custom_shader_3d
+      stage: scene_3d
+      path: shaders/particles.wgsl
+      instances: 4
+      seed: 7
+      bounds_min: [-1, -1, -1]
+      bounds_max: [1, 1, 1]
+      size_world: 0.1
+      speed: 0.2
+      depth_test: true
+      params:
+        - [1, 1, 1, 1]
+        - [0, 0, 0, 0]
+        - [0, 0, 0, 0]
+        - [0, 0, 0, 0]
+  - id: shader_explicit
+    range: [0, 2]
+    pos: [7, 8]
+    dim: [64, 48]
+    shape:
+      type: custom_shader_3d
+      stage: scene_3d
+      path: shaders/particles.wgsl
+      instances: 4
+      seed: 7
+      bounds_min: [-1, -1, -1]
+      bounds_max: [1, 1, 1]
+      size_world: 0.1
+      speed: 0.2
+      depth_test: true
+      params:
+        - [1, 1, 1, 1]
+        - [0, 0, 0, 0]
+        - [0, 0, 0, 0]
+        - [0, 0, 0, 0]
+";
+        let scene = parse(yaml)?.validate()?;
+        let by_id = |id: &str| {
+            scene
+                .elements
+                .iter()
+                .find(|element| element.id == id)
+                .ok_or_else(|| format!("missing element {id}"))
+        };
+        let model_default = by_id("model_default")?;
+        assert_eq!(model_default.pos, AnimVec2::Static([0.0, 0.0]));
+        assert_eq!(model_default.dim, AnimVec2::Static([320.0, 180.0]));
+        let model_explicit = by_id("model_explicit")?;
+        assert_eq!(model_explicit.pos, AnimVec2::Static([12.0, 34.0]));
+        assert_eq!(model_explicit.dim, AnimVec2::Static([90.0, 80.0]));
+        let shader_default = by_id("shader_default")?;
+        assert_eq!(shader_default.pos, AnimVec2::Static([0.0, 0.0]));
+        assert_eq!(shader_default.dim, AnimVec2::Static([320.0, 180.0]));
+        let shader_explicit = by_id("shader_explicit")?;
+        assert_eq!(shader_explicit.pos, AnimVec2::Static([7.0, 8.0]));
+        assert_eq!(shader_explicit.dim, AnimVec2::Static([64.0, 48.0]));
+
+        // 2D elements still fail loudly when pos or dim is omitted.
+        let missing_pos = "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+elements:
+  - id: box
+    range: [0, 1]
+    dim: [10, 10]
+    fill: \"#ffffff\"
+";
+        assert!(matches!(
+            parse(missing_pos)?.validate(),
+            Err(CompileError::MissingPos { .. })
+        ));
+        let missing_dim = "\
+canvas:
+  width: 64
+  height: 64
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+elements:
+  - id: box
+    range: [0, 1]
+    pos: [0, 0]
+    fill: \"#ffffff\"
+";
+        assert!(matches!(
+            parse(missing_dim)?.validate(),
+            Err(CompileError::MissingDim { .. })
         ));
         Ok(())
     }

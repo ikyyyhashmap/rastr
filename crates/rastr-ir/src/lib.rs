@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod binary;
+pub mod hdr;
+pub mod ibl;
 pub mod lut;
 pub mod post;
 pub mod seq;
@@ -26,6 +28,7 @@ pub mod text;
 pub mod v2;
 
 pub use binary::{decode_rbc, encode_rbc};
+pub use hdr::{HdrImage, parse_hdr};
 pub use lut::{
     CubeLut, MAX_LUT3D_SIZE, MIN_LUT3D_SIZE, bake_monotone_curve, parse_cube, trilinear_sample,
     validate_curve_points,
@@ -35,7 +38,8 @@ pub use seq::{
     write_rseq_streaming,
 };
 pub use seq_v2::{
-    RSEQ_V2_MAGIC, RSEQ_V2_VERSION, SequenceContainerV2, decode_rseq_v2, encode_rseq_v2,
+    DEFAULT_RSEQ_V2_GOP_SIZE, RSEQ_V2_MAGIC, RSEQ_V2_VERSION, SequenceContainerV2, decode_rseq_v2,
+    decode_rseq_v2_frame, encode_rseq_v2, encode_rseq_v2_with_gop_size,
 };
 pub use text::{asm, disasm};
 

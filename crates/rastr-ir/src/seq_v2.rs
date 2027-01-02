@@ -5,32 +5,35 @@
 //!
 //! ```text
 //! 0      4   magic = b"RSV2"
-//! 4      2   version = 5
+//! 4      2   version = 6
 //! 6      4   width
 //! 10     4   height
 //! 14     4   fps numerator
 //! 18     4   fps denominator
 //! 22     8   frame_count
-//! 30     4   texture_count
+//! 30     4   gop_size
+//! 34     4   gop_count
+//! 38     4   texture_count
 //! ...        textures: id u32, width u32, height u32, format u8, color_space u8,
 //!            raw_len u64, stored_len u64, stored bytes (Zstd if smaller, else raw)
-//! ...    4   lut3d_count
-//! ...        luts: id u32, size u32, domain_min [f64;3] LE, domain_max [f64;3] LE,
-//!            raw_len u64, stored_len u64, stored f64 RGB triple bytes (Zstd if smaller)
-//! ...    4   curve_lut_count
-//! ...        curves: id u32, size u32, raw_len u64, stored_len u64,
-//!            stored f64 RGBA curve sample bytes (Zstd if smaller)
-//! ...    4   shader_count
-//! ...        shaders: id u32, stage u8, raw_len u64, stored_len u64,
-//!            stored UTF-8 WGSL source bytes (Zstd if smaller)
-//! ...        frames: raw_len u64, stored_len u64, stored canonical `.rbc` v2 bytes
+//! ...    4   environment_count
+//! ...        environments: id u32, width u32, height u32, 4 lengths u64,
+//!            raw_len u64, stored_len u64, stored f32 table bytes (Zstd if smaller)
+//! ...    4   lut3d_count / curves / meshes (with tangents) / shaders pools
+//! ...        frame table: frame_count x {kind u8, data_offset u64, raw_len u64,
+//!            stored_len u64} (25 bytes each)
+//! ...        gop table: gop_count x {start_frame u64, frame_count u32,
+//!            key_offset u64, key_raw_len u64, key_stored_len u64} (36 bytes each)
+//! ...        frame payloads: canonical `.rbc` v2 keyframes and lossless op deltas
+//!            relative to their GOP keyframe (Zstd if smaller)
 //! ...        audio_len u64, raw WAV bytes
+//! ```
 //! ```
 
 use crate::shader::{ShaderStageV2, ShaderV2};
 use crate::v2::{
-    ColorSpace, CurveLutV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2,
-    decode_rbc_v2, encode_rbc_v2,
+    ColorSpace, CurveLutV2, EnvironmentV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2, ResourcePoolV2,
+    TextureV2, decode_op_v2, decode_rbc_v2, encode_op_v2, encode_rbc_v2,
 };
 use crate::{FrameHeader, IrError, Rational};
 use zstd_rs::{CompressionConfig, Compressor, Decompressor};
@@ -38,7 +41,11 @@ use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 /// Magic prefix of every `.rseq` v2 container.
 pub const RSEQ_V2_MAGIC: [u8; 4] = *b"RSV2";
 /// Current `.rseq` v2 format version.
-pub const RSEQ_V2_VERSION: u16 = 5;
+pub const RSEQ_V2_VERSION: u16 = 6;
+/// Default GOP checkpoint interval in frames for `.rseq` v2 delta encoding.
+pub const DEFAULT_RSEQ_V2_GOP_SIZE: u32 = 24;
+const FRAME_ENTRY_LEN: usize = 25;
+const GOP_ENTRY_LEN: usize = 36;
 
 /// Decoded `.rseq` v2 container.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,8 +83,25 @@ pub fn encode_rseq_v2(
     pool: &ResourcePoolV2,
     audio_wav: Option<&[u8]>,
 ) -> Result<Vec<u8>, IrError> {
+    encode_rseq_v2_with_gop_size(programs, pool, audio_wav, DEFAULT_RSEQ_V2_GOP_SIZE)
+}
+
+/// Encodes frame programs with an explicit GOP checkpoint interval (`gop_size`
+/// frames per full keyframe; intervening frames use lossless instruction-stream
+/// deltas).
+pub fn encode_rseq_v2_with_gop_size(
+    programs: &[ProgramV2],
+    pool: &ResourcePoolV2,
+    audio_wav: Option<&[u8]>,
+    gop_size: u32,
+) -> Result<Vec<u8>, IrError> {
     if programs.is_empty() {
         return Err(IrError::EmptySequence);
+    }
+    if gop_size == 0 {
+        return Err(IrError::SequenceFormat {
+            message: "gop_size must be > 0".to_string(),
+        });
     }
     pool.validate()?;
     let first = &programs[0];
@@ -104,6 +128,20 @@ pub fn encode_rseq_v2(
             });
         }
     }
+    let frame_count = u64::try_from(programs.len()).map_err(|_| IrError::SequenceSizeOverflow {
+        context: "frame_count",
+    })?;
+    let gop_size_u64 = u64::from(gop_size);
+    let gop_count_u64 =
+        frame_count
+            .checked_add(gop_size_u64 - 1)
+            .ok_or(IrError::SequenceSizeOverflow {
+                context: "gop_count",
+            })?
+            / gop_size_u64;
+    let gop_count = u32::try_from(gop_count_u64).map_err(|_| IrError::SequenceSizeOverflow {
+        context: "gop_count",
+    })?;
     let mut out = Vec::new();
     out.extend_from_slice(&RSEQ_V2_MAGIC);
     out.extend_from_slice(&RSEQ_V2_VERSION.to_le_bytes());
@@ -111,10 +149,9 @@ pub fn encode_rseq_v2(
     out.extend_from_slice(&height.to_le_bytes());
     out.extend_from_slice(&rate.num.to_le_bytes());
     out.extend_from_slice(&rate.den.to_le_bytes());
-    let frame_count = u64::try_from(programs.len()).map_err(|_| IrError::SequenceSizeOverflow {
-        context: "frame_count",
-    })?;
     out.extend_from_slice(&frame_count.to_le_bytes());
+    out.extend_from_slice(&gop_size.to_le_bytes());
+    out.extend_from_slice(&gop_count.to_le_bytes());
     let texture_count =
         u32::try_from(pool.textures.len()).map_err(|_| IrError::SequenceSizeOverflow {
             context: "texture_count",
@@ -147,6 +184,76 @@ pub fn encode_rseq_v2(
             u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
                 context: "texture stored_len",
             })?;
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
+    }
+    let environment_count =
+        u32::try_from(pool.environments.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "environment_count",
+        })?;
+    out.extend_from_slice(&environment_count.to_le_bytes());
+    for environment in &pool.environments {
+        environment.validate()?;
+        out.extend_from_slice(&environment.id.to_le_bytes());
+        out.extend_from_slice(&environment.width.to_le_bytes());
+        out.extend_from_slice(&environment.height.to_le_bytes());
+        let source_len =
+            u64::try_from(environment.source.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "environment source_len",
+            })?;
+        let irradiance_len = u64::try_from(environment.irradiance.len()).map_err(|_| {
+            IrError::SequenceSizeOverflow {
+                context: "environment irradiance_len",
+            }
+        })?;
+        let prefilter_len = u64::try_from(environment.prefilter.len()).map_err(|_| {
+            IrError::SequenceSizeOverflow {
+                context: "environment prefilter_len",
+            }
+        })?;
+        let brdf_len = u64::try_from(environment.brdf_lut.len()).map_err(|_| {
+            IrError::SequenceSizeOverflow {
+                context: "environment brdf_len",
+            }
+        })?;
+        for value in [source_len, irradiance_len, prefilter_len, brdf_len] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut raw = Vec::new();
+        for pixel in &environment.source {
+            for value in pixel {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for pixel in &environment.irradiance {
+            for value in pixel {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for pixel in &environment.prefilter {
+            for value in pixel {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for pair in &environment.brdf_lut {
+            for value in pair {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let compressed = compress_bytes(&raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "environment raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "environment stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&stored_len.to_le_bytes());
         out.extend_from_slice(stored);
     }
@@ -263,6 +370,16 @@ pub fn encode_rseq_v2(
                 raw.extend_from_slice(&value.to_le_bytes());
             }
         }
+        let tangent_count =
+            u32::try_from(mesh.tangents.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "mesh tangent_count",
+            })?;
+        raw.extend_from_slice(&tangent_count.to_le_bytes());
+        for tangent in &mesh.tangents {
+            for value in tangent {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
         let compressed = compress_bytes(&raw)?;
         let stored: &[u8] = if compressed.len() < raw.len() {
             compressed.as_slice()
@@ -307,28 +424,131 @@ pub fn encode_rseq_v2(
         out.extend_from_slice(&stored_len.to_le_bytes());
         out.extend_from_slice(stored);
     }
-    let mut encoded_frames = Vec::with_capacity(programs.len());
-    for program in programs {
-        encoded_frames.push(encode_rbc_v2(program)?);
-    }
-    let frame_inputs: Vec<&[u8]> = encoded_frames.iter().map(Vec::as_slice).collect();
-    let compressed_frames = compress_many_parallel(&frame_inputs)?;
-    for (encoded, compressed) in encoded_frames.iter().zip(compressed_frames.iter()) {
-        let raw_len = u64::try_from(encoded.len()).map_err(|_| IrError::SequenceSizeOverflow {
-            context: "frame raw_len",
-        })?;
-        out.extend_from_slice(&raw_len.to_le_bytes());
-        let stored = if compressed.len() < encoded.len() {
-            compressed.as_slice()
+
+    // Build GOP keyframe + lossless delta payloads.
+    let gop_size_usize = gop_size as usize;
+    let mut payload_kinds = Vec::with_capacity(programs.len());
+    let mut raw_payloads: Vec<Vec<u8>> = Vec::with_capacity(programs.len());
+    for (index, program) in programs.iter().enumerate() {
+        if index % gop_size_usize == 0 {
+            payload_kinds.push(0_u8);
+            raw_payloads.push(encode_rbc_v2(program)?);
         } else {
-            encoded.as_slice()
+            let gop_start = index - (index % gop_size_usize);
+            let base = &programs[gop_start];
+            payload_kinds.push(1_u8);
+            raw_payloads.push(encode_delta_v2(program, base)?);
+        }
+    }
+    let raw_refs: Vec<&[u8]> = raw_payloads.iter().map(Vec::as_slice).collect();
+    let compressed_frames = compress_many_parallel(&raw_refs)?;
+    struct EncodedFrame {
+        kind: u8,
+        raw_len: u64,
+        stored: Vec<u8>,
+    }
+    let mut encoded_frames = Vec::with_capacity(programs.len());
+    for (index, ((kind, raw), compressed)) in payload_kinds
+        .iter()
+        .zip(raw_payloads.iter())
+        .zip(compressed_frames.iter())
+        .enumerate()
+    {
+        let _ = index;
+        let stored = if compressed.len() < raw.len() {
+            compressed.clone()
+        } else {
+            raw.clone()
         };
-        let stored_len =
-            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
-                context: "frame stored_len",
+        encoded_frames.push(EncodedFrame {
+            kind: *kind,
+            raw_len: u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "frame raw_len",
+            })?,
+            stored,
+        });
+    }
+    let frame_table_offset = out.len();
+    let frame_table_len =
+        encoded_frames
+            .len()
+            .checked_mul(FRAME_ENTRY_LEN)
+            .ok_or(IrError::SequenceSizeOverflow {
+                context: "frame table length",
             })?;
-        out.extend_from_slice(&stored_len.to_le_bytes());
-        out.extend_from_slice(stored);
+    let gop_table_len =
+        (gop_count as usize)
+            .checked_mul(GOP_ENTRY_LEN)
+            .ok_or(IrError::SequenceSizeOverflow {
+                context: "gop table length",
+            })?;
+    let data_start = frame_table_offset
+        .checked_add(frame_table_len)
+        .and_then(|v| v.checked_add(gop_table_len))
+        .ok_or(IrError::SequenceSizeOverflow {
+            context: "sequence data offset",
+        })?;
+    let mut offsets = Vec::with_capacity(encoded_frames.len());
+    let mut cursor_offset = data_start;
+    for frame in &encoded_frames {
+        offsets.push(cursor_offset);
+        cursor_offset =
+            cursor_offset
+                .checked_add(frame.stored.len())
+                .ok_or(IrError::SequenceSizeOverflow {
+                    context: "sequence frame offset",
+                })?;
+    }
+    let stored_lens: Vec<u64> = encoded_frames
+        .iter()
+        .map(|frame| {
+            u64::try_from(frame.stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "frame stored_len",
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, frame) in encoded_frames.iter().enumerate() {
+        out.push(frame.kind);
+        out.extend_from_slice(
+            &u64::try_from(offsets[index])
+                .map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "frame offset",
+                })?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&frame.raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_lens[index].to_le_bytes());
+    }
+    for gop_index in 0..gop_count as usize {
+        let start = gop_index * gop_size_usize;
+        let count = (programs.len() - start).min(gop_size_usize);
+        let key = &encoded_frames[start];
+        out.extend_from_slice(
+            &u64::try_from(start)
+                .map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "gop start_frame",
+                })?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u32::try_from(count)
+                .map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "gop frame_count",
+                })?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u64::try_from(offsets[start])
+                .map_err(|_| IrError::SequenceSizeOverflow {
+                    context: "gop key_offset",
+                })?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&key.raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_lens[start].to_le_bytes());
+    }
+    for frame in &encoded_frames {
+        out.extend_from_slice(&frame.stored);
     }
     match audio_wav {
         Some(audio) if !audio.is_empty() => {
@@ -343,8 +563,95 @@ pub fn encode_rseq_v2(
     Ok(out)
 }
 
-/// Decodes `.rseq` v2 bytes into a [`SequenceContainerV2`].
-pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
+fn encode_delta_v2(program: &ProgramV2, base: &ProgramV2) -> Result<Vec<u8>, IrError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&program.header.frame_index.to_le_bytes());
+    let op_count = u32::try_from(program.ops.len()).map_err(|_| IrError::TooManyOps {
+        count: program.ops.len(),
+    })?;
+    out.extend_from_slice(&op_count.to_le_bytes());
+    for (index, op) in program.ops.iter().enumerate() {
+        if base.ops.get(index) == Some(op) {
+            out.push(0);
+            continue;
+        }
+        out.push(1);
+        let op_bytes = encode_op_v2(op)?;
+        let len = u32::try_from(op_bytes.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "delta op_len",
+        })?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&op_bytes);
+    }
+    Ok(out)
+}
+
+fn decode_delta_v2(
+    raw: &[u8],
+    base: &ProgramV2,
+    width: u32,
+    height: u32,
+    rate: Rational,
+) -> Result<ProgramV2, IrError> {
+    let mut cursor = SeqCursor::new(raw);
+    let frame_index = cursor.read_u64("delta frame_index")?;
+    let op_count = cursor.read_u32("delta op_count")? as usize;
+    let mut ops = Vec::with_capacity(op_count);
+    for op_index in 0..op_count {
+        let tag = cursor.read_u8("delta op tag")?;
+        match tag {
+            0 => {
+                let op = base.ops.get(op_index).cloned().ok_or_else(|| {
+                    IrError::SequenceFormat {
+                        message: format!(
+                            "delta op {op_index} copies missing keyframe op (keyframe has {} ops)",
+                            base.ops.len()
+                        ),
+                    }
+                })?;
+                ops.push(op);
+            }
+            1 => {
+                let len = cursor.read_u32("delta op_len")? as usize;
+                let bytes = cursor.read_bytes(len, "delta op payload")?;
+                ops.push(decode_op_v2(bytes)?);
+            }
+            other => {
+                return Err(IrError::SequenceFormat {
+                    message: format!("delta op {op_index} has unknown record tag {other}"),
+                });
+            }
+        }
+    }
+    if cursor.remaining() != 0 {
+        return Err(IrError::SequenceFormat {
+            message: format!("delta payload has {} trailing byte(s)", cursor.remaining()),
+        });
+    }
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width,
+            height,
+            frame_index,
+            rate,
+        },
+        ops,
+    };
+    program.validate()?;
+    Ok(program)
+}
+
+struct PrefixInfo {
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    frame_count: u64,
+    gop_size: u32,
+    gop_count: u32,
+}
+
+fn decode_prefix(bytes: &[u8]) -> Result<(PrefixInfo, ResourcePoolV2, usize), IrError> {
     let mut cursor = SeqCursor::new(bytes);
     let magic = cursor.read_array::<4>("magic")?;
     if magic != RSEQ_V2_MAGIC {
@@ -376,6 +683,26 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
         message: error.to_string(),
     })?;
     let frame_count = cursor.read_u64("frame_count")?;
+    let gop_size = cursor.read_u32("gop_size")?;
+    let gop_count = cursor.read_u32("gop_count")?;
+    if gop_size == 0 {
+        return Err(IrError::SequenceFormat {
+            message: "gop_size must be > 0".to_string(),
+        });
+    }
+    let expected_gop_count = frame_count
+        .checked_add(u64::from(gop_size) - 1)
+        .ok_or_else(|| IrError::SequenceFormat {
+            message: "gop_count overflow".to_string(),
+        })?
+        / u64::from(gop_size);
+    if u64::from(gop_count) != expected_gop_count {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "gop_count {gop_count} does not match expected {expected_gop_count} for {frame_count} frames at gop_size {gop_size}"
+            ),
+        });
+    }
     let texture_count = cursor.read_u32("texture_count")?;
     let mut textures = Vec::with_capacity(texture_count as usize);
     for slot in 0..texture_count {
@@ -415,6 +742,108 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
             format,
             color_space,
             pixels,
+        )?);
+    }
+    let environment_count = cursor.read_u32("environment_count")?;
+    let mut environments = Vec::with_capacity(environment_count as usize);
+    for slot in 0..environment_count {
+        let id = cursor.read_u32("environment id")?;
+        let env_w = cursor.read_u32("environment width")?;
+        let env_h = cursor.read_u32("environment height")?;
+        let source_len = cursor.read_u64("environment source_len")? as usize;
+        let irradiance_len = cursor.read_u64("environment irradiance_len")? as usize;
+        let prefilter_len = cursor.read_u64("environment prefilter_len")? as usize;
+        let brdf_len = cursor.read_u64("environment brdf_len")? as usize;
+        let raw_len = cursor.read_u64("environment raw_len")? as usize;
+        let stored_len = cursor.read_u64("environment stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "environment slot {slot}: stored_len {stored_len} outside 1..={raw_len}"
+                ),
+            });
+        }
+        let expected_source = usize::try_from(env_w)
+            .ok()
+            .and_then(|w| usize::try_from(env_h).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: format!("environment slot {slot}: dimension overflow"),
+            })?;
+        let expected_irradiance = crate::v2::ENV_CUBE_FACES
+            * (crate::v2::ENV_IRRADIANCE_SIZE as usize)
+            * (crate::v2::ENV_IRRADIANCE_SIZE as usize);
+        let expected_prefilter = crate::v2::ENV_PREFILTER_LEVELS as usize
+            * crate::v2::ENV_CUBE_FACES
+            * (crate::v2::ENV_PREFILTER_SIZE as usize)
+            * (crate::v2::ENV_PREFILTER_SIZE as usize);
+        let expected_brdf =
+            (crate::v2::ENV_BRDF_SIZE as usize) * (crate::v2::ENV_BRDF_SIZE as usize);
+        if source_len != expected_source
+            || irradiance_len != expected_irradiance
+            || prefilter_len != expected_prefilter
+            || brdf_len != expected_brdf
+        {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "environment slot {slot}: table lengths ({source_len}, {irradiance_len}, {prefilter_len}, {brdf_len}) do not match expected ({expected_source}, {expected_irradiance}, {expected_prefilter}, {expected_brdf})"
+                ),
+            });
+        }
+        let expected_raw = source_len
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(irradiance_len.checked_mul(16)?))
+            .and_then(|v| v.checked_add(prefilter_len.checked_mul(16)?))
+            .and_then(|v| v.checked_add(brdf_len.checked_mul(8)?))
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: format!("environment slot {slot}: raw byte length overflow"),
+            })?;
+        if raw_len != expected_raw {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "environment slot {slot}: raw_len {raw_len} does not match expected {expected_raw}"
+                ),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "environment payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        let mut pos = 0_usize;
+        let mut read_f32 = || -> Result<f32, IrError> {
+            if pos + 4 > raw.len() {
+                return Err(IrError::SequenceFormat {
+                    message: format!("environment slot {slot}: truncated f32 table"),
+                });
+            }
+            let value = f32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+            pos += 4;
+            Ok(value)
+        };
+        let mut source = Vec::with_capacity(source_len);
+        for _ in 0..source_len {
+            source.push([read_f32()?, read_f32()?, read_f32()?]);
+        }
+        let mut irradiance = Vec::with_capacity(irradiance_len);
+        for _ in 0..irradiance_len {
+            irradiance.push([read_f32()?, read_f32()?, read_f32()?, read_f32()?]);
+        }
+        let mut prefilter = Vec::with_capacity(prefilter_len);
+        for _ in 0..prefilter_len {
+            prefilter.push([read_f32()?, read_f32()?, read_f32()?, read_f32()?]);
+        }
+        let mut brdf_lut = Vec::with_capacity(brdf_len);
+        for _ in 0..brdf_len {
+            brdf_lut.push([read_f32()?, read_f32()?]);
+        }
+        if pos != raw.len() {
+            return Err(IrError::SequenceFormat {
+                message: format!("environment slot {slot}: trailing raw bytes"),
+            });
+        }
+        environments.push(EnvironmentV2::from_parts(
+            id, env_w, env_h, source, irradiance, prefilter, brdf_lut,
         )?);
     }
     let lut_count = cursor.read_u32("lut3d_count")?;
@@ -553,6 +982,7 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
     }
     let pool = ResourcePoolV2 {
         textures,
+        environments,
         meshes,
         luts,
         curves,
@@ -560,48 +990,412 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
         ..ResourcePoolV2::default()
     };
     pool.validate()?;
-    let mut frames = Vec::with_capacity(frame_count as usize);
-    for frame_index in 0..frame_count {
-        let raw_len = cursor.read_u64("frame raw_len")? as usize;
-        let stored_len = cursor.read_u64("frame stored_len")? as usize;
-        if stored_len == 0 || stored_len > raw_len {
+    Ok((
+        PrefixInfo {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            frame_count,
+            gop_size,
+            gop_count,
+        },
+        pool,
+        cursor.position(),
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct FrameEntry {
+    kind: u8,
+    offset: usize,
+    raw_len: usize,
+    stored_len: usize,
+}
+
+fn read_frame_entry(cursor: &mut SeqCursor<'_>, bytes_len: usize) -> Result<FrameEntry, IrError> {
+    let kind = cursor.read_u8("frame kind")?;
+    if kind > 1 {
+        return Err(IrError::SequenceFormat {
+            message: format!("unknown frame payload kind {kind}; expected 0 (key) or 1 (delta)"),
+        });
+    }
+    let offset = cursor.read_u64("frame data_offset")? as usize;
+    let raw_len = cursor.read_u64("frame raw_len")? as usize;
+    let stored_len = cursor.read_u64("frame stored_len")? as usize;
+    if stored_len == 0 || stored_len > raw_len {
+        return Err(IrError::SequenceFormat {
+            message: format!("frame stored_len {stored_len} outside 1..={raw_len}"),
+        });
+    }
+    if offset
+        .checked_add(stored_len)
+        .is_none_or(|end| end > bytes_len)
+    {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "frame payload range {offset}..{} exceeds input length {bytes_len}",
+                offset.saturating_add(stored_len)
+            ),
+        });
+    }
+    Ok(FrameEntry {
+        kind,
+        offset,
+        raw_len,
+        stored_len,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct GopEntry {
+    start_frame: u64,
+    frame_count: u32,
+    key_offset: usize,
+    key_raw_len: usize,
+    key_stored_len: usize,
+}
+
+fn read_gop_entry(cursor: &mut SeqCursor<'_>, bytes_len: usize) -> Result<GopEntry, IrError> {
+    let start_frame = cursor.read_u64("gop start_frame")?;
+    let frame_count = cursor.read_u32("gop frame_count")?;
+    let key_offset = cursor.read_u64("gop key_offset")? as usize;
+    let key_raw_len = cursor.read_u64("gop key_raw_len")? as usize;
+    let key_stored_len = cursor.read_u64("gop key_stored_len")? as usize;
+    if key_stored_len == 0 || key_stored_len > key_raw_len {
+        return Err(IrError::SequenceFormat {
+            message: format!("gop key stored_len {key_stored_len} outside 1..={key_raw_len}"),
+        });
+    }
+    if key_offset
+        .checked_add(key_stored_len)
+        .is_none_or(|end| end > bytes_len)
+    {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "gop key payload range {key_offset}..{} exceeds input length {bytes_len}",
+                key_offset.saturating_add(key_stored_len)
+            ),
+        });
+    }
+    Ok(GopEntry {
+        start_frame,
+        frame_count,
+        key_offset,
+        key_raw_len,
+        key_stored_len,
+    })
+}
+
+fn decode_stored_payload(
+    bytes: &[u8],
+    offset: usize,
+    raw_len: usize,
+    stored_len: usize,
+    index: u32,
+) -> Result<Vec<u8>, IrError> {
+    let end = offset
+        .checked_add(stored_len)
+        .ok_or_else(|| IrError::SequenceFormat {
+            message: "frame payload offset overflow".to_string(),
+        })?;
+    if end > bytes.len() {
+        return Err(IrError::SequenceFormat {
+            message: format!("frame payload range {offset}..{end} exceeds input"),
+        });
+    }
+    let stored = &bytes[offset..end];
+    if stored_len == raw_len {
+        Ok(stored.to_vec())
+    } else {
+        decompress_bytes(stored, raw_len, index)
+    }
+}
+
+/// Decodes `.rseq` v2 bytes into a [`SequenceContainerV2`].
+pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
+    let (info, pool, table_start) = decode_prefix(bytes)?;
+    let frame_count = usize::try_from(info.frame_count).map_err(|_| IrError::SequenceFormat {
+        message: "frame_count does not fit usize".to_string(),
+    })?;
+    let gop_count = info.gop_count as usize;
+    let frame_table_len =
+        frame_count
+            .checked_mul(FRAME_ENTRY_LEN)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "frame table length overflow".to_string(),
+            })?;
+    let gop_table_len =
+        gop_count
+            .checked_mul(GOP_ENTRY_LEN)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "gop table length overflow".to_string(),
+            })?;
+    let data_start = table_start
+        .checked_add(frame_table_len)
+        .and_then(|v| v.checked_add(gop_table_len))
+        .ok_or_else(|| IrError::SequenceFormat {
+            message: "table offset overflow".to_string(),
+        })?;
+    if data_start > bytes.len() {
+        return Err(IrError::SequenceFormat {
+            message: "frame/GOP tables extend past end of input".to_string(),
+        });
+    }
+    let mut cursor = SeqCursor::at(bytes, table_start);
+    let mut entries = Vec::with_capacity(frame_count);
+    for index in 0..frame_count {
+        let entry = read_frame_entry(&mut cursor, bytes.len()).map_err(|error| match error {
+            IrError::SequenceFormat { message } => IrError::SequenceFormat {
+                message: format!("frame {index}: {message}"),
+            },
+            other => other,
+        })?;
+        entries.push(entry);
+    }
+    let mut gops = Vec::with_capacity(gop_count);
+    for gop_index in 0..gop_count {
+        let gop = read_gop_entry(&mut cursor, bytes.len()).map_err(|error| match error {
+            IrError::SequenceFormat { message } => IrError::SequenceFormat {
+                message: format!("gop {gop_index}: {message}"),
+            },
+            other => other,
+        })?;
+        gops.push(gop);
+    }
+    if cursor.position() != data_start {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "tables ended at {} but expected data start {data_start}",
+                cursor.position()
+            ),
+        });
+    }
+    let mut expected_offset = data_start;
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.offset != expected_offset {
             return Err(IrError::SequenceFormat {
                 message: format!(
-                    "frame {frame_index}: stored_len {stored_len} outside 1..={raw_len}"
+                    "frame {index}: data offset {} does not match contiguous expected {expected_offset}",
+                    entry.offset
                 ),
             });
         }
-        let stored = cursor.read_bytes(stored_len, "frame payload")?;
-        let raw = if stored_len == raw_len {
-            stored.to_vec()
-        } else {
-            decompress_bytes(stored, raw_len, frame_index as u32)?
+        expected_offset = expected_offset
+            .checked_add(entry.stored_len)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "frame data offset overflow".to_string(),
+            })?;
+    }
+    if expected_offset > bytes.len() {
+        return Err(IrError::SequenceFormat {
+            message: "frame payloads extend past end of input".to_string(),
+        });
+    }
+    for (gop_index, gop) in gops.iter().enumerate() {
+        let expected_start = (gop_index as u64) * u64::from(info.gop_size);
+        let remaining = info.frame_count.saturating_sub(expected_start);
+        let expected_count = remaining.min(u64::from(info.gop_size)) as u32;
+        if gop.start_frame != expected_start || gop.frame_count != expected_count {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "gop {gop_index}: start/count {}/{} does not match expected {expected_start}/{expected_count}",
+                    gop.start_frame, gop.frame_count
+                ),
+            });
+        }
+        let key_entry =
+            entries
+                .get(expected_start as usize)
+                .ok_or_else(|| IrError::SequenceFormat {
+                    message: format!("gop {gop_index}: key frame index out of range"),
+                })?;
+        if gop.key_offset != key_entry.offset
+            || gop.key_raw_len != key_entry.raw_len
+            || gop.key_stored_len != key_entry.stored_len
+            || key_entry.kind != 0
+        {
+            return Err(IrError::SequenceFormat {
+                message: format!("gop {gop_index}: keyframe table entry mismatch"),
+            });
+        }
+    }
+    let rate = Rational {
+        num: info.fps_num,
+        den: info.fps_den,
+    };
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut current_key: Option<ProgramV2> = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let raw = decode_stored_payload(
+            bytes,
+            entry.offset,
+            entry.raw_len,
+            entry.stored_len,
+            index as u32,
+        )?;
+        let program = match entry.kind {
+            0 => {
+                let program = decode_rbc_v2(&raw)?;
+                current_key = Some(program.clone());
+                program
+            }
+            1 => {
+                let base = current_key
+                    .as_ref()
+                    .ok_or_else(|| IrError::SequenceFormat {
+                        message: format!("frame {index}: delta frame without preceding keyframe"),
+                    })?;
+                decode_delta_v2(&raw, base, info.width, info.height, rate)?
+            }
+            _ => unreachable!(),
         };
-        let program = decode_rbc_v2(&raw)?;
         program.validate_references(&pool)?;
         frames.push(program);
     }
-    let audio_len = cursor.read_u64("audio_len")? as usize;
+    let mut audio_cursor = SeqCursor::at(bytes, expected_offset);
+    let audio_len = audio_cursor.read_u64("audio_len")? as usize;
     let audio_wav = if audio_len == 0 {
         None
     } else {
-        Some(cursor.read_bytes(audio_len, "audio payload")?.to_vec())
+        Some(
+            audio_cursor
+                .read_bytes(audio_len, "audio payload")?
+                .to_vec(),
+        )
     };
-    if cursor.remaining() != 0 {
+    if audio_cursor.remaining() != 0 {
         return Err(IrError::TrailingBytes {
-            offset: cursor.position(),
-            count: cursor.remaining(),
+            offset: audio_cursor.position(),
+            count: audio_cursor.remaining(),
         });
     }
     Ok(SequenceContainerV2 {
-        width,
-        height,
-        fps_num,
-        fps_den,
+        width: info.width,
+        height: info.height,
+        fps_num: info.fps_num,
+        fps_den: info.fps_den,
         pool,
         frames,
         audio_wav,
     })
+}
+
+/// Decodes one frame from `.rseq` v2 bytes in O(1) table lookups plus decoding
+/// only its GOP keyframe (and delta when the frame is not a keyframe).
+pub fn decode_rseq_v2_frame(bytes: &[u8], frame_index: u64) -> Result<ProgramV2, IrError> {
+    let (info, pool, table_start) = decode_prefix(bytes)?;
+    if frame_index >= info.frame_count {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "frame index {frame_index} out of range for sequence with {} frames",
+                info.frame_count
+            ),
+        });
+    }
+    let frame_count = usize::try_from(info.frame_count).map_err(|_| IrError::SequenceFormat {
+        message: "frame_count does not fit usize".to_string(),
+    })?;
+    let gop_count = info.gop_count as usize;
+    let frame_table_len =
+        frame_count
+            .checked_mul(FRAME_ENTRY_LEN)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "frame table length overflow".to_string(),
+            })?;
+    let gop_table_offset =
+        table_start
+            .checked_add(frame_table_len)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "gop table offset overflow".to_string(),
+            })?;
+    let gop_table_len =
+        gop_count
+            .checked_mul(GOP_ENTRY_LEN)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "gop table length overflow".to_string(),
+            })?;
+    let data_start =
+        gop_table_offset
+            .checked_add(gop_table_len)
+            .ok_or_else(|| IrError::SequenceFormat {
+                message: "data offset overflow".to_string(),
+            })?;
+    if data_start > bytes.len() {
+        return Err(IrError::SequenceFormat {
+            message: "tables extend past end of input".to_string(),
+        });
+    }
+    let frame_entry_offset = table_start
+        .checked_add((frame_index as usize) * FRAME_ENTRY_LEN)
+        .ok_or_else(|| IrError::SequenceFormat {
+            message: "frame entry offset overflow".to_string(),
+        })?;
+    let mut frame_cursor = SeqCursor::at(bytes, frame_entry_offset);
+    let entry = read_frame_entry(&mut frame_cursor, bytes.len())?;
+    if entry.offset < data_start {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "frame {frame_index}: data offset {} is inside tables (data starts at {data_start})",
+                entry.offset
+            ),
+        });
+    }
+    let gop_index = (frame_index / u64::from(info.gop_size)) as usize;
+    if gop_index >= gop_count {
+        return Err(IrError::SequenceFormat {
+            message: format!("gop index {gop_index} out of range for frame {frame_index}"),
+        });
+    }
+    let gop_entry_offset = gop_table_offset
+        .checked_add(gop_index * GOP_ENTRY_LEN)
+        .ok_or_else(|| IrError::SequenceFormat {
+            message: "gop entry offset overflow".to_string(),
+        })?;
+    let mut gop_cursor = SeqCursor::at(bytes, gop_entry_offset);
+    let gop = read_gop_entry(&mut gop_cursor, bytes.len())?;
+    if gop.start_frame != (gop_index as u64) * u64::from(info.gop_size)
+        || frame_index >= gop.start_frame + u64::from(gop.frame_count)
+    {
+        return Err(IrError::SequenceFormat {
+            message: format!(
+                "gop {gop_index}: frame {frame_index} is outside declared gop range {}..{}",
+                gop.start_frame,
+                gop.start_frame + u64::from(gop.frame_count)
+            ),
+        });
+    }
+    let rate = Rational {
+        num: info.fps_num,
+        den: info.fps_den,
+    };
+    let key_raw = decode_stored_payload(
+        bytes,
+        gop.key_offset,
+        gop.key_raw_len,
+        gop.key_stored_len,
+        gop_index as u32,
+    )?;
+    let key_program = decode_rbc_v2(&key_raw)?;
+    key_program.validate_references(&pool)?;
+    if frame_index == gop.start_frame {
+        return Ok(key_program);
+    }
+    if entry.kind != 1 {
+        return Err(IrError::SequenceFormat {
+            message: format!("frame {frame_index}: non-keyframe frame must be delta encoded"),
+        });
+    }
+    let raw = decode_stored_payload(
+        bytes,
+        entry.offset,
+        entry.raw_len,
+        entry.stored_len,
+        frame_index as u32,
+    )?;
+    let program = decode_delta_v2(&raw, &key_program, info.width, info.height, rate)?;
+    program.validate_references(&pool)?;
+    Ok(program)
 }
 
 fn compress_many_parallel(inputs: &[&[u8]]) -> Result<Vec<Vec<u8>>, IrError> {
@@ -748,6 +1542,15 @@ fn decode_mesh_bytes(id: u32, raw: &[u8]) -> Result<MeshV2, IrError> {
         let v = read_f64(&mut pos, "mesh texcoord")?;
         texcoords.push([u, v]);
     }
+    let tangent_count = read_u32(&mut pos, "mesh tangent_count")? as usize;
+    let mut tangents = Vec::with_capacity(tangent_count);
+    for _ in 0..tangent_count {
+        let x = read_f64(&mut pos, "mesh tangent")?;
+        let y = read_f64(&mut pos, "mesh tangent")?;
+        let z = read_f64(&mut pos, "mesh tangent")?;
+        let w = read_f64(&mut pos, "mesh tangent")?;
+        tangents.push([x, y, z, w]);
+    }
     if pos != raw.len() {
         return Err(IrError::SequenceFormat {
             message: format!(
@@ -756,7 +1559,7 @@ fn decode_mesh_bytes(id: u32, raw: &[u8]) -> Result<MeshV2, IrError> {
             ),
         });
     }
-    MeshV2::new(id, vertices, indices, normals, texcoords)
+    MeshV2::with_tangents(id, vertices, indices, normals, texcoords, tangents)
 }
 
 struct SeqCursor<'a> {
@@ -767,6 +1570,10 @@ struct SeqCursor<'a> {
 impl<'a> SeqCursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    fn at(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
     }
 
     fn position(&self) -> usize {
@@ -943,6 +1750,7 @@ mod tests {
                         intensity: 1.0,
                     },
                     shadow_map_size: 64,
+                    environment: None,
                 }),
                 OpV2::DrawMesh3D(crate::v2::DrawMesh3DV2 {
                     mesh: 0,
@@ -957,6 +1765,10 @@ mod tests {
                         metallic: 0.0,
                         roughness: 0.5,
                         emissive: [0.0, 0.0, 0.0],
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        normal_map: None,
+                        normal_scale: 1.0,
                     },
                     opacity: 255,
                     depth_test: true,
@@ -1052,6 +1864,7 @@ fn fs_main(
                         intensity: 1.0,
                     },
                     shadow_map_size: 64,
+                    environment: None,
                 }),
                 OpV2::DrawCustom3D(crate::v2::DrawCustom3DV2 {
                     shader: 1,
@@ -1075,6 +1888,144 @@ fn fs_main(
         let decoded = decode_rseq_v2(&bytes)?;
         assert_eq!(decoded.pool, pool);
         assert_eq!(decoded.frames, vec![program]);
+        Ok(())
+    }
+
+    #[test]
+    fn rseq_v2_round_trips_environment_and_mesh_tangents() -> Result<(), IrError> {
+        let source: Vec<[f32; 3]> = (0..4 * 2)
+            .map(|i| {
+                let x = (i % 4) as f32 / 3.0;
+                let y = (i / 4) as f32;
+                [0.2 + x, 0.3 + y * 0.1, 0.5]
+            })
+            .collect();
+        let environment = crate::v2::EnvironmentV2::new(0, 4, 2, source)?;
+        let mesh = MeshV2::with_tangents(
+            0,
+            vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+            vec![[1.0, 0.0, 0.0, 1.0]; 3],
+        )?;
+        let pool = ResourcePoolV2 {
+            environments: vec![environment],
+            meshes: vec![mesh],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 8,
+                height: 8,
+                frame_index: 0,
+                rate: Rational { num: 24, den: 1 },
+            },
+            ops: vec![
+                OpV2::SetCamera(crate::v2::CameraV2 {
+                    pos: [0.0, 0.0, 5.0],
+                    target: [0.0, 0.0, 0.0],
+                    up: [0.0, 1.0, 0.0],
+                    fov_deg: 45.0,
+                    near: 0.1,
+                    far: 100.0,
+                }),
+                OpV2::SetLighting(crate::v2::LightingV2 {
+                    directional: None,
+                    ambient: crate::v2::AmbientLightV2 {
+                        color: [0.0; 3],
+                        intensity: 0.0,
+                    },
+                    environment: Some(crate::v2::EnvironmentRefV2 {
+                        map: 0,
+                        intensity: 1.25,
+                    }),
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawMesh3D(crate::v2::DrawMesh3DV2 {
+                    mesh: 0,
+                    transform: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    material: crate::v2::PbrMaterialV2 {
+                        base_color: [0.8, 0.7, 0.6],
+                        metallic: 0.5,
+                        roughness: 0.4,
+                        emissive: [0.0; 3],
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        normal_map: None,
+                        normal_scale: 1.0,
+                    },
+                    opacity: 255,
+                    depth_test: true,
+                }),
+            ],
+        };
+        let bytes = encode_rseq_v2(std::slice::from_ref(&program), &pool, None)?;
+        let decoded = decode_rseq_v2(&bytes)?;
+        assert_eq!(decoded.pool, pool);
+        assert_eq!(decoded.frames, vec![program]);
+        Ok(())
+    }
+
+    #[test]
+    fn rseq_v2_gop_delta_parity_o1_seek_and_byte_savings() -> Result<(), IrError> {
+        let mut programs = Vec::new();
+        for frame_index in 0..12_u64 {
+            programs.push(ProgramV2 {
+                header: FrameHeader {
+                    width: 16,
+                    height: 16,
+                    frame_index,
+                    rate: Rational { num: 24, den: 1 },
+                },
+                ops: vec![
+                    OpV2::Clear {
+                        rgb: [frame_index as u8, 40, 80],
+                    },
+                    OpV2::SetCamera(crate::v2::CameraV2 {
+                        pos: [frame_index as f64 * 0.1, 0.0, 5.0],
+                        target: [0.0, 0.0, 0.0],
+                        up: [0.0, 1.0, 0.0],
+                        fov_deg: 45.0,
+                        near: 0.1,
+                        far: 100.0,
+                    }),
+                ],
+            });
+        }
+        let pool = ResourcePoolV2::default();
+        let delta_bytes = encode_rseq_v2_with_gop_size(&programs, &pool, None, 4)?;
+        let plain_bytes = encode_rseq_v2_with_gop_size(&programs, &pool, None, 1)?;
+        let decoded = decode_rseq_v2(&delta_bytes)?;
+        assert_eq!(decoded.frames, programs, "GOP delta decode parity");
+        for (index, expected) in programs.iter().enumerate() {
+            let seeked = decode_rseq_v2_frame(&delta_bytes, index as u64)?;
+            assert_eq!(&seeked, expected, "O(1) seek parity at frame {index}");
+            assert_eq!(
+                encode_rbc_v2(&seeked)?,
+                encode_rbc_v2(expected)?,
+                "canonical .rbc parity at frame {index}"
+            );
+        }
+        println!(
+            "gop delta size={} plain size={} savings={:.1}%",
+            delta_bytes.len(),
+            plain_bytes.len(),
+            (1.0 - delta_bytes.len() as f64 / plain_bytes.len() as f64) * 100.0
+        );
+        assert!(
+            delta_bytes.len() < plain_bytes.len(),
+            "GOP delta must be smaller than non-delta encoding: {} vs {}",
+            delta_bytes.len(),
+            plain_bytes.len()
+        );
+        assert!(decode_rseq_v2_frame(&delta_bytes, 12).is_err());
+        assert!(encode_rseq_v2_with_gop_size(&programs, &pool, None, 0).is_err());
         Ok(())
     }
 }

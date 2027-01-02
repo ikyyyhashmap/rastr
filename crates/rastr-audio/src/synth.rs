@@ -279,6 +279,11 @@ impl AudioClip {
                 }
             }
         }
+        for (fx_index, effect) in self.fx.iter().enumerate() {
+            effect
+                .validate()
+                .map_err(|message| err(format!("fx[{fx_index}]: {message}")))?;
+        }
         Ok(())
     }
 
@@ -373,10 +378,17 @@ fn parse_clip(value: &serde_yaml_ng::Value) -> Result<AudioClipSpec, String> {
             .ok_or_else(|| "audio clip keys must be strings".to_string())?;
         if !matches!(
             name,
-            "range" | "source" | "gain" | "pan" | "fade_in_frames" | "fade_out_frames" | "fx"
+            "range"
+                | "source"
+                | "gain"
+                | "pan"
+                | "fade_in_frames"
+                | "fade_out_frames"
+                | "fx"
+                | "effects"
         ) {
             return Err(format!(
-                "unknown audio clip field `{name}`; expected range, source, gain, pan, fade_in_frames, fade_out_frames, fx"
+                "unknown audio clip field `{name}`; expected range, source, gain, pan, fade_in_frames, fade_out_frames, fx/effects"
             ));
         }
     }
@@ -409,12 +421,19 @@ fn parse_clip(value: &serde_yaml_ng::Value) -> Result<AudioClipSpec, String> {
             .ok_or_else(|| "audio clip `fade_out_frames` must be a u64".to_string())?,
         None => 0,
     };
-    let fx = match get(map, "fx") {
+    let fx_value = match (get(map, "fx"), get(map, "effects")) {
+        (Some(_), Some(_)) => {
+            return Err("audio clip cannot specify both `fx` and `effects`".to_string());
+        }
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    let fx = match fx_value {
         None => Vec::new(),
         Some(value) => {
             let items = value
                 .as_sequence()
-                .ok_or_else(|| "audio clip `fx` must be a sequence".to_string())?;
+                .ok_or_else(|| "audio clip `fx`/`effects` must be a sequence".to_string())?;
             let mut chain = Vec::with_capacity(items.len());
             for item in items {
                 let effect: crate::fx::AudioFx = serde_yaml_ng::from_value(item.clone())
@@ -611,6 +630,15 @@ mod tests {
         assert!(serde_yaml_ng::from_str::<Vec<AudioClipSpec>>(&format!("- {bad_field}")).is_err());
         let bad_type = "range: [0, 1]\nsource: {type: square, freq_hz: 1}\n";
         assert!(serde_yaml_ng::from_str::<Vec<AudioClipSpec>>(&format!("- {bad_type}")).is_err());
+        let with_effects = "range: [0, 4]\nsource: {type: sine, freq_hz: 440}\neffects:\n  - type: eq\n    freq_hz: 1000\n    gain_db: 3\n  - type: limiter\n    threshold_db: -1\n";
+        let indented = with_effects.replace('\n', "\n  ");
+        let clips: Vec<AudioClipSpec> = serde_yaml_ng::from_str(&format!("- {indented}"))?;
+        assert_eq!(clips[0].fx.len(), 2);
+        let both = "range: [0, 4]\nsource: {type: sine, freq_hz: 440}\nfx: []\neffects: []\n";
+        let both_indented = both.replace('\n', "\n  ");
+        assert!(
+            serde_yaml_ng::from_str::<Vec<AudioClipSpec>>(&format!("- {both_indented}")).is_err()
+        );
         Ok(())
     }
 }

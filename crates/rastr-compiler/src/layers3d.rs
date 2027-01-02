@@ -62,8 +62,13 @@ pub struct Mesh3d {
     pub opacity: f64,
 }
 
-fn sample_anim_scalar(anim: &AnimScalar, time: f64, range: [u64; 2]) -> f64 {
-    sample_scalar(anim, time, range)
+fn sample_anim_scalar(
+    anim: &AnimScalar,
+    time: f64,
+    range: [u64; 2],
+    fps: rastr_ir::Rational,
+) -> Result<f64, CompileError> {
+    sample_scalar(anim, time, range, fps)
 }
 
 /// Resolves world `Mat4` transforms for every expanded element, including full
@@ -138,9 +143,9 @@ fn resolve_element_matrix(
     let world = if matches!(meta.shape, crate::composite::ShapeSpec::Model3d { .. }) {
         let t3 = &meta.transform3d;
         let pos = sample_vec3(&t3.pos, local_time, range);
-        let rx = sample_anim_scalar(&t3.rot_x, local_time, range);
-        let ry = sample_anim_scalar(&t3.rot_y, local_time, range);
-        let rz = sample_anim_scalar(&t3.rot_z, local_time, range);
+        let rx = sample_anim_scalar(&t3.rot_x, local_time, range, scene.fps)?;
+        let ry = sample_anim_scalar(&t3.rot_y, local_time, range, scene.fps)?;
+        let rz = sample_anim_scalar(&t3.rot_z, local_time, range, scene.fps)?;
         let scale = sample_vec3(&t3.scale, local_time, range);
         let local = Mat4::translation(pos)
             .mul(&Mat4::rotation_z(rz))
@@ -153,15 +158,15 @@ fn resolve_element_matrix(
         }
     } else {
         let local = &state.element.local;
-        let z = sample_anim_scalar(&meta.z, local_time, range);
-        let rx = sample_anim_scalar(&meta.rotate_x, local_time, range);
-        let ry = sample_anim_scalar(&meta.rotate_y, local_time, range);
-        let rz = sample_anim_scalar(&meta.rotate_z, local_time, range);
+        let z = sample_anim_scalar(&meta.z, local_time, range, scene.fps)?;
+        let rx = sample_anim_scalar(&meta.rotate_x, local_time, range, scene.fps)?;
+        let ry = sample_anim_scalar(&meta.rotate_y, local_time, range, scene.fps)?;
+        let rz = sample_anim_scalar(&meta.rotate_z, local_time, range, scene.fps)?;
         // Also fold in explicit transform3d channels when present.
         let t3_pos = sample_vec3(&meta.transform3d.pos, local_time, range);
-        let t3_rx = sample_anim_scalar(&meta.transform3d.rot_x, local_time, range);
-        let t3_ry = sample_anim_scalar(&meta.transform3d.rot_y, local_time, range);
-        let t3_rz = sample_anim_scalar(&meta.transform3d.rot_z, local_time, range);
+        let t3_rx = sample_anim_scalar(&meta.transform3d.rot_x, local_time, range, scene.fps)?;
+        let t3_ry = sample_anim_scalar(&meta.transform3d.rot_y, local_time, range, scene.fps)?;
+        let t3_rz = sample_anim_scalar(&meta.transform3d.rot_z, local_time, range, scene.fps)?;
         let t3_scale = sample_vec3(&meta.transform3d.scale, local_time, range);
         let pos = [
             local.position[0] + t3_pos[0],
@@ -268,13 +273,13 @@ fn resolve_camera(
         }
     };
     let range = [0, scene.frames];
-    crate::scene3d::validate_camera(&camera, time, range)?;
+    crate::scene3d::validate_camera(&camera, time, range, scene.fps)?;
     let pos = sample_vec3(&camera.pos, time, range);
     let target = sample_vec3(&camera.target, time, range);
     let up = sample_vec3(&camera.up, time, range);
-    let fov = sample_anim_scalar(&camera.fov_deg, time, range);
-    let near = sample_anim_scalar(&camera.near, time, range);
-    let far = sample_anim_scalar(&camera.far, time, range);
+    let fov = sample_anim_scalar(&camera.fov_deg, time, range, scene.fps)?;
+    let near = sample_anim_scalar(&camera.near, time, range, scene.fps)?;
+    let far = sample_anim_scalar(&camera.far, time, range, scene.fps)?;
     let forward = v_normalize(v_sub(target, pos));
     let right = v_normalize(v_cross(forward, up));
     if v_dot(forward, forward) <= 1e-12 || v_dot(right, right) <= 1e-12 {

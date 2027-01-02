@@ -32,8 +32,8 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | 0x08 | `push_target` | (no additional fields)                                                                                                                                                              |
 | 0x09 | `pop_target`  | (no additional fields)                                                                                                                                                              |
 | 0x0D | `set_velocity` | `corners: [[f64; 2] LE; 4]` (per-corner screen-space velocity in pixels per frame for `TL, TR, BR, BL`; applies to the immediately following `draw_quad3d`)                       |
-| 0x0E | `set_lighting` | `has_directional: u8`, optional `dir: [f64;3] LE, color: [f64;3] LE, intensity: f64 LE, cast_shadow: u8`, `ambient_color: [f64;3] LE, ambient_intensity: f64 LE, shadow_map_size: u32 LE` |
-| 0x0F | `draw_mesh3d` | `mesh: u32 LE, transform: [f64;16] LE (row-major affine 4x4), base_color: [f64;3] LE, metallic: f64 LE, roughness: f64 LE, emissive: [f64;3] LE, opacity: u8, depth_test: u8` |
+| 0x0E | `set_lighting` | `has_directional: u8`, optional `dir: [f64;3] LE, color: [f64;3] LE, intensity: f64 LE, cast_shadow: u8`, `ambient_color: [f64;3] LE, ambient_intensity: f64 LE, shadow_map_size: u32 LE`, `has_environment: u8`, optional `environment_map: u32 LE, environment_intensity: f64 LE` |
+| 0x0F | `draw_mesh3d` | `mesh: u32 LE, transform: [f64;16] LE (row-major affine 4x4), base_color: [f64;3] LE, metallic: f64 LE, roughness: f64 LE, emissive: [f64;3] LE, opacity: u8, depth_test: u8, base_color_texture: Option<u32>, metallic_roughness_texture: Option<u32>, normal_map: Option<u32>, normal_scale: f64 LE` |
 | 0x10 | `draw_custom3d` | `shader: u32 LE, instances: u32 LE, seed: u64 LE, bounds_min: [f64;3] LE, bounds_max: [f64;3] LE, size_world: f64 LE, speed: f64 LE, params: [f64;16] LE, depth_test: u8` |
 
 ### Validation at decode time
@@ -45,8 +45,8 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 - All f64 values must be finite (reject NaN/inf); non-finite triggers `IrError::InvalidCameraV2` for camera fields or `IrError::InvalidOpV2` for quad corners.
 - For `set_camera`: `near > 0`, `far > near`. If violated, `IrError::UnknownOpcode` with context "set_camera near/far invariants".
 - For `draw_quad3d`: all four corners must be finite f64; texture_id if present must fit in u32.
-- For `set_lighting`: all directional/ambient colors and intensities must be finite and `>= 0`; a present directional `dir` must be finite with `|dir|^2 > 1e-12`; `shadow_map_size` must be within `32..=2048` (`IrError::InvalidOpV2`).
-- For `draw_mesh3d`: a preceding `set_lighting` is required; all 16 transform entries must be finite, the bottom row must be exactly `[0, 0, 0, 1]`, the upper-left 3x3 block must have `|det| > 1e-12`; `base_color` channels and `metallic` must be within `[0, 1]`; `roughness` must be within `[0.02, 1]`; `emissive` channels must be finite and `>= 0`. The referenced mesh slot must exist in `ResourcePoolV2.meshes`.
+- For `set_lighting`: all directional/ambient colors and intensities must be finite and `>= 0`; a present directional `dir` must be finite with `|dir|^2 > 1e-12`; `shadow_map_size` must be within `32..=2048`; optional environment intensity must be finite `>= 0` and the referenced environment slot must exist (`IrError::InvalidOpV2`).
+- For `draw_mesh3d`: a preceding `set_lighting` is required; all 16 transform entries must be finite, the bottom row must be exactly `[0, 0, 0, 1]`, the upper-left 3x3 block must have `|det| > 1e-12`; `base_color` channels and `metallic` must be within `[0, 1]`; `roughness` must be within `[0.02, 1]`; `emissive` channels must be finite and `>= 0`; `normal_scale` must be finite `>= 0`. The referenced mesh slot must exist in `ResourcePoolV2.meshes`; any texture slots must exist in `ResourcePoolV2.textures`; a `normal_map` requires the mesh to carry both per-vertex normals and texcoords (loud validation error otherwise).
 - For `draw_custom3d`: a preceding `set_lighting` is required; `instances` must be within `1..=4096`; `bounds_min[axis] < bounds_max[axis]` on all axes; `size_world` finite `> 0`; `speed` finite `>= 0`; all 16 `params` finite; the referenced shader slot must exist in `ResourcePoolV2.shaders` and have `stage == scene_3d`.
 - For post op `custom_shader` (tag 17: `shader_id: u32 LE, params: [f64;16] LE`): all 16 params finite and the referenced shader slot must exist with `stage == camera`. It requires an active `begin_shutter` accumulation and a prior `set_camera`; CPU-only execution fails loudly with `BackendError::UnsupportedV2Op`.
 - Validate that no single operation writes beyond the framebuffer bounds implied by `width`/`height` (for clear/fill_span/blit_rect/blit_pixels). For `draw_quad3d`, corner projection must produce screen coordinates within `[0, width]` × `[0, height]`; overflow triggers `IrError::UnknownOpcode` with context "draw_quad3d projects out of bounds".
@@ -95,10 +95,32 @@ Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. 
 | `id`             | `u32`           | Pool slot index.                                                              |
 
 `.rseq` v2 containers serialize `ResourcePoolV2.meshes` and `ResourcePoolV2.shaders`
-(format version 5) as Zstd-compressed little-endian `u32`/`f64` streams
+(format version 6) as Zstd-compressed little-endian `u32`/`f64` streams
 (`vertex_count`, vertices, `index_count`, indices, `normal_count`, normals,
-`texcoord_count`, texcoords; then `shader_count`, per shader `id u32`, `stage u8`,
+`texcoord_count`, texcoords, `tangent_count`, tangents; then `shader_count`, per shader `id u32`, `stage u8`,
 `raw_len u64`, `stored_len u64`, WGSL UTF-8 bytes) alongside textures, 3D LUTs, and curve LUTs.
+
+### HDR environment resources (`ResourcePoolV2.environments`)
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | `u32` | Pool slot index (must equal position). |
+| `width`, `height` | `u32` | Linear equirectangular source dimensions (> 0). |
+| `source` | `Vec<[f32;3]>` | Source equirectangular radiance (`width * height`, row-major). |
+| `irradiance` | `Vec<[f32;4]>` | Diffuse irradiance cube map atlas (`6 * 16 * 16` RGBA texels, cosine-weighted hemisphere 64 spp). |
+| `prefilter` | `Vec<[f32;4]>` | GGX prefiltered specular cube map atlas (`5 * 6 * 16 * 16` RGBA texels, roughness levels 0..=1, 64 spp). |
+| `brdf_lut` | `Vec<[f32;2]>` | Split-sum BRDF integration LUT (`16 * 16` RG samples indexed `(N·V, roughness)`). |
+| `sha256` | `[u8;32]` | SHA-256 over dimensions and all float tables. |
+
+Built by `EnvironmentV2::new` from Radiance `.hdr` source parsed by pure-safe
+`rastr_ir::parse_hdr` (header `FORMAT=32-bit_rle_rgbe`, `-Y H +X W`, flat and
+new-style RLE scanlines, strict bounds/truncation errors). Runtime CPU/GPU
+shading performs identical cube-face selection and manual bilinear sampling;
+when `lighting.environment` is `None` the analytic studio-gradient IBL remains
+the default. Mesh resources also carry optional per-vertex tangent frames
+(`tangents: Vec<[f64;4]>`, empty or same length as vertices) used for
+tangent-space normal mapping; missing tangents are computed deterministically
+from positions, texcoords, and normals.
 
 ### Audio tracks (existing WAV / sample contract)
 
@@ -299,11 +321,11 @@ The CPU golden executor and the WGSL GPU executor implement the same clean-room 
 `.rir` v0.2 canonical text:
 
 ```text
-set_lighting <0|1> <dir x> <dir y> <dir z> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size>
-draw_mesh3d <mesh_id> <16 transform f64> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off>
+set_lighting <0|1> <dir x> <dir y> <dir z> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size> <env_id|none> <env_intensity>
+draw_mesh3d <mesh_id> <16 transform f64> <base r> <base g> <base b> <metallic> <roughness> <emissive r> <emissive g> <emissive b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale>
 ```
 
-With directional presence `0`, all directional fields must be zero; with `1`, `dir`/`color`/`intensity`/`cast` are encoded explicitly. `draw_mesh3d` round-trips byte-for-byte through `disasm_v2` / `asm_v2`.
+With directional presence `0`, all directional fields must be zero; with `1`, `dir`/`color`/`intensity`/`cast` are encoded explicitly. Environment token `none` requires intensity `0.0`. `draw_mesh3d` and `set_lighting` round-trip byte-for-byte through `disasm_v2` / `asm_v2`.
 
 ### Typography
 
@@ -370,6 +392,25 @@ Display-space post operations (on the active display canvas) are:
 - `UnsharpMask { amount, radius, threshold }`
 
 The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`, `postop custom_shader <shader_id> <16 f64 params>`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass. `draw_custom3d <shader_id> <instances> <seed> <min x y z> <max x y z> <size_world> <speed> <16 params> <depth_on|depth_off>` encodes the scene_3d instanced pass.
+
+### `.rseq` v2 GOP + delta encoding (format version 6)
+
+Header after `frame_count` carries `gop_size: u32` (> 0) and `gop_count: u32`
+(`ceil(frame_count / gop_size)`), followed by pools (textures, environments,
+3D LUTs, curves, meshes with tangents, shaders), then a fixed-size frame table
+(`kind u8`, `data_offset u64`, `raw_len u64`, `stored_len u64`; 25 bytes per
+frame), a GOP table (`start_frame u64`, `frame_count u32`, `key_offset u64`,
+`key_raw_len u64`, `key_stored_len u64`; 36 bytes per GOP), then contiguous
+Zstd-compressed frame payloads and optional WAV audio.
+
+Frames at `index % gop_size == 0` are full canonical `.rbc` v2 keyframes.
+Intervening frames store a lossless op-level delta relative to their GOP
+keyframe: `frame_index: u64`, `op_count: u32`, then per op a tag `0` (copy the
+keyframe op at the same index) or `1` (full encoded op length + op bytes).
+`decode_rseq_v2` decodes all frames with canonical parity; `decode_rseq_v2_frame`
+seeks in O(1) via the GOP/frame tables and decodes only the target GOP keyframe
+and its delta. `encode_rseq_v2_with_gop_size` exposes the checkpoint interval
+(default 24; CLI `--gop-size`, `1` disables deltas).
 
 ## 4. Canonical `.rir` v0.2 Text Disassembly
 

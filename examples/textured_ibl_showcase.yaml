@@ -1,0 +1,59 @@
+# Textured glTF 2.0 PBR (baseColor + metallicRoughness + normal maps) with
+# HDR Radiance IBL (diffuse irradiance + GGX prefiltered specular + split-sum
+# BRDF LUT) and an expression-driven rotation channel.
+canvas:
+  width: 512
+  height: 512
+  fps: 24/1
+  frames: 1
+  background: "#070b14"
+camera3d:
+  pos: [0.0, 1.35, 4.8]
+  target: [0.0, -0.05, 0.0]
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 40.0
+  near: 0.1
+  far: 100.0
+  tone_map: aces_filmic
+  environment:
+    path: assets/studio_ibl.hdr
+    intensity: 1.15
+lights:
+  - type: directional
+    dir: [0.45, 1.0, 0.35]
+    color: "#fff3db"
+    intensity: 1.6
+    cast_shadow: true
+    shadow_map_size: 512
+elements:
+  - id: ground
+    range: [0, 1]
+    shape:
+      type: model3d
+      path: assets/plane.obj
+      material:
+        base_color: "#5a5f6a"
+        metallic: 0.0
+        roughness: 0.72
+    transform3d:
+      pos: [0.0, -1.05, 0.0]
+      scale: [1.3, 1.0, 1.3]
+  - id: textured_metal_sphere
+    range: [0, 1]
+    shape:
+      type: model3d
+      path: assets/pbr_gltf_sphere.gltf
+    transform3d:
+      pos: [-1.05, -0.12, 0.15]
+      scale: [0.82, 0.82, 0.82]
+  - id: textured_cube
+    range: [0, 1]
+    shape:
+      type: model3d
+      path: assets/pbr_gltf_cube.glb
+    transform3d:
+      pos: [1.1, -0.22, 0.1]
+      rot_y:
+        expr: "20 + sin(t) * 10"
+      rot_x: 8.0
+      scale: [0.68, 0.68, 0.68]

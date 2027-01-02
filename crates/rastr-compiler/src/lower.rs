@@ -975,6 +975,7 @@ fn render_base(
                         animators,
                         local_time,
                         local_range: meta.local_range,
+                        fps: meta.fps,
                     })?)
                 }
                 ShapeSpec::LinearGradient { start, end, angle } => {
@@ -990,7 +991,9 @@ fn render_base(
                     data, fill, stroke, ..
                 } => {
                     let local_time = meta.time_remap.local_time_f64(*sample_time);
-                    let trim = meta.shape.svg_trim_at(local_time, meta.local_range);
+                    let trim = meta
+                        .shape
+                        .svg_trim_at(local_time, meta.local_range, meta.fps)?;
                     Some(crate::assets::render_svg_path_trimmed(
                         &resolved.id,
                         data,
@@ -1002,12 +1005,18 @@ fn render_base(
                 }
                 ShapeSpec::Model3d { path, material } => {
                     let local_time = meta.time_remap.local_time_f64(*sample_time);
+                    let resolved_material = crate::scene3d::resolve_material3d(
+                        assets,
+                        &resolved.id,
+                        path,
+                        material.as_ref(),
+                    )?;
                     Some(render_model3d(
                         assets,
                         scene,
                         &resolved.id,
                         path,
-                        material,
+                        &resolved_material,
                         &meta.transform3d,
                         local_time,
                         meta.local_range,
@@ -1244,13 +1253,14 @@ pub(crate) fn build_local_rgba_source(
                 animators,
                 local_time,
                 local_range: meta.local_range,
+                fps: meta.fps,
             })?))
         }
         ShapeSpec::Image { path, fit } => {
             Ok(Some(render_image(assets, &resolved.id, path, *fit, dim)?))
         }
         ShapeSpec::SvgPath { data, fill, stroke, .. } => {
-            let trim = meta.shape.svg_trim_at(local_time, meta.local_range);
+            let trim = meta.shape.svg_trim_at(local_time, meta.local_range, meta.fps)?;
             Ok(Some(crate::assets::render_svg_path_trimmed(
                 &resolved.id,
                 data,
@@ -1642,12 +1652,14 @@ fn build_3d_objects(
                 })?;
         if let ShapeSpec::Model3d { path, material } = &meta.shape {
             let mesh = crate::scene3d::load_mesh(assets, &resolved.id, path)?;
+            let resolved_material =
+                crate::scene3d::resolve_material3d(assets, &resolved.id, path, material.as_ref())?;
             meshes.push(Mesh3d {
                 id: resolved.id.clone(),
                 order,
                 world,
                 mesh,
-                material: material.clone(),
+                material: resolved_material,
                 opacity: resolved.local.opacity,
             });
             continue;
@@ -1944,7 +1956,8 @@ fn render_3d_physical(
                     channel,
                     time,
                     [0, scene.frames],
-                ))
+                    scene.fps,
+                )?)
             }
             crate::camera_optics::FocusMode::AutofocusTarget => {
                 let target_id = lens.focus_target_id.as_deref().ok_or_else(|| {
@@ -2240,6 +2253,7 @@ fn anim_scalar_is_constant(anim: &AnimScalar, expected: f64) -> bool {
             .keyframes
             .iter()
             .all(|key| (key.value - expected).abs() < 1e-12),
+        AnimScalar::Expr { .. } => false,
     }
 }
 
@@ -2302,6 +2316,10 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
                     color[1],
                     color[2],
                     intensity
+                )),
+                NormalizedLight::Environment(environment) => out.push_str(&format!(
+                    "  light environment path {} intensity {:.4}\n",
+                    environment.path, environment.intensity
                 )),
             }
         }
@@ -2494,6 +2512,7 @@ mod tests {
             compositions: Default::default(),
             camera3d: None,
             lights: Vec::new(),
+            environment: None,
             fog: None,
             audio: Vec::new(),
             audio_fx: Vec::new(),
@@ -2840,6 +2859,7 @@ elements:
             compositions: Default::default(),
             camera3d: None,
             lights: Vec::new(),
+            environment: None,
             fog: None,
             audio: Vec::new(),
             audio_fx: Vec::new(),

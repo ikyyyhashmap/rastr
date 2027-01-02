@@ -1198,7 +1198,7 @@ fn fractional_continuous_queries_are_deterministic() -> Result<(), Box<dyn Error
                 if program.header.rate != output_fps {
                     return Err(format!("{scene_name}: fractional output fps mismatch").into());
                 }
-                let rects = evaluate_frame_time(&expanded, time);
+                let rects = evaluate_frame_time(&expanded, time)?;
                 for rect in rects {
                     if !rect.x.is_finite()
                         || !rect.y.is_finite()

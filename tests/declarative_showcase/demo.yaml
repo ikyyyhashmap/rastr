@@ -26,8 +26,6 @@ lights:
 elements:
   - id: cube
     range: [0, 180]
-    pos: [0, 0]
-    dim: [640, 360]
     shape:
       type: model3d
       path: assets/cube.obj

@@ -199,12 +199,13 @@ pub enum ShapeSpec {
         /// When true, depth-test against the shared `Depth32Float` Z-buffer.
         depth_test: bool,
     },
-    /// Declarative 3D `.obj` model rendered through the software 3D pipeline.
+    /// Declarative 3D `.obj` / glTF 2.0 model rendered through the 3D pipeline.
     Model3d {
-        /// Path to the `.obj` model (relative paths resolve from scene dir).
+        /// Path to the `.obj`, `.gltf`, or `.glb` model (relative to scene dir).
         path: String,
-        /// Material and shading settings.
-        material: crate::scene3d::Material3d,
+        /// Optional material override; required for `.obj`, optional for glTF
+        /// models (which use their embedded PBR material when omitted).
+        material: Option<crate::scene3d::Material3d>,
     },
     /// External video clip sampled by `ffmpeg` at the matching source frame.
     Video {
@@ -382,7 +383,7 @@ impl ShapeSpec {
                                 })?;
                             }
                         }
-                        AnimScalar::Static(_) => {}
+                        AnimScalar::Static(_) | AnimScalar::Expr { .. } => {}
                     }
                     if animator.selector_color.is_some() != animator.selector_start.is_some() {
                         return Err(err(format!(
@@ -420,7 +421,7 @@ impl ShapeSpec {
                                     })?;
                                 }
                             }
-                            AnimScalar::Static(_) => {}
+                            AnimScalar::Static(_) | AnimScalar::Expr { .. } => {}
                         }
                     }
                 }
@@ -538,11 +539,26 @@ impl ShapeSpec {
                 if path.trim().is_empty() {
                     return Err(err("model3d path must not be empty".to_string()));
                 }
-                if !material.shininess.is_finite() || material.shininess <= 0.0 {
-                    return Err(err(format!(
-                        "model3d shininess must be finite and > 0, found {}",
-                        material.shininess
-                    )));
+                if let Some(material) = material {
+                    if !material.shininess.is_finite() || material.shininess <= 0.0 {
+                        return Err(err(format!(
+                            "model3d shininess must be finite and > 0, found {}",
+                            material.shininess
+                        )));
+                    }
+                    if !material.normal_scale.is_finite() || material.normal_scale < 0.0 {
+                        return Err(err(format!(
+                            "model3d normal_scale must be finite and >= 0, found {}",
+                            material.normal_scale
+                        )));
+                    }
+                } else {
+                    let lower = path.to_ascii_lowercase();
+                    if !(lower.ends_with(".gltf") || lower.ends_with(".glb")) {
+                        return Err(err(
+                            "model3d `material` is required for non-glTF models".to_string()
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -568,31 +584,37 @@ impl ShapeSpec {
 
     /// Samples the `svg_path` trim window at `time` (identity for non-SVG
     /// shapes or when no trim channels are declared).
-    #[must_use]
-    pub(crate) fn svg_trim_at(&self, time: f64, range: [u64; 2]) -> crate::assets::SvgTrim {
-        match self {
+    pub(crate) fn svg_trim_at(
+        &self,
+        time: f64,
+        range: [u64; 2],
+        fps: rastr_ir::Rational,
+    ) -> Result<crate::assets::SvgTrim, CompileError> {
+        Ok(match self {
             Self::SvgPath {
                 trim_start,
                 trim_end,
                 trim_offset,
                 ..
             } => {
-                let sample = |channel: &Option<AnimScalar>, default: f64| -> f64 {
-                    match channel {
-                        Some(anim) => {
-                            crate::scene3d::sample_scalar(anim, time, range).clamp(0.0, 1.0)
+                let sample =
+                    |channel: &Option<AnimScalar>, default: f64| -> Result<f64, CompileError> {
+                        match channel {
+                            Some(anim) => {
+                                Ok(crate::scene3d::sample_scalar(anim, time, range, fps)?
+                                    .clamp(0.0, 1.0))
+                            }
+                            None => Ok(default),
                         }
-                        None => default,
-                    }
-                };
+                    };
                 crate::assets::SvgTrim::new(
-                    sample(trim_start, 0.0),
-                    sample(trim_end, 1.0),
-                    sample(trim_offset, 0.0),
+                    sample(trim_start, 0.0)?,
+                    sample(trim_end, 1.0)?,
+                    sample(trim_offset, 0.0)?,
                 )
             }
             _ => crate::assets::SvgTrim::IDENTITY,
-        }
+        })
     }
 
     /// Returns true when the shape can use the axis-aligned `BlitRect` fast
@@ -958,6 +980,7 @@ fn validate_trim_channel(name: &str, channel: &AnimScalar) -> Result<(), String>
             }
             Ok(())
         }
+        AnimScalar::Expr { .. } => Ok(()),
     }
 }
 
@@ -1162,10 +1185,18 @@ fn parse_model3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String
         .as_str()
         .ok_or_else(|| "model3d `path` must be a string".to_string())?
         .to_string();
-    let material_value = map
-        .get(serde_yaml_ng::Value::String("material".to_string()))
-        .ok_or_else(|| "model3d shape requires `material`".to_string())?;
-    let material = crate::scene3d::parse_material3d(material_value)?;
+    let lower = path.to_ascii_lowercase();
+    let is_gltf = lower.ends_with(".gltf") || lower.ends_with(".glb");
+    let material = match map.get(serde_yaml_ng::Value::String("material".to_string())) {
+        Some(serde_yaml_ng::Value::Null) | None => {
+            if is_gltf {
+                None
+            } else {
+                return Err("model3d shape requires `material` for non-glTF models".to_string());
+            }
+        }
+        Some(value) => Some(crate::scene3d::parse_material3d(value)?),
+    };
     Ok(ShapeSpec::Model3d { path, material })
 }
 

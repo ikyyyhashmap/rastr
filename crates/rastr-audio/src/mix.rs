@@ -55,6 +55,14 @@ pub fn validate_clips(
     format.validate()?;
     for (clip_index, clip) in clips.iter().enumerate() {
         clip.validate(clip_index)?;
+        for (fx_index, effect) in clip.fx.iter().enumerate() {
+            effect
+                .validate_format(format)
+                .map_err(|message| AudioError::InvalidClip {
+                    clip_index,
+                    message: format!("fx[{fx_index}]: {message}"),
+                })?;
+        }
         if clip.range[1] > total_frames {
             return Err(AudioError::InvalidClip {
                 clip_index,

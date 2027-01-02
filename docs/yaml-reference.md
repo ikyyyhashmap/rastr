@@ -19,8 +19,8 @@ semantics are in [../specs/compiler.md](../specs/compiler.md) and
 | `elements` | list of `ElementSpec` | yes | — | Drawables in painter's order (bottom to top). May be empty (background only). |
 | `post_effects` | list of effects | no | `[]` | Global effect stack applied to the whole frame. |
 | `compositions` | mapping `name -> {elements: [...]}` | no | `{}` | Reusable pre-compositions invoked with `use_comp`. |
-| `camera3d` | mapping | no | default camera | Declarative 3D camera (`pos`, `target`, `up`, `fov_deg`, `near`, `far`; all keyframeable). |
-| `lights` | list of light mappings | no | `[]` | `directional: {dir, cast_shadow?, shadow_map_size?}`, `point: {pos}`, `ambient` each with optional `color` (`#rrggbb`) and `intensity`. IR v0.2 PBR supports directional + ambient only. |
+| `camera3d` | mapping | no | default camera | Declarative 3D camera (`pos`, `target`, `up`, `fov_deg`, `near`, `far`; all keyframeable). Optional `environment: path` or `{path, intensity}` selects a Radiance `.hdr` environment replacing studio IBL. |
+| `lights` | list of light mappings | no | `[]` | `directional: {dir, cast_shadow?, shadow_map_size?}`, `point: {pos}`, `ambient`, and `environment: {path, intensity?}` each with optional `color` (`#rrggbb`) and `intensity`. IR v0.2 PBR supports directional, ambient, and HDR environment (`camera3d.environment` or `lights: [type: environment]`; at most one). |
 | `fog` | `{color, near, far}` | no | none | Optional linear depth fog applied to 3D model renders. |
 | `audio` | list of audio clips | no | `[]` | Deterministic audio clips compiled to `audio.wav` / embedded in `.rseq`. |
 | `fx` | list of audio effects | no | `[]` | Master audio effect chain (aliases `audio_fx`, `master_fx`). |
@@ -51,8 +51,8 @@ declaration order. Fields:
 | `time_offset` | `i64` | default `0` | Pre-comp local time offset in frames (only valid with `use_comp`). |
 | `speed` | rational string `<num>/<den>` | default `1/1` | Pre-comp time remap speed; non-zero `u32` numerator/denominator (only valid with `use_comp`). |
 | `param_overrides` | mapping | optional | Pre-comp channel overrides (only valid with `use_comp`). |
-| `pos` | `AnimVec2` | see requirements | Position channel. Required unless `track.pos`, `transform.position`, or a `particle_emitter` `simulation.pos` fallback supplies it. On a `use_comp` instance, top-level `pos` is the group origin/parent translation for the whole instance. |
-| `dim` | `AnimVec2` | see requirements | Dimension channel; all values non-negative finite. Required unless `track.dim` or a `particle_emitter` `simulation.dim` fallback supplies it. |
+| `pos` | `AnimVec2` | see requirements | Position channel. Required for 2D elements unless `track.pos`, `transform.position`, or a `particle_emitter` `simulation.pos` fallback supplies it. For `model3d` / `custom_shader_3d` shapes, omitting `pos` (with no `track.pos` / `transform.position`) defaults explicitly to `[0.0, 0.0]`. On a `use_comp` instance, top-level `pos` is the group origin/parent translation for the whole instance. |
+| `dim` | `AnimVec2` | see requirements | Dimension channel; all values non-negative finite. Required for 2D elements unless `track.dim` or a `particle_emitter` `simulation.dim` fallback supplies it. For `model3d` / `custom_shader_3d` shapes, omitting `dim` (with no `track.dim`) defaults explicitly to `[canvas.width as f64, canvas.height as f64]`. |
 | `track` | `ElementTrackSpec` | optional | Keyframe tracks for `pos`, `dim`, `anchor`, `scale`, `rotation`, `skew`, `opacity`, `z`, `rotate_x`, `rotate_y`, `rotate_z`. |
 | `transform` | mapping | optional | Nested channels: `position`, `anchor`, `scale`, `rotation`, `skew`, `opacity`. |
 | `transform3d` | mapping | optional | 3D channels for `model3d` shapes: `pos`, `rot_x`, `rot_y`, `rot_z`, `scale` and a `track` sub-block (`pos`, `rot_x`, `rot_y`, `rot_z`, `scale` keyframe tracks). |
@@ -87,6 +87,9 @@ Notes and conflicts:
   explicit `ConflictingChannel` error.
 - `time_offset`, `speed`, and `param_overrides` are rejected on non-`use_comp`
   elements.
+- 2D elements still fail loudly with `MissingPos` / `MissingDim` when `pos` or
+  `dim` is omitted; only `shape.type: model3d` and `shape.type: custom_shader_3d`
+  receive the explicit `[0.0, 0.0]` / canvas-size defaults.
 - `use_comp` instances may not set `simulation`, `mask`, `repeat`, or `track`.
   Their top-level `pos` (or `transform.position`) defines the instance group
   origin/parent translation; other top-level drawable fields are global
@@ -105,7 +108,18 @@ outer active window.
 ### `pos` and `dim`
 
 `pos` and `dim` are 2-element vectors in canvas pixels (scalars/channels below
-use numbers). Accepted forms:
+use numbers). Scalar animation channels (`AnimScalar`: `rotation`, `skew`,
+`opacity`, `z`, `rotate_x/y/z`, `transform3d.rot_x/y/z`, camera `fov_deg`,
+`near`, `far`, `focus_distance`, etc.) accept a static number, a tween, a
+`keyframes` track, or a sandboxed deterministic expression mapping
+`{ expr: "..." }` (alias `expression`). Expressions support numeric literals,
+`+ - * / %`, parentheses, variables `frame`, `fps`, `t` (`t = frame / fps`),
+and functions `sin(x)`, `cos(x)`, `clamp(x, lo, hi)`, `lerp(a, b, u)`; they have
+no loops, assignments, or I/O and fail loudly on syntax errors, unknown
+identifiers/functions, wrong arity, non-finite results, division/modulo by
+zero, or inverted clamp bounds.
+
+Accepted forms:
 
 1. **Static vector**:
 
@@ -493,8 +507,8 @@ shape:
   `1/1` (default `1/1`), `loop_clip` (default false) wraps modulo the clip
   frame count (probed once with `ffprobe`). Frames are rendered with `contain`
   fit into `dim`.
-- `model3d`: `{type: model3d, path, material: {base_color, shading?, shininess?, metallic?, roughness?, emissive?}}` — legacy v0.1 software shading uses `shading`/`shininess`; IR v0.2 renders the mesh as PBR `DrawMesh3D` using `base_color` (sRGB hex converted to linear albedo), `metallic` (`0..=1`, default `0`), `roughness` (`0.02..=1`, default `0.5`), and `emissive` (`#rrggbb`, default `#000000`).
-  loads an `.obj` mesh (vertices `v`, optional normals `vn`, faces `f` with
+- `model3d`: `{type: model3d, path, material?}` — supports `.obj` (material required) and glTF 2.0 `.gltf`/`.glb` (material optional; embedded/referenced PBR material and `baseColorTexture` / `metallicRoughnessTexture` / `normalTexture` are used automatically). Material fields: `base_color` (required when `material` is given), `shading?`, `shininess?`, `metallic?`, `roughness?`, `emissive?`, `base_color_texture?`, `metallic_roughness_texture?`, `normal_map?`, `normal_scale?` (default `1.0`). IR v0.2 renders PBR `DrawMesh3D` with sRGB-decoded base color, linear metallic/roughness (`G` roughness, `B` metallic), and tangent-space normal mapping; normal maps without mesh normals/texcoords fail loudly. Legacy v0.1 software shading uses `shading`/`shininess` and ignores textures.
+  For `.obj`, loads vertices `v`, optional normals `vn`, faces `f` with
   fan triangulation and automatic face normals when `vn` is missing; malformed
   indices are explicit errors) and runs the deterministic software 3D pipeline:
   `Mat4` model/view transforms with deterministic math, backface culling, near
@@ -724,9 +738,9 @@ Audio semantics:
 
 ### Audio effects (`fx`)
 
-Each clip may define a per-clip `fx:` chain applied to the clip's own sample
-buffer before mixing, and the scene root may define a master `fx:` chain
-(aliases `audio_fx`, `master_fx`) applied to the summed mix before final
+Each clip may define a per-clip `fx:` chain (alias `effects:`) applied to the
+clip's own sample buffer before mixing, and the scene root may define a master
+`fx:` chain (aliases `audio_fx`, `master_fx`) applied to the summed mix before final
 clamping.
 
 | Effect | Fields | Defaults / validation |
@@ -735,6 +749,10 @@ clamping.
 | `high_pass` | `cutoff_hz` required, `q` optional | Biquad high-pass with the same validation/defaults. |
 | `soft_limiter` | `threshold`, `ceiling` optional | Smooth rational soft-knee limiter; defaults `threshold: 0.8`, `ceiling: 0.98`; requires finite `0 <= threshold < ceiling`. Small signals within `threshold` pass unchanged; output is always bounded by `ceiling` and finite. |
 | `echo` | `delay_frames` required, `feedback?`, `mix?` | Feedback echo with delay computed by exact rational frame clock (`delay_frames * fps_den * sample_rate / fps_num`); defaults `feedback: 0.35`, `mix: 0.35`; `delay_frames > 0`, `feedback` and `mix` in `[0, 1]`. |
+| `eq` (aliases `biquad_eq`, `parametric_eq`) | `freq_hz` required, `kind?`, `gain_db?`, `q?` | Single RBJ biquad band via `dsp::apply_biquad_eq`; `kind` `peaking` (default), `low_shelf`, `high_shelf`; `freq_hz` in `(0, Nyquist)`, `gain_db` in `[-24, 24]`, `q > 0` (default `0.70710678`). |
+| `compressor` | `threshold_db`, `ratio` required; `attack_ms?`, `release_ms?`, `knee_db?`, `makeup_db?` | Feed-forward dynamics compressor via `dsp::apply_compressor`; defaults `attack_ms: 10`, `release_ms: 100`, `knee_db: 6`, `makeup_db: 0`; `threshold_db` in `[-120, 24]`, `ratio >= 1`, attack/release `> 0`, `knee_db >= 0`, `makeup_db` in `[-24, 24]`. |
+| `limiter` (aliases `brickwall_limiter`, `brickwall`) | `threshold_db` required, `release_ms?` | Zero-lookahead brickwall limiter via `dsp::apply_brickwall_limiter`; `threshold_db` in `[-120, 24]`, `release_ms > 0` (default `50`). |
+| `reverb` (alias `schroeder_reverb`) | `room_size?`, `damping?`, `wet_mix?` | Schroeder reverb via `dsp::apply_schroeder_reverb`; all fields in `[0, 1]` (defaults `0.5`, `0.5`, `0.25`). |
 
 Effects accept `{type: <name>, ...}` or a single-key mapping
 `{<name>: {...}}`. Chains run in declaration order.

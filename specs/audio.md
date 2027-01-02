@@ -71,8 +71,10 @@ PCM16 data (`44 + samples.len() * 2` bytes).
 
 ## Audio effects (`rastr-audio::fx`)
 
-Per-clip `fx:` chains and the scene master `fx:` chain (aliases `audio_fx`,
-`master_fx`) apply deterministic effects in declaration order:
+Per-clip `fx:` chains (alias `effects:`) and the scene master `fx:` chain
+(aliases `audio_fx`, `master_fx`) apply deterministic effects in declaration
+order. All effects are validated strictly (unknown keys, out-of-range values,
+and invalid frequencies fail loudly at parse/validation time):
 
 - `LowPass { cutoff_hz, q }` / `HighPass { cutoff_hz, q }`: pure-Rust RBJ biquad
   filters using deterministic sin/cos, validated against Nyquist.
@@ -81,6 +83,21 @@ Per-clip `fx:` chains and the scene master `fx:` chain (aliases `audio_fx`,
 - `Echo { delay_frames, feedback, mix }`: delay converted to samples with the
   exact rational clock; impulse peaks appear at exact multiples of the delay
   with amplitude `mix * feedback^(k-1)`.
+- `Eq { kind, freq_hz, gain_db, q }`: single RBJ biquad band wired to
+  `dsp::apply_biquad_eq` (`kind`: `peaking` default, `low_shelf`, `high_shelf`;
+  `gain_db` in `[-24, 24]`; `q > 0`; `freq_hz` within `(0, Nyquist)`).
+- `Compressor { threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db }`:
+  wired to `dsp::apply_compressor` (`threshold_db` in `[-120, 24]`, `ratio >= 1`,
+  attack/release `> 0` ms, `knee_db >= 0`, `makeup_db` in `[-24, 24]`).
+- `Limiter { threshold_db, release_ms }` (aliases `brickwall_limiter`,
+  `brickwall`): wired to `dsp::apply_brickwall_limiter` (`threshold_db` in
+  `[-120, 24]`, `release_ms > 0`).
+- `Reverb { room_size, damping, wet_mix }` (alias `schroeder_reverb`): wired to
+  `dsp::apply_schroeder_reverb` (all parameters in `[0, 1]`).
+
+New-effect defaults when omitted: `eq` kind=peaking, gain_db=0, q=0.70710678;
+`compressor` attack_ms=10, release_ms=100, knee_db=6, makeup_db=0; `limiter`
+release_ms=50; `reverb` room_size=0.5, damping=0.5, wet_mix=0.25.
 
 ## Deterministic DSP processors (`rastr-audio::dsp`)
 

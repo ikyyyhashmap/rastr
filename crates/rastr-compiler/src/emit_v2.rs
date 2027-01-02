@@ -15,8 +15,9 @@ use rastr_ir::shader::{ShaderStageV2, ShaderV2};
 use rastr_ir::v2::{
     AmbientLightV2, BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2,
     DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawCustom3DV2, DrawMesh3DV2, DrawQuad3DV2,
-    LightingV2, Lut3DV2, MaskMode as MaskModeV2, MatteMode, MeshV2, OpV2, PbrMaterialV2,
-    PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
+    EnvironmentRefV2, EnvironmentV2, LightingV2, Lut3DV2, MaskMode as MaskModeV2, MatteMode,
+    MeshV2, OpV2, PbrMaterialV2, PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
+    ToneMapMode,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -65,6 +66,8 @@ pub struct V2SceneCompiler {
     curve_by_hash: BTreeMap<[u8; 32], u32>,
     mesh_by_hash: BTreeMap<[u8; 32], u32>,
     shader_by_hash: BTreeMap<[u8; 32], u32>,
+    environment_by_hash: BTreeMap<[u8; 32], u32>,
+    environment_by_path: BTreeMap<String, u32>,
     source_cache: BTreeMap<[u8; 32], CachedQuad>,
 }
 
@@ -86,6 +89,8 @@ impl V2SceneCompiler {
             curve_by_hash: BTreeMap::new(),
             mesh_by_hash: BTreeMap::new(),
             shader_by_hash: BTreeMap::new(),
+            environment_by_hash: BTreeMap::new(),
+            environment_by_path: BTreeMap::new(),
             source_cache: BTreeMap::new(),
         })
     }
@@ -287,20 +292,27 @@ impl V2SceneCompiler {
             linear_grade_ops.push(OpV2::PostOp(self.map_global_post_effect(effect)?));
         }
 
-        // Intern PBR meshes for Model3d elements (content-addressed in the
-        // shared resource pool) before emitting any pass.
+        // Intern PBR meshes and material textures for Model3d elements
+        // (content-addressed in the shared resource pool) before emitting any
+        // pass.
         let mut mesh_ids: Vec<Option<u32>> = vec![None; self.expanded.len()];
-        let model_assets: Vec<(usize, String, String)> = self
+        let mut mesh_materials: Vec<Option<PbrMaterialV2>> = vec![None; self.expanded.len()];
+        let model_assets: Vec<(usize, String, String, Option<crate::scene3d::Material3d>)> = self
             .expanded
             .iter()
             .enumerate()
             .filter_map(|(index, meta)| match &meta.shape {
-                ShapeSpec::Model3d { path, .. } => Some((index, meta.id.clone(), path.clone())),
+                ShapeSpec::Model3d { path, material } => {
+                    Some((index, meta.id.clone(), path.clone(), material.clone()))
+                }
                 _ => None,
             })
             .collect();
-        for (index, id, path) in model_assets {
-            mesh_ids[index] = Some(self.intern_mesh3d(&id, &path)?);
+        for (index, id, path, material) in model_assets {
+            let mesh_id = self.intern_mesh3d(&id, &path)?;
+            let prepared = self.prepare_mesh_material(&id, &path, material.as_ref())?;
+            mesh_ids[index] = Some(mesh_id);
+            mesh_materials[index] = Some(prepared);
         }
 
         // Resolve and intern user WGSL shaders referenced by global post
@@ -362,8 +374,17 @@ impl V2SceneCompiler {
             custom3d_elements.push((id, draw));
         }
 
+        let environment_spec = self
+            .scene
+            .environment
+            .as_ref()
+            .map(|environment| (environment.path.clone(), environment.intensity));
+        let environment = match environment_spec {
+            Some((path, intensity)) => Some((self.intern_environment(&path)?, intensity)),
+            None => None,
+        };
         let mut ops = Vec::new();
-        emit_lighting(&self.scene, &self.expanded, &mut ops)?;
+        emit_lighting(&self.scene, &self.expanded, environment, &mut ops)?;
 
         if use_physical {
             let camera_optics = camera.ok_or_else(|| CompileError::InvalidGeometry {
@@ -459,8 +480,11 @@ impl V2SceneCompiler {
                     let Some(world_s) = worlds.get(resolved.id.as_str()).copied() else {
                         continue;
                     };
-                    if let ShapeSpec::Model3d { material, .. } = &meta.shape {
-                        if let Some(mesh_id) = mesh_ids.get(element_index).copied().flatten() {
+                    if let ShapeSpec::Model3d { .. } = &meta.shape {
+                        if let (Some(mesh_id), Some(material)) = (
+                            mesh_ids.get(element_index).copied().flatten(),
+                            mesh_materials.get(element_index).and_then(Option::as_ref),
+                        ) {
                             ops.push(OpV2::DrawMesh3D(build_mesh_draw(
                                 mesh_id,
                                 world_s,
@@ -581,7 +605,15 @@ impl V2SceneCompiler {
                     FocusMode::Manual => lens
                         .focus_distance
                         .as_ref()
-                        .map(|channel| sample_scalar(channel, frame_time, [0, self.scene.frames])),
+                        .map(|channel| {
+                            sample_scalar(
+                                channel,
+                                frame_time,
+                                [0, self.scene.frames],
+                                self.scene.fps,
+                            )
+                        })
+                        .transpose()?,
                     FocusMode::AutofocusTarget => {
                         let target_id = lens.focus_target_id.as_deref().ok_or_else(|| {
                             CompileError::InvalidGeometry {
@@ -648,9 +680,12 @@ impl V2SceneCompiler {
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
                     continue;
                 };
-                if let ShapeSpec::Model3d { material, .. } = &meta.shape {
+                if let ShapeSpec::Model3d { .. } = &meta.shape {
                     if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
-                        if let Some(mesh_id) = mesh_ids.get(element_index).copied().flatten() {
+                        if let (Some(mesh_id), Some(material)) = (
+                            mesh_ids.get(element_index).copied().flatten(),
+                            mesh_materials.get(element_index).and_then(Option::as_ref),
+                        ) {
                             ops.push(OpV2::DrawMesh3D(build_mesh_draw(
                                 mesh_id,
                                 world,
@@ -718,9 +753,12 @@ impl V2SceneCompiler {
                 let Some(world) = worlds_center.get(resolved.id.as_str()).copied() else {
                     continue;
                 };
-                if let ShapeSpec::Model3d { material, .. } = &meta.shape {
+                if let ShapeSpec::Model3d { .. } = &meta.shape {
                     if resolved.active && !meta.matte_only && resolved.local.opacity > 0.0 {
-                        if let Some(mesh_id) = mesh_ids.get(element_index).copied().flatten() {
+                        if let (Some(mesh_id), Some(material)) = (
+                            mesh_ids.get(element_index).copied().flatten(),
+                            mesh_materials.get(element_index).and_then(Option::as_ref),
+                        ) {
                             ops.push(OpV2::DrawMesh3D(build_mesh_draw(
                                 mesh_id,
                                 world,
@@ -777,11 +815,19 @@ impl V2SceneCompiler {
         let object = crate::scene3d::load_mesh(&mut self.assets, id, path)?;
         let mut vertices = Vec::with_capacity(object.triangles.len() * 3);
         let mut normals = Vec::with_capacity(object.triangles.len() * 3);
+        let mut texcoords = if object.has_texcoords {
+            Vec::with_capacity(object.triangles.len() * 3)
+        } else {
+            Vec::new()
+        };
         let mut indices = Vec::with_capacity(object.triangles.len() * 3);
         for (triangle_index, triangle) in object.triangles.iter().enumerate() {
             for corner in 0..3 {
                 vertices.push(triangle.positions[corner]);
                 normals.push(triangle.normals[corner]);
+                if object.has_texcoords {
+                    texcoords.push(triangle.texcoords[corner]);
+                }
                 indices.push(u32::try_from(triangle_index * 3 + corner).map_err(|_| {
                     CompileError::InvalidShape {
                         id: id.to_string(),
@@ -795,7 +841,7 @@ impl V2SceneCompiler {
             vertices.clone(),
             indices.clone(),
             normals.clone(),
-            Vec::new(),
+            texcoords.clone(),
         )
         .map_err(|error| CompileError::InvalidShape {
             id: id.to_string(),
@@ -810,7 +856,7 @@ impl V2SceneCompiler {
                 message: "IR v0.2 mesh pool exceeds u32 capacity".to_string(),
             })?;
         let mesh =
-            MeshV2::new(pool_id, vertices, indices, normals, Vec::new()).map_err(|error| {
+            MeshV2::new(pool_id, vertices, indices, normals, texcoords).map_err(|error| {
                 CompileError::InvalidShape {
                     id: id.to_string(),
                     message: format!("failed to intern IR v0.2 mesh `{path}`: {error}"),
@@ -820,6 +866,323 @@ impl V2SceneCompiler {
         self.pool.meshes.push(mesh);
         self.mesh_by_hash.insert(hash, pool_id);
         Ok(pool_id)
+    }
+
+    fn intern_texture_pixels(
+        &mut self,
+        width: u32,
+        height: u32,
+        color_space: ColorSpace,
+        pixels: Vec<u8>,
+    ) -> Result<u32, CompileError> {
+        let mut hasher = Sha256::new();
+        hasher.update(width.to_le_bytes());
+        hasher.update(height.to_le_bytes());
+        hasher.update([match color_space {
+            ColorSpace::Srgb => 0_u8,
+            ColorSpace::LinearHdr => 1_u8,
+        }]);
+        hasher.update(&pixels);
+        let key: [u8; 32] = hasher.finalize().into();
+        if let Some(&existing) = self.tex_by_hash.get(&key) {
+            return Ok(existing);
+        }
+        let id =
+            u32::try_from(self.pool.textures.len()).map_err(|_| CompileError::InvalidGeometry {
+                id: "<pool>".to_string(),
+                message: "IR v0.2 texture pool exceeds u32 capacity".to_string(),
+            })?;
+        let tex = TextureV2::new(
+            id,
+            width,
+            height,
+            PixelFormat::Rgba8Unorm,
+            color_space,
+            pixels,
+        )
+        .map_err(|error| CompileError::InvalidShape {
+            id: "<texture>".to_string(),
+            message: format!("failed to build IR v0.2 texture: {error}"),
+        })?;
+        self.pool.textures.push(tex);
+        self.tex_by_hash.insert(key, id);
+        Ok(id)
+    }
+
+    fn intern_image_file(
+        &mut self,
+        id: &str,
+        path: &str,
+        color_space: ColorSpace,
+        require_opaque: bool,
+    ) -> Result<u32, CompileError> {
+        let image = crate::assets::load_image(&mut self.assets, id, path)?;
+        let mut pixels = Vec::with_capacity(image.rgba.len() * 4);
+        for pixel in &image.rgba {
+            if require_opaque && pixel[3] != 255 {
+                return Err(CompileError::InvalidShape {
+                    id: id.to_string(),
+                    message: format!(
+                        "texture `{path}` has non-opaque alpha {}; per-pixel alpha is unsupported for PBR material textures",
+                        pixel[3]
+                    ),
+                });
+            }
+            pixels.extend_from_slice(pixel);
+        }
+        self.intern_texture_pixels(
+            u32::try_from(image.width).map_err(|_| CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "texture width exceeds u32".to_string(),
+            })?,
+            u32::try_from(image.height).map_err(|_| CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "texture height exceeds u32".to_string(),
+            })?,
+            color_space,
+            pixels,
+        )
+    }
+
+    fn intern_gltf_image(
+        &mut self,
+        id: &str,
+        role: &str,
+        image: crate::gltf::GltfImage,
+        color_space: ColorSpace,
+        require_opaque: bool,
+    ) -> Result<u32, CompileError> {
+        if require_opaque && image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 255) {
+            return Err(CompileError::InvalidShape {
+                id: id.to_string(),
+                message: format!(
+                    "glTF {role} image has non-opaque alpha; per-pixel alpha is unsupported for PBR material textures"
+                ),
+            });
+        }
+        self.intern_texture_pixels(image.width, image.height, color_space, image.rgba)
+    }
+
+    fn intern_environment(&mut self, path: &str) -> Result<u32, CompileError> {
+        if let Some(&existing) = self.environment_by_path.get(path) {
+            return Ok(existing);
+        }
+        let resolved = self.assets.resolve(path);
+        let bytes = std::fs::read(&resolved).map_err(|error| CompileError::InvalidShape {
+            id: "<environment>".to_string(),
+            message: format!(
+                "failed to read HDR environment `{}`: {error}",
+                resolved.display()
+            ),
+        })?;
+        let hdr = rastr_ir::parse_hdr(&bytes).map_err(|error| CompileError::InvalidShape {
+            id: "<environment>".to_string(),
+            message: format!(
+                "invalid Radiance .hdr environment `{}`: {error}",
+                resolved.display()
+            ),
+        })?;
+        let candidate =
+            EnvironmentV2::new(0, hdr.width, hdr.height, hdr.pixels).map_err(|error| {
+                CompileError::InvalidShape {
+                    id: "<environment>".to_string(),
+                    message: format!("failed to build HDR environment: {error}"),
+                }
+            })?;
+        if let Some(&existing) = self.environment_by_hash.get(&candidate.sha256) {
+            self.environment_by_path.insert(path.to_string(), existing);
+            return Ok(existing);
+        }
+        let id = u32::try_from(self.pool.environments.len()).map_err(|_| {
+            CompileError::InvalidShape {
+                id: "<environment>".to_string(),
+                message: "IR v0.2 environment pool exceeds u32 capacity".to_string(),
+            }
+        })?;
+        let environment =
+            EnvironmentV2::new(id, candidate.width, candidate.height, candidate.source).map_err(
+                |error| CompileError::InvalidShape {
+                    id: "<environment>".to_string(),
+                    message: format!("failed to intern HDR environment: {error}"),
+                },
+            )?;
+        let hash = environment.sha256;
+        self.pool.environments.push(environment);
+        self.environment_by_hash.insert(hash, id);
+        self.environment_by_path.insert(path.to_string(), id);
+        Ok(id)
+    }
+
+    fn prepare_mesh_material(
+        &mut self,
+        id: &str,
+        path: &str,
+        yaml_material: Option<&crate::scene3d::Material3d>,
+    ) -> Result<PbrMaterialV2, CompileError> {
+        enum TextureSource {
+            File(String),
+            Embedded(crate::gltf::GltfImage),
+        }
+        let is_gltf = crate::assets::is_gltf_path(path);
+        let (
+            base_color,
+            metallic,
+            roughness,
+            emissive,
+            normal_scale,
+            base_source,
+            mr_source,
+            normal_source,
+        ) = if is_gltf {
+            let model = crate::assets::load_gltf_model(&mut self.assets, id, path)?;
+            let gltf_material = &model.material;
+            if let Some(material) = yaml_material {
+                let base_color = srgb_rgb_to_linear([
+                    f64::from(material.base_color.0[0]) / 255.0,
+                    f64::from(material.base_color.0[1]) / 255.0,
+                    f64::from(material.base_color.0[2]) / 255.0,
+                ]);
+                let emissive = srgb_rgb_to_linear([
+                    f64::from(material.emissive.0[0]) / 255.0,
+                    f64::from(material.emissive.0[1]) / 255.0,
+                    f64::from(material.emissive.0[2]) / 255.0,
+                ]);
+                (
+                    base_color,
+                    material.metallic,
+                    material.roughness,
+                    emissive,
+                    material.normal_scale,
+                    material
+                        .base_color_texture
+                        .clone()
+                        .map(TextureSource::File)
+                        .or_else(|| {
+                            gltf_material
+                                .base_color_texture
+                                .clone()
+                                .map(TextureSource::Embedded)
+                        }),
+                    material
+                        .metallic_roughness_texture
+                        .clone()
+                        .map(TextureSource::File)
+                        .or_else(|| {
+                            gltf_material
+                                .metallic_roughness_texture
+                                .clone()
+                                .map(TextureSource::Embedded)
+                        }),
+                    material
+                        .normal_map
+                        .clone()
+                        .map(TextureSource::File)
+                        .or_else(|| {
+                            gltf_material
+                                .normal_texture
+                                .clone()
+                                .map(TextureSource::Embedded)
+                        }),
+                )
+            } else {
+                (
+                    gltf_material.base_color_factor,
+                    gltf_material.metallic_factor,
+                    gltf_material.roughness_factor.clamp(0.02, 1.0),
+                    [0.0_f64; 3],
+                    gltf_material.normal_scale,
+                    gltf_material
+                        .base_color_texture
+                        .clone()
+                        .map(TextureSource::Embedded),
+                    gltf_material
+                        .metallic_roughness_texture
+                        .clone()
+                        .map(TextureSource::Embedded),
+                    gltf_material
+                        .normal_texture
+                        .clone()
+                        .map(TextureSource::Embedded),
+                )
+            }
+        } else {
+            let material = yaml_material.ok_or_else(|| CompileError::InvalidShape {
+                id: id.to_string(),
+                message: "model3d material is required for non-glTF models".to_string(),
+            })?;
+            let base_color = srgb_rgb_to_linear([
+                f64::from(material.base_color.0[0]) / 255.0,
+                f64::from(material.base_color.0[1]) / 255.0,
+                f64::from(material.base_color.0[2]) / 255.0,
+            ]);
+            let emissive = srgb_rgb_to_linear([
+                f64::from(material.emissive.0[0]) / 255.0,
+                f64::from(material.emissive.0[1]) / 255.0,
+                f64::from(material.emissive.0[2]) / 255.0,
+            ]);
+            (
+                base_color,
+                material.metallic,
+                material.roughness,
+                emissive,
+                material.normal_scale,
+                material.base_color_texture.clone().map(TextureSource::File),
+                material
+                    .metallic_roughness_texture
+                    .clone()
+                    .map(TextureSource::File),
+                material.normal_map.clone().map(TextureSource::File),
+            )
+        };
+        let base_color_texture = match base_source {
+            Some(TextureSource::File(path)) => {
+                Some(self.intern_image_file(id, &path, ColorSpace::Srgb, true)?)
+            }
+            Some(TextureSource::Embedded(image)) => Some(self.intern_gltf_image(
+                id,
+                "baseColorTexture",
+                image,
+                ColorSpace::Srgb,
+                true,
+            )?),
+            None => None,
+        };
+        let metallic_roughness_texture = match mr_source {
+            Some(TextureSource::File(path)) => {
+                Some(self.intern_image_file(id, &path, ColorSpace::LinearHdr, false)?)
+            }
+            Some(TextureSource::Embedded(image)) => Some(self.intern_gltf_image(
+                id,
+                "metallicRoughnessTexture",
+                image,
+                ColorSpace::LinearHdr,
+                false,
+            )?),
+            None => None,
+        };
+        let normal_map = match normal_source {
+            Some(TextureSource::File(path)) => {
+                Some(self.intern_image_file(id, &path, ColorSpace::LinearHdr, false)?)
+            }
+            Some(TextureSource::Embedded(image)) => Some(self.intern_gltf_image(
+                id,
+                "normalTexture",
+                image,
+                ColorSpace::LinearHdr,
+                false,
+            )?),
+            None => None,
+        };
+        Ok(PbrMaterialV2 {
+            base_color,
+            metallic,
+            roughness,
+            emissive,
+            base_color_texture,
+            metallic_roughness_texture,
+            normal_map,
+            normal_scale,
+        })
     }
 
     fn intern_shader(
@@ -1153,29 +1516,14 @@ impl V2SceneCompiler {
 fn build_mesh_draw(
     mesh_id: u32,
     world: Mat4,
-    material: &crate::scene3d::Material3d,
+    material: &PbrMaterialV2,
     opacity: f64,
     depth_test: bool,
 ) -> Result<DrawMesh3DV2, CompileError> {
-    let base_color = srgb_rgb_to_linear([
-        f64::from(material.base_color.0[0]) / 255.0,
-        f64::from(material.base_color.0[1]) / 255.0,
-        f64::from(material.base_color.0[2]) / 255.0,
-    ]);
-    let emissive = srgb_rgb_to_linear([
-        f64::from(material.emissive.0[0]) / 255.0,
-        f64::from(material.emissive.0[1]) / 255.0,
-        f64::from(material.emissive.0[2]) / 255.0,
-    ]);
     Ok(DrawMesh3DV2 {
         mesh: mesh_id,
         transform: world.m,
-        material: PbrMaterialV2 {
-            base_color,
-            metallic: material.metallic,
-            roughness: material.roughness,
-            emissive,
-        },
+        material: material.clone(),
         opacity: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
         depth_test,
     })
@@ -1184,6 +1532,7 @@ fn build_mesh_draw(
 fn emit_lighting(
     scene: &NormalizedScene,
     expanded: &[ExpandedElement],
+    environment: Option<(u32, f64)>,
     ops: &mut Vec<OpV2>,
 ) -> Result<(), CompileError> {
     if !expanded.iter().any(|element| {
@@ -1234,15 +1583,22 @@ fn emit_lighting(
             NormalizedLight::Point { .. } => {
                 return Err(CompileError::InvalidGeometry {
                     id: "<lights>".to_string(),
-                    message: "IR v0.2 PBR supports directional and ambient lights only; point light is unsupported".to_string(),
+                    message: "IR v0.2 PBR supports directional, ambient, and environment lights only; point light is unsupported".to_string(),
+                });
+            }
+            NormalizedLight::Environment(_) => {
+                return Err(CompileError::InvalidGeometry {
+                    id: "<lights>".to_string(),
+                    message: "environment light must be normalized into scene.environment"
+                        .to_string(),
                 });
             }
         }
     }
-    if directional.is_none() && !has_ambient {
+    if directional.is_none() && !has_ambient && environment.is_none() {
         return Err(CompileError::InvalidGeometry {
             id: "<lights>".to_string(),
-            message: "IR v0.2 PBR mesh elements require at least one directional or ambient light"
+            message: "IR v0.2 PBR mesh elements require at least one directional, ambient, or environment light"
                 .to_string(),
         });
     }
@@ -1252,6 +1608,7 @@ fn emit_lighting(
             color: ambient_color,
             intensity: ambient_intensity,
         },
+        environment: environment.map(|(map, intensity)| EnvironmentRefV2 { map, intensity }),
         shadow_map_size,
     }));
     Ok(())
@@ -1891,9 +2248,9 @@ fn resolve_camera_v2(scene: &NormalizedScene, time: f64) -> Result<CameraV2, Com
             pos: sample_vec3(&c.pos, time, range),
             target: sample_vec3(&c.target, time, range),
             up: sample_vec3(&c.up, time, range),
-            fov_deg: sample_scalar(&c.fov_deg, time, range),
-            near: sample_scalar(&c.near, time, range),
-            far: sample_scalar(&c.far, time, range),
+            fov_deg: sample_scalar(&c.fov_deg, time, range, scene.fps)?,
+            near: sample_scalar(&c.near, time, range, scene.fps)?,
+            far: sample_scalar(&c.far, time, range, scene.fps)?,
         },
         None => {
             let fov = 45.0_f64;
@@ -2174,7 +2531,7 @@ fn shape_fingerprint(
         ShapeSpec::SvgPath {
             data, fill, stroke, ..
         } => {
-            let trim = shape.svg_trim_at(local_time, meta.local_range);
+            let trim = shape.svg_trim_at(local_time, meta.local_range, meta.fps)?;
             format!(
                 "svg|{data:?}|{fill:?}|{stroke:?}|{:?}|{:?}|{:?}",
                 trim.start.to_bits(),
@@ -2244,6 +2601,7 @@ fn build_unpadded_source(
                 animators,
                 local_time,
                 local_range: meta.local_range,
+                fps: meta.fps,
             })?;
             Ok(resample_if_needed(source, scaled_w, scaled_h))
         }
@@ -2253,7 +2611,9 @@ fn build_unpadded_source(
         ShapeSpec::SvgPath {
             data, fill, stroke, ..
         } => {
-            let trim = meta.shape.svg_trim_at(local_time, meta.local_range);
+            let trim = meta
+                .shape
+                .svg_trim_at(local_time, meta.local_range, meta.fps)?;
             let source = crate::assets::render_svg_path_trimmed(
                 &resolved.id,
                 data,

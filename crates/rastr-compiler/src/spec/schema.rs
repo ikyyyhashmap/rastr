@@ -9,8 +9,8 @@ use crate::composite::{MaskSpec, SamplingMode, ShapeSpec};
 use crate::effects::{BlendMode, EffectSpec};
 use crate::keyframes::{Curve, Keyframe, Track};
 use crate::scene3d::{
-    Camera3dSpec, FogSpec, LightSpec, NormalizedCamera3d, NormalizedFog, NormalizedLight,
-    NormalizedTransform3d, Transform3dSpec,
+    Camera3dSpec, FogSpec, LightSpec, NormalizedCamera3d, NormalizedEnvironment, NormalizedFog,
+    NormalizedLight, NormalizedTransform3d, Transform3dSpec,
 };
 use crate::sim::{MoveEffect, NormalizedSimulation, SimulationSpec};
 use rastr_audio::{AudioClip, AudioClipSpec};
@@ -267,6 +267,13 @@ pub enum AnimScalar {
     },
     /// Full keyframe track.
     Track(Track<f64>),
+    /// Sandboxed deterministic expression evaluated at `(frame, fps, t)`.
+    Expr {
+        /// Original expression source text.
+        source: String,
+        /// Parsed expression AST.
+        program: crate::expr::ExprProgram,
+    },
 }
 
 impl AnimScalar {
@@ -290,6 +297,10 @@ impl AnimScalar {
                     })
                     .collect(),
             }),
+            Self::Expr { source, program } => Self::Expr {
+                source: source.clone(),
+                program: program.clone(),
+            },
         }
     }
 }
@@ -794,6 +805,9 @@ pub struct NormalizedScene {
     pub camera3d: Option<NormalizedCamera3d>,
     /// Validated 3D lights.
     pub lights: Vec<NormalizedLight>,
+    /// Validated optional HDR environment map (`camera3d.environment` or
+    /// `lights: [{type: environment}]`).
+    pub environment: Option<NormalizedEnvironment>,
     /// Validated optional depth fog.
     pub fog: Option<NormalizedFog>,
     /// Validated audio clips in declaration order.

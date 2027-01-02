@@ -52,6 +52,7 @@ optionally rendering PPM frames and stitching an MP4.
 | `--cache-dir <DIR>` | no | Cache root for `--render`; defaults to `<out-dir>/cache`. Only used when `--render` is active. |
 | `--stitch <OUT.mp4>` | no | Stitch the rendered frames into an MP4. Requires `--render` and `--out-dir`; runs `ffmpeg`. |
 | `--emit-rseq <OUT.rseq>` | no | Stream all compiled frames (and compiled audio when the scene has audio) into one `.rseq`. Works with or without `--out-dir`. |
+| `--gop-size <N>` | no | With `--emit-v2 --emit-rseq`: GOP checkpoint interval in frames for `.rseq` v2 delta encoding (default `24`; `1` writes every frame as a keyframe). Must be `> 0`. |
 | `--jobs <N>` | no | Worker threads for parallel frame compilation and `.rseq` streaming (default: available parallelism). Must be `>= 1`; `--jobs 0` fails loudly. Output is byte-identical for every `N`. With `--emit-v2`, only `--jobs 1` is accepted. |
 | `--emit-v2` | no | Compile through the undrawn IR v0.2 emitter (`frame_*.rbc` with `RBV2` magic, `RSV2` `.rseq` v2 container, content-addressed `ResourcePoolV2`). |
 | `--gpu` | no | Execute IR v0.2 frames with the persistent `wgpu` GPU backend. Requires rebuilding the CLI with `--features gpu`; explicit error otherwise. |

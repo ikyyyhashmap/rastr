@@ -258,6 +258,7 @@ fn execute_frame_v2_inner(
                     active_lighting,
                     shadow_frame.as_ref(),
                     accum.is_some(),
+                    pool,
                     &mut canvas,
                 )?;
             }
@@ -922,11 +923,28 @@ impl CameraFrame {
                     mesh.id
                 ),
             })?;
+        if draw.material.normal_map.is_some()
+            && (mesh.texcoords.is_empty() || mesh.normals.is_empty())
+        {
+            return Err(BackendError::V2State {
+                op_index,
+                message: format!(
+                    "draw_mesh3d normal_map requires mesh {} to have normals and texcoords",
+                    mesh.id
+                ),
+            });
+        }
+        let tangents = if draw.material.normal_map.is_some() {
+            Some(pbr::compute_mesh_tangents(mesh))
+        } else {
+            None
+        };
         let mut out = Vec::new();
         for triangle in mesh.indices.chunks_exact(3) {
             let mut polygon: Vec<MeshVertex> = Vec::with_capacity(3);
             for &index in triangle {
-                let vertex = mesh.vertices.get(index as usize).copied().ok_or_else(|| {
+                let vertex_index = index as usize;
+                let vertex = mesh.vertices.get(vertex_index).copied().ok_or_else(|| {
                     BackendError::V2State {
                         op_index,
                         message: format!("mesh {} index {index} out of range", mesh.id),
@@ -936,7 +954,7 @@ impl CameraFrame {
                 let normal = if mesh.normals.is_empty() {
                     [0.0, 0.0, 0.0]
                 } else {
-                    let raw = mesh.normals.get(index as usize).copied().ok_or_else(|| {
+                    let raw = mesh.normals.get(vertex_index).copied().ok_or_else(|| {
                         BackendError::V2State {
                             op_index,
                             message: format!("mesh {} normal index {index} out of range", mesh.id),
@@ -944,10 +962,19 @@ impl CameraFrame {
                     })?;
                     pbr::transform_normal(&normal_matrix, raw).unwrap_or([0.0, 0.0, 1.0])
                 };
+                let uv = mesh.texcoords.get(vertex_index).copied();
+                let tangent_world = tangents.as_ref().and_then(|frames| {
+                    let frame = frames.get(vertex_index).copied()?;
+                    let xyz =
+                        pbr::transform_direction(&draw.transform, [frame[0], frame[1], frame[2]])?;
+                    Some([xyz[0], xyz[1], xyz[2], frame[3]])
+                });
                 polygon.push(MeshVertex {
                     cam: self.to_camera(world),
                     world,
                     normal,
+                    uv,
+                    tangent: tangent_world,
                 });
             }
             if mesh.normals.is_empty() {
@@ -985,6 +1012,8 @@ impl CameraFrame {
                             .to_string(),
                     }));
                 }
+                let uv = vertex.uv.unwrap_or([0.0, 0.0]);
+                let tangent = vertex.tangent.unwrap_or([1.0, 0.0, 0.0, 1.0]);
                 vertices.push(GpuMeshVertex {
                     clip: [
                         (ndc_x * w) as f32,
@@ -1001,6 +1030,13 @@ impl CameraFrame {
                         vertex.normal[0] as f32,
                         vertex.normal[1] as f32,
                         vertex.normal[2] as f32,
+                    ],
+                    uv: [uv[0] as f32, uv[1] as f32],
+                    tangent: [
+                        tangent[0] as f32,
+                        tangent[1] as f32,
+                        tangent[2] as f32,
+                        tangent[3] as f32,
                     ],
                 });
             }
@@ -1056,6 +1092,10 @@ pub(crate) struct GpuMeshVertex {
     pub world: [f32; 3],
     #[allow(missing_docs)]
     pub normal: [f32; 3],
+    #[allow(missing_docs)]
+    pub uv: [f32; 2],
+    #[allow(missing_docs)]
+    pub tangent: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -1371,6 +1411,8 @@ struct MeshVertex {
     cam: [f64; 3],
     world: [f64; 3],
     normal: [f64; 3],
+    uv: Option<[f64; 2]>,
+    tangent: Option<[f64; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -1379,6 +1421,8 @@ struct MeshScreenVertex {
     inv_z: f64,
     world: [f64; 3],
     normal: [f64; 3],
+    uv: Option<[f64; 2]>,
+    tangent: Option<[f64; 4]>,
 }
 
 fn clip_mesh_polygon(poly: &[MeshVertex], plane_z: f64, keep_greater: bool) -> Vec<MeshVertex> {
@@ -1418,6 +1462,25 @@ fn clip_mesh_polygon(poly: &[MeshVertex], plane_z: f64, keep_greater: bool) -> V
                         previous.normal[1] + (current.normal[1] - previous.normal[1]) * t,
                         previous.normal[2] + (current.normal[2] - previous.normal[2]) * t,
                     ],
+                    uv: match (previous.uv, current.uv) {
+                        (Some(a), Some(b)) => {
+                            Some([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    },
+                    tangent: match (previous.tangent, current.tangent) {
+                        (Some(a), Some(b)) => Some([
+                            a[0] + (b[0] - a[0]) * t,
+                            a[1] + (b[1] - a[1]) * t,
+                            a[2] + (b[2] - a[2]) * t,
+                            if t < 0.5 { a[3] } else { b[3] },
+                        ]),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    },
                 });
             }
         }
@@ -1439,6 +1502,7 @@ fn draw_mesh(
     lighting: &LightingV2,
     shadow_frame: Option<&ShadowFrame>,
     hdr_active: bool,
+    pool: &ResourcePoolV2,
     canvas: &mut Canvas,
 ) -> Result<(), BackendError> {
     let normal_matrix =
@@ -1449,6 +1513,21 @@ fn draw_mesh(
                 mesh.id
             ),
         })?;
+    if draw.material.normal_map.is_some() && (mesh.texcoords.is_empty() || mesh.normals.is_empty())
+    {
+        return Err(BackendError::V2State {
+            op_index,
+            message: format!(
+                "draw_mesh3d normal_map requires mesh {} to have normals and texcoords",
+                mesh.id
+            ),
+        });
+    }
+    let tangents = if draw.material.normal_map.is_some() {
+        Some(pbr::compute_mesh_tangents(mesh))
+    } else {
+        None
+    };
     let opacity = f64::from(draw.opacity) / 255.0;
     if opacity <= 0.0 {
         return Ok(());
@@ -1457,17 +1536,20 @@ fn draw_mesh(
     for triangle in mesh.indices.chunks_exact(3) {
         let mut polygon: Vec<MeshVertex> = Vec::with_capacity(3);
         for &index in triangle {
-            let vertex = mesh.vertices.get(index as usize).copied().ok_or_else(|| {
-                BackendError::V2State {
-                    op_index,
-                    message: format!("mesh {} index {index} out of range", mesh.id),
-                }
-            })?;
+            let vertex_index = index as usize;
+            let vertex =
+                mesh.vertices
+                    .get(vertex_index)
+                    .copied()
+                    .ok_or_else(|| BackendError::V2State {
+                        op_index,
+                        message: format!("mesh {} index {index} out of range", mesh.id),
+                    })?;
             let world = pbr::transform_point(&draw.transform, vertex);
             let normal = if mesh.normals.is_empty() {
                 [0.0, 0.0, 0.0]
             } else {
-                let raw = mesh.normals.get(index as usize).copied().ok_or_else(|| {
+                let raw = mesh.normals.get(vertex_index).copied().ok_or_else(|| {
                     BackendError::V2State {
                         op_index,
                         message: format!("mesh {} normal index {index} out of range", mesh.id),
@@ -1475,10 +1557,19 @@ fn draw_mesh(
                 })?;
                 pbr::transform_normal(&normal_matrix, raw).unwrap_or([0.0, 0.0, 1.0])
             };
+            let uv = mesh.texcoords.get(vertex_index).copied();
+            let tangent_world = tangents.as_ref().and_then(|frames| {
+                let frame = frames.get(vertex_index).copied()?;
+                let xyz =
+                    pbr::transform_direction(&draw.transform, [frame[0], frame[1], frame[2]])?;
+                Some([xyz[0], xyz[1], xyz[2], frame[3]])
+            });
             polygon.push(MeshVertex {
                 cam: camera.to_camera(world),
                 world,
                 normal,
+                uv,
+                tangent: tangent_world,
             });
         }
         if mesh.normals.is_empty() {
@@ -1510,6 +1601,8 @@ fn draw_mesh(
                 inv_z: 1.0 / z,
                 world: vertex.world,
                 normal: vertex.normal,
+                uv: vertex.uv,
+                tangent: vertex.tangent,
             });
         }
         for index in 1..screen.len() - 1 {
@@ -1524,6 +1617,7 @@ fn draw_mesh(
                 opacity,
                 opaque,
                 hdr_active,
+                pool,
                 canvas,
             );
         }
@@ -1543,6 +1637,7 @@ fn rasterize_mesh_triangle(
     opacity: f64,
     opaque: bool,
     hdr_active: bool,
+    pool: &ResourcePoolV2,
     canvas: &mut Canvas,
 ) {
     let a = v0;
@@ -1610,6 +1705,28 @@ fn rasterize_mesh_triangle(
                     + w2 * c.inv_z * c.normal[2])
                     / denom,
             ];
+            let uv = match (a.uv, b.uv, c.uv) {
+                (Some(ua), Some(ub), Some(uc)) => Some([
+                    (w0 * a.inv_z * ua[0] + w1 * b.inv_z * ub[0] + w2 * c.inv_z * uc[0]) / denom,
+                    (w0 * a.inv_z * ua[1] + w1 * b.inv_z * ub[1] + w2 * c.inv_z * uc[1]) / denom,
+                ]),
+                _ => None,
+            };
+            let tangent = match (a.tangent, b.tangent, c.tangent) {
+                (Some(ta), Some(tb), Some(tc)) => Some([
+                    (w0 * a.inv_z * ta[0] + w1 * b.inv_z * tb[0] + w2 * c.inv_z * tc[0]) / denom,
+                    (w0 * a.inv_z * ta[1] + w1 * b.inv_z * tb[1] + w2 * c.inv_z * tc[1]) / denom,
+                    (w0 * a.inv_z * ta[2] + w1 * b.inv_z * tb[2] + w2 * c.inv_z * tc[2]) / denom,
+                    if w0 >= w1 && w0 >= w2 {
+                        ta[3]
+                    } else if w1 >= w2 {
+                        tb[3]
+                    } else {
+                        tc[3]
+                    },
+                ]),
+                _ => None,
+            };
             let index = y * canvas.width + x;
             let Some(existing_depth) = canvas.z_buffer.get(index).copied() else {
                 continue;
@@ -1630,12 +1747,15 @@ fn rasterize_mesh_triangle(
             let shadow_factor = shadow_frame
                 .map(|frame| frame.sample_pcf(shadow_pos, SHADOW_BIAS))
                 .unwrap_or(1.0);
-            let linear = pbr::shade_pbr(
+            let linear = pbr::shade_pbr_textured(
                 world,
                 normal,
+                tangent,
+                uv,
                 camera.pos,
                 &draw.material,
                 lighting,
+                pool,
                 shadow_factor,
             );
             let src_linear = [linear[0].max(0.0), linear[1].max(0.0), linear[2].max(0.0)];

@@ -442,6 +442,7 @@ fn validate_focus_channel(
             }
             Ok(())
         }
+        crate::spec::AnimScalar::Expr { .. } => Ok(()),
     }
 }
 

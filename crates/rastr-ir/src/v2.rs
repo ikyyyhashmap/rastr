@@ -83,6 +83,17 @@ pub const DEFAULT_SHADOW_MAP_SIZE: u32 = 512;
 /// Minimum physically-clamped GGX roughness accepted by PBR validation.
 pub const MIN_PBR_ROUGHNESS: f64 = 0.02;
 
+/// Number of cube-map faces stored per environment irradiance/prefilter level.
+pub const ENV_CUBE_FACES: usize = 6;
+/// Edge length in texels of a precomputed environment diffuse irradiance face.
+pub const ENV_IRRADIANCE_SIZE: u32 = 16;
+/// Edge length in texels of a precomputed GGX prefiltered environment face.
+pub const ENV_PREFILTER_SIZE: u32 = 16;
+/// Number of GGX roughness levels stored in a prefiltered environment map.
+pub const ENV_PREFILTER_LEVELS: u32 = 5;
+/// Edge length in texels of the split-sum BRDF lookup table.
+pub const ENV_BRDF_SIZE: u32 = 16;
+
 const MIN_OP_LEN: usize = 1;
 
 /// Compositing / blending mode for a v0.2 draw or composite instruction.
@@ -772,13 +783,27 @@ pub struct AmbientLightV2 {
     pub intensity: f64,
 }
 
+/// Reference to a content-addressed HDR environment map in
+/// [`ResourcePoolV2::environments`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentRefV2 {
+    /// Pool slot index.
+    pub map: u32,
+    /// Non-negative scalar radiance multiplier.
+    pub intensity: f64,
+}
+
 /// Complete deterministic lighting state established by [`OpV2::SetLighting`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LightingV2 {
     /// Optional directional light (also the shadow-casting light).
     pub directional: Option<DirectionalLightV2>,
-    /// Uniform ambient / environment irradiance.
+    /// Uniform ambient / environment irradiance (studio gradient fallback when
+    /// `environment` is `None`).
     pub ambient: AmbientLightV2,
+    /// Optional HDR environment map reference replacing the analytic studio
+    /// gradient IBL.
+    pub environment: Option<EnvironmentRefV2>,
     /// Square shadow-map resolution in texels.
     pub shadow_map_size: u32,
 }
@@ -794,6 +819,15 @@ pub struct PbrMaterialV2 {
     pub roughness: f64,
     /// Linear emissive radiance (`>= 0` per channel).
     pub emissive: [f64; 3],
+    /// Optional `baseColorTexture` pool slot (sRGB, multiplied by `base_color`).
+    pub base_color_texture: Option<u32>,
+    /// Optional `metallicRoughnessTexture` pool slot (linear: G = roughness,
+    /// B = metallic; multiplied by `roughness` / `metallic`).
+    pub metallic_roughness_texture: Option<u32>,
+    /// Optional tangent-space normal map pool slot (linear RGB).
+    pub normal_map: Option<u32>,
+    /// Non-negative normal-map strength multiplier (`1.0` = unmodified).
+    pub normal_scale: f64,
 }
 
 /// Instanced custom-shaded 3D billboard geometry using a `scene_3d` WGSL
@@ -1159,8 +1193,21 @@ impl ProgramV2 {
                     });
                 }
             }
+            if let OpV2::SetLighting(lighting) = op {
+                if let Some(environment) = &lighting.environment {
+                    if pool.environment(environment.map).is_none() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "set_lighting references missing environment pool slot {}",
+                                environment.map
+                            ),
+                        });
+                    }
+                }
+            }
             if let OpV2::DrawMesh3D(mesh) = op {
-                if pool.mesh(mesh.mesh).is_none() {
+                let Some(mesh_resource) = pool.mesh(mesh.mesh) else {
                     return Err(IrError::InvalidOpV2 {
                         op_index,
                         message: format!(
@@ -1168,6 +1215,45 @@ impl ProgramV2 {
                             mesh.mesh
                         ),
                     });
+                };
+                for (label, texture_id) in [
+                    ("base_color_texture", mesh.material.base_color_texture),
+                    (
+                        "metallic_roughness_texture",
+                        mesh.material.metallic_roughness_texture,
+                    ),
+                    ("normal_map", mesh.material.normal_map),
+                ] {
+                    if let Some(texture_id) = texture_id {
+                        if pool.texture(texture_id).is_none() {
+                            return Err(IrError::InvalidOpV2 {
+                                op_index,
+                                message: format!(
+                                    "draw_mesh3d {label} references missing texture pool slot {texture_id}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                if mesh.material.normal_map.is_some() {
+                    if mesh_resource.texcoords.is_empty() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "draw_mesh3d normal_map requires mesh {} to have per-vertex texcoords",
+                                mesh.mesh
+                            ),
+                        });
+                    }
+                    if mesh_resource.normals.is_empty() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "draw_mesh3d normal_map requires mesh {} to have per-vertex normals",
+                                mesh.mesh
+                            ),
+                        });
+                    }
                 }
             }
             if let OpV2::DrawCustom3D(draw) = op {
@@ -1366,6 +1452,17 @@ fn validate_lighting(op_index: usize, lighting: &LightingV2) -> Result<(), IrErr
             ),
         });
     }
+    if let Some(environment) = &lighting.environment {
+        if !environment.intensity.is_finite() || environment.intensity < 0.0 {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "set_lighting environment intensity must be finite and >= 0, found {}",
+                    environment.intensity
+                ),
+            });
+        }
+    }
     if let Some(dir) = &lighting.directional {
         for (component, value) in dir.dir.iter().enumerate() {
             if !value.is_finite() {
@@ -1491,6 +1588,15 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
                 ),
             });
         }
+    }
+    if !material.normal_scale.is_finite() || material.normal_scale < 0.0 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_mesh3d normal_scale must be finite and >= 0, found {}",
+                material.normal_scale
+            ),
+        });
     }
     Ok(())
 }
@@ -2310,8 +2416,8 @@ impl GlyphAtlasV2 {
     }
 }
 
-/// A static or dynamic mesh resource: vertex/index buffers with optional normals
-/// and texture coordinates.
+/// A static or dynamic mesh resource: vertex/index buffers with optional
+/// normals, texture coordinates, and tangent frames.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshV2 {
     /// Pool slot index.
@@ -2324,12 +2430,18 @@ pub struct MeshV2 {
     pub normals: Vec<[f64; 3]>,
     /// Optional per-vertex texture coordinates (empty or same length as `vertices`).
     pub texcoords: Vec<[f64; 2]>,
-    /// SHA-256 content address over the vertex/index/normal/texcoord streams.
+    /// Optional per-vertex tangent frames `[x, y, z, sign]` (empty or same
+    /// length as `vertices`). Missing tangents are computed deterministically
+    /// from positions, texcoords, and normals when a normal map is attached.
+    pub tangents: Vec<[f64; 4]>,
+    /// SHA-256 content address over the vertex/index/normal/texcoord/tangent
+    /// streams.
     pub sha256: [u8; 32],
 }
 
 impl MeshV2 {
-    /// Constructs a validated mesh, computing its SHA-256 content ID.
+    /// Constructs a validated mesh with no explicit tangents, computing its
+    /// SHA-256 content ID.
     pub fn new(
         id: u32,
         vertices: Vec<[f64; 3]>,
@@ -2337,13 +2449,26 @@ impl MeshV2 {
         normals: Vec<[f64; 3]>,
         texcoords: Vec<[f64; 2]>,
     ) -> Result<Self, IrError> {
+        Self::with_tangents(id, vertices, indices, normals, texcoords, Vec::new())
+    }
+
+    /// Constructs a validated mesh with explicit tangent frames.
+    pub fn with_tangents(
+        id: u32,
+        vertices: Vec<[f64; 3]>,
+        indices: Vec<u32>,
+        normals: Vec<[f64; 3]>,
+        texcoords: Vec<[f64; 2]>,
+        tangents: Vec<[f64; 4]>,
+    ) -> Result<Self, IrError> {
         let mesh = Self {
             id,
-            sha256: mesh_hash(&vertices, &indices, &normals, &texcoords),
+            sha256: mesh_hash(&vertices, &indices, &normals, &texcoords, &tangents),
             vertices,
             indices,
             normals,
             texcoords,
+            tangents,
         };
         mesh.validate()?;
         Ok(mesh)
@@ -2369,6 +2494,11 @@ impl MeshV2 {
                 ),
             });
         }
+        if !self.tangents.is_empty() && self.tangents.len() != self.vertices.len() {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("mesh {} tangent count does not match vertex count", self.id),
+            });
+        }
         for vertex in &self.vertices {
             if vertex.iter().any(|value| !value.is_finite()) {
                 return Err(IrError::InvalidResourceV2 {
@@ -2387,6 +2517,15 @@ impl MeshV2 {
             if texcoord.iter().any(|value| !value.is_finite()) {
                 return Err(IrError::InvalidResourceV2 {
                     message: format!("mesh {} has a non-finite texcoord", self.id),
+                });
+            }
+        }
+        for tangent in &self.tangents {
+            if tangent.iter().any(|value| !value.is_finite())
+                || (tangent[3] != 1.0 && tangent[3] != -1.0)
+            {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!("mesh {} tangent must be finite with sign +1 or -1", self.id),
                 });
             }
         }
@@ -2409,6 +2548,7 @@ impl MeshV2 {
             &self.indices,
             &self.normals,
             &self.texcoords,
+            &self.tangents,
         );
         if digest != self.sha256 {
             return Err(IrError::InvalidResourceV2 {
@@ -2674,11 +2814,253 @@ fn curve_lut_hash(size: u32, values: &[[f64; 4]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// A content-addressed HDR environment resource: linear equirectangular source
+/// radiance plus deterministic precomputed diffuse irradiance, GGX prefiltered
+/// specular cube maps, and split-sum BRDF lookup table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentV2 {
+    /// Pool slot index (must equal the position in [`ResourcePoolV2::environments`]).
+    pub id: u32,
+    /// Source equirectangular image width in pixels.
+    pub width: u32,
+    /// Source equirectangular image height in pixels.
+    pub height: u32,
+    /// Linear equirectangular source radiance (`width * height`, row-major).
+    pub source: Vec<[f32; 3]>,
+    /// Diffuse irradiance cube map (`6 * ENV_IRRADIANCE_SIZE^2` RGBA texels).
+    pub irradiance: Vec<[f32; 4]>,
+    /// GGX prefiltered specular cube map atlas (`ENV_PREFILTER_LEVELS * 6 *
+    /// ENV_PREFILTER_SIZE^2` RGBA texels).
+    pub prefilter: Vec<[f32; 4]>,
+    /// Split-sum BRDF integration LUT (`ENV_BRDF_SIZE^2` RG texels).
+    pub brdf_lut: Vec<[f32; 2]>,
+    /// SHA-256 content address over dimensions and all float tables.
+    pub sha256: [u8; 32],
+}
+
+fn environment_hash(
+    width: u32,
+    height: u32,
+    source: &[[f32; 3]],
+    irradiance: &[[f32; 4]],
+    prefilter: &[[f32; 4]],
+    brdf_lut: &[[f32; 2]],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    for pixel in source {
+        for value in pixel {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    for pixel in irradiance.iter().chain(prefilter.iter()) {
+        for value in pixel {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    for pair in brdf_lut {
+        for value in pair {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
+impl EnvironmentV2 {
+    /// Builds an environment resource from linear equirectangular source
+    /// radiance, precomputing deterministic irradiance/prefilter/BRDF tables.
+    pub fn new(id: u32, width: u32, height: u32, source: Vec<[f32; 3]>) -> Result<Self, IrError> {
+        if width == 0 || height == 0 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("environment {id} has zero dimension {width}x{height}"),
+            });
+        }
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or_else(|| IrError::InvalidResourceV2 {
+                message: format!("environment {id} dimensions overflow usize"),
+            })?;
+        if source.len() != expected {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "environment {id} has {} source pixels, expected {expected} for {width}x{height}",
+                    source.len()
+                ),
+            });
+        }
+        for (index, pixel) in source.iter().enumerate() {
+            if pixel.iter().any(|value| !value.is_finite() || *value < 0.0) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "environment {id} source pixel {index} must be finite and >= 0"
+                    ),
+                });
+            }
+        }
+        let (irradiance, prefilter, brdf_lut) =
+            crate::ibl::precompute_environment_maps(width, height, &source);
+        let sha256 = environment_hash(width, height, &source, &irradiance, &prefilter, &brdf_lut);
+        let env = Self {
+            id,
+            width,
+            height,
+            source,
+            irradiance,
+            prefilter,
+            brdf_lut,
+            sha256,
+        };
+        env.validate()?;
+        Ok(env)
+    }
+
+    /// Reconstructs an environment resource from decoded parts.
+    pub fn from_parts(
+        id: u32,
+        width: u32,
+        height: u32,
+        source: Vec<[f32; 3]>,
+        irradiance: Vec<[f32; 4]>,
+        prefilter: Vec<[f32; 4]>,
+        brdf_lut: Vec<[f32; 2]>,
+    ) -> Result<Self, IrError> {
+        let sha256 = environment_hash(width, height, &source, &irradiance, &prefilter, &brdf_lut);
+        let env = Self {
+            id,
+            width,
+            height,
+            source,
+            irradiance,
+            prefilter,
+            brdf_lut,
+            sha256,
+        };
+        env.validate()?;
+        Ok(env)
+    }
+
+    /// Validates dimensions, table sizes, finite non-negative radiance values,
+    /// and the SHA-256 content address.
+    pub fn validate(&self) -> Result<(), IrError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "environment {} has zero dimension {}x{}",
+                    self.id, self.width, self.height
+                ),
+            });
+        }
+        let source_len = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .ok_or_else(|| IrError::InvalidResourceV2 {
+                message: format!("environment {} dimensions overflow usize", self.id),
+            })?;
+        if self.source.len() != source_len {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "environment {} source length {} does not match {}x{}",
+                    self.id,
+                    self.source.len(),
+                    self.width,
+                    self.height
+                ),
+            });
+        }
+        let face_texels =
+            ENV_CUBE_FACES * (ENV_IRRADIANCE_SIZE as usize) * (ENV_IRRADIANCE_SIZE as usize);
+        if self.irradiance.len() != face_texels {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "environment {} irradiance length {} does not match {face_texels}",
+                    self.id,
+                    self.irradiance.len()
+                ),
+            });
+        }
+        let prefilter_len = ENV_PREFILTER_LEVELS as usize
+            * ENV_CUBE_FACES
+            * (ENV_PREFILTER_SIZE as usize)
+            * (ENV_PREFILTER_SIZE as usize);
+        if self.prefilter.len() != prefilter_len {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "environment {} prefilter length {} does not match {prefilter_len}",
+                    self.id,
+                    self.prefilter.len()
+                ),
+            });
+        }
+        let brdf_len = (ENV_BRDF_SIZE as usize) * (ENV_BRDF_SIZE as usize);
+        if self.brdf_lut.len() != brdf_len {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!(
+                    "environment {} BRDF LUT length {} does not match {brdf_len}",
+                    self.id,
+                    self.brdf_lut.len()
+                ),
+            });
+        }
+        for pixel in &self.source {
+            if pixel.iter().any(|value| !value.is_finite() || *value < 0.0) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "environment {} source has non-finite/negative radiance",
+                        self.id
+                    ),
+                });
+            }
+        }
+        for pixel in self.irradiance.iter().chain(self.prefilter.iter()) {
+            if pixel.iter().any(|value| !value.is_finite() || *value < 0.0) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "environment {} lookup table has non-finite/negative radiance",
+                        self.id
+                    ),
+                });
+            }
+        }
+        for pair in &self.brdf_lut {
+            if pair.iter().any(|value| !value.is_finite() || *value < 0.0) {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "environment {} BRDF LUT has non-finite/negative entry",
+                        self.id
+                    ),
+                });
+            }
+        }
+        let digest = environment_hash(
+            self.width,
+            self.height,
+            &self.source,
+            &self.irradiance,
+            &self.prefilter,
+            &self.brdf_lut,
+        );
+        if digest != self.sha256 {
+            return Err(IrError::InvalidResourceV2 {
+                message: format!("environment {} SHA-256 content address mismatch", self.id),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Shared content-addressed resource pool for v0.2 frame programs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResourcePoolV2 {
     /// Texture resources indexed by pool slot.
     pub textures: Vec<TextureV2>,
+    /// HDR environment resources indexed by pool slot.
+    pub environments: Vec<EnvironmentV2>,
     /// Glyph atlas resources indexed by pool slot.
     pub glyph_atlases: Vec<GlyphAtlasV2>,
     /// Mesh resources indexed by pool slot.
@@ -2706,6 +3088,14 @@ impl ResourcePoolV2 {
         usize::try_from(id)
             .ok()
             .and_then(|slot| self.textures.get(slot))
+    }
+
+    /// Returns the HDR environment at pool slot `id`, if present.
+    #[must_use]
+    pub fn environment(&self, id: u32) -> Option<&EnvironmentV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.environments.get(slot))
     }
 
     /// Returns the glyph atlas at pool slot `id`, if present.
@@ -2771,6 +3161,20 @@ impl ResourcePoolV2 {
                 });
             }
             texture.validate()?;
+        }
+        for (slot, environment) in self.environments.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "environment pool exceeds u32 slot indices".to_string(),
+            })?;
+            if environment.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "environment slot {slot} has id {}, expected {expected}",
+                        environment.id
+                    ),
+                });
+            }
+            environment.validate()?;
         }
         for (slot, atlas) in self.glyph_atlases.iter().enumerate() {
             let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
@@ -2865,6 +3269,7 @@ fn mesh_hash(
     indices: &[u32],
     normals: &[[f64; 3]],
     texcoords: &[[f64; 2]],
+    tangents: &[[f64; 4]],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update((vertices.len() as u64).to_le_bytes());
@@ -2886,6 +3291,12 @@ fn mesh_hash(
     hasher.update((texcoords.len() as u64).to_le_bytes());
     for texcoord in texcoords {
         for coordinate in texcoord {
+            hasher.update(coordinate.to_bits().to_le_bytes());
+        }
+    }
+    hasher.update((tangents.len() as u64).to_le_bytes());
+    for tangent in tangents {
+        for coordinate in tangent {
             hasher.update(coordinate.to_bits().to_le_bytes());
         }
     }
@@ -2914,175 +3325,7 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
     write_u32(&mut out, op_count);
 
     for op in &program.ops {
-        match op {
-            OpV2::Clear { rgb } => {
-                out.push(OPCODE_V2_CLEAR);
-                out.extend_from_slice(rgb);
-            }
-            OpV2::FillSpan { offset, count, rgb } => {
-                out.push(OPCODE_V2_FILL_SPAN);
-                write_u64(&mut out, usize_to_u64(*offset, "fill_span offset")?);
-                write_u64(&mut out, usize_to_u64(*count, "fill_span count")?);
-                out.extend_from_slice(rgb);
-            }
-            OpV2::BlitRect { x, y, w, h, rgb } => {
-                out.push(OPCODE_V2_BLIT_RECT);
-                write_u32(&mut out, *x);
-                write_u32(&mut out, *y);
-                write_u32(&mut out, *w);
-                write_u32(&mut out, *h);
-                out.extend_from_slice(rgb);
-            }
-            OpV2::BlitPixels {
-                offset,
-                stride,
-                w,
-                h,
-                pixels,
-            } => {
-                out.push(OPCODE_V2_BLIT_PIXELS);
-                write_u64(&mut out, usize_to_u64(*offset, "blit_pixels offset")?);
-                write_u64(&mut out, usize_to_u64(*stride, "blit_pixels stride")?);
-                write_u32(&mut out, *w);
-                write_u32(&mut out, *h);
-                write_u64(
-                    &mut out,
-                    usize_to_u64(pixels.len(), "blit_pixels byte_len")?,
-                );
-                out.extend_from_slice(pixels);
-            }
-            OpV2::SetCamera(camera) => {
-                out.push(OPCODE_V2_SET_CAMERA);
-                for value in camera.pos {
-                    write_f64(&mut out, value);
-                }
-                for value in camera.target {
-                    write_f64(&mut out, value);
-                }
-                for value in camera.up {
-                    write_f64(&mut out, value);
-                }
-                write_f64(&mut out, camera.fov_deg);
-                write_f64(&mut out, camera.near);
-                write_f64(&mut out, camera.far);
-            }
-            OpV2::SetVelocity { corners } => {
-                out.push(OPCODE_V2_SET_VELOCITY);
-                for corner in corners {
-                    write_f64(&mut out, corner[0]);
-                    write_f64(&mut out, corner[1]);
-                }
-            }
-            OpV2::DrawQuad3D(quad) => {
-                out.push(OPCODE_V2_DRAW_QUAD3D);
-                for corner in quad.corners {
-                    for value in corner {
-                        write_f64(&mut out, value);
-                    }
-                }
-                write_opt_u32(&mut out, quad.texture);
-                out.extend_from_slice(&quad.tint);
-                out.push(quad.opacity);
-                out.push(quad.blend.to_u8());
-                write_opt_u32(&mut out, quad.mask);
-                out.push(quad.mask_mode.to_u8());
-                out.push(u8::from(quad.depth_test));
-            }
-            OpV2::SetLighting(lighting) => {
-                out.push(OPCODE_V2_SET_LIGHTING);
-                match &lighting.directional {
-                    Some(dir) => {
-                        out.push(1);
-                        for value in dir.dir {
-                            write_f64(&mut out, value);
-                        }
-                        for value in dir.color {
-                            write_f64(&mut out, value);
-                        }
-                        write_f64(&mut out, dir.intensity);
-                        out.push(u8::from(dir.cast_shadow));
-                    }
-                    None => out.push(0),
-                }
-                for value in lighting.ambient.color {
-                    write_f64(&mut out, value);
-                }
-                write_f64(&mut out, lighting.ambient.intensity);
-                write_u32(&mut out, lighting.shadow_map_size);
-            }
-            OpV2::DrawMesh3D(mesh) => {
-                out.push(OPCODE_V2_DRAW_MESH3D);
-                write_u32(&mut out, mesh.mesh);
-                for row in mesh.transform {
-                    for value in row {
-                        write_f64(&mut out, value);
-                    }
-                }
-                for value in mesh.material.base_color {
-                    write_f64(&mut out, value);
-                }
-                write_f64(&mut out, mesh.material.metallic);
-                write_f64(&mut out, mesh.material.roughness);
-                for value in mesh.material.emissive {
-                    write_f64(&mut out, value);
-                }
-                out.push(mesh.opacity);
-                out.push(u8::from(mesh.depth_test));
-            }
-            OpV2::DrawCustom3D(draw) => {
-                out.push(OPCODE_V2_DRAW_CUSTOM3D);
-                write_u32(&mut out, draw.shader);
-                write_u32(&mut out, draw.instances);
-                write_u64(&mut out, draw.seed);
-                for value in draw.bounds_min {
-                    write_f64(&mut out, value);
-                }
-                for value in draw.bounds_max {
-                    write_f64(&mut out, value);
-                }
-                write_f64(&mut out, draw.size_world);
-                write_f64(&mut out, draw.speed);
-                for slot in &draw.params {
-                    for value in slot {
-                        write_f64(&mut out, *value);
-                    }
-                }
-                out.push(u8::from(draw.depth_test));
-            }
-            OpV2::CompositeTarget {
-                source,
-                blend,
-                opacity,
-                matte,
-            } => {
-                out.push(OPCODE_V2_COMPOSITE_TARGET);
-                write_u32(&mut out, *source);
-                out.push(blend.to_u8());
-                out.push(*opacity);
-                out.push(matte.to_u8());
-            }
-            OpV2::PushTarget => {
-                out.push(OPCODE_V2_PUSH_TARGET);
-            }
-            OpV2::PopTarget => {
-                out.push(OPCODE_V2_POP_TARGET);
-            }
-            OpV2::PostOp(post_op) => {
-                out.push(OPCODE_V2_POST_OP);
-                encode_post_op(&mut out, post_op);
-            }
-            OpV2::BeginShutter {
-                samples,
-                background,
-            } => {
-                out.push(OPCODE_V2_BEGIN_SHUTTER);
-                write_u32(&mut out, *samples);
-                out.extend_from_slice(background);
-            }
-            OpV2::EndShutterSample => {
-                out.push(OPCODE_V2_END_SHUTTER_SAMPLE);
-            }
-        }
+        encode_op_v2_into(&mut out, op)?;
     }
 
     if out.len() > MAX_V2_PROGRAM_BYTES {
@@ -3092,6 +3335,196 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
         });
     }
     Ok(out)
+}
+
+/// Encodes a single validated v0.2 instruction (including its opcode tag) into bytes.
+pub fn encode_op_v2(op: &OpV2) -> Result<Vec<u8>, IrError> {
+    let mut out = Vec::new();
+    encode_op_v2_into(&mut out, op)?;
+    Ok(out)
+}
+
+fn encode_op_v2_into(out: &mut Vec<u8>, op: &OpV2) -> Result<(), IrError> {
+    match op {
+        OpV2::Clear { rgb } => {
+            out.push(OPCODE_V2_CLEAR);
+            out.extend_from_slice(rgb);
+        }
+        OpV2::FillSpan { offset, count, rgb } => {
+            out.push(OPCODE_V2_FILL_SPAN);
+            write_u64(out, usize_to_u64(*offset, "fill_span offset")?);
+            write_u64(out, usize_to_u64(*count, "fill_span count")?);
+            out.extend_from_slice(rgb);
+        }
+        OpV2::BlitRect { x, y, w, h, rgb } => {
+            out.push(OPCODE_V2_BLIT_RECT);
+            write_u32(out, *x);
+            write_u32(out, *y);
+            write_u32(out, *w);
+            write_u32(out, *h);
+            out.extend_from_slice(rgb);
+        }
+        OpV2::BlitPixels {
+            offset,
+            stride,
+            w,
+            h,
+            pixels,
+        } => {
+            out.push(OPCODE_V2_BLIT_PIXELS);
+            write_u64(out, usize_to_u64(*offset, "blit_pixels offset")?);
+            write_u64(out, usize_to_u64(*stride, "blit_pixels stride")?);
+            write_u32(out, *w);
+            write_u32(out, *h);
+            write_u64(out, usize_to_u64(pixels.len(), "blit_pixels byte_len")?);
+            out.extend_from_slice(pixels);
+        }
+        OpV2::SetCamera(camera) => {
+            out.push(OPCODE_V2_SET_CAMERA);
+            for value in camera.pos {
+                write_f64(out, value);
+            }
+            for value in camera.target {
+                write_f64(out, value);
+            }
+            for value in camera.up {
+                write_f64(out, value);
+            }
+            write_f64(out, camera.fov_deg);
+            write_f64(out, camera.near);
+            write_f64(out, camera.far);
+        }
+        OpV2::SetVelocity { corners } => {
+            out.push(OPCODE_V2_SET_VELOCITY);
+            for corner in corners {
+                write_f64(out, corner[0]);
+                write_f64(out, corner[1]);
+            }
+        }
+        OpV2::DrawQuad3D(quad) => {
+            out.push(OPCODE_V2_DRAW_QUAD3D);
+            for corner in quad.corners {
+                for value in corner {
+                    write_f64(out, value);
+                }
+            }
+            write_opt_u32(out, quad.texture);
+            out.extend_from_slice(&quad.tint);
+            out.push(quad.opacity);
+            out.push(quad.blend.to_u8());
+            write_opt_u32(out, quad.mask);
+            out.push(quad.mask_mode.to_u8());
+            out.push(u8::from(quad.depth_test));
+        }
+        OpV2::SetLighting(lighting) => {
+            out.push(OPCODE_V2_SET_LIGHTING);
+            match &lighting.directional {
+                Some(dir) => {
+                    out.push(1);
+                    for value in dir.dir {
+                        write_f64(out, value);
+                    }
+                    for value in dir.color {
+                        write_f64(out, value);
+                    }
+                    write_f64(out, dir.intensity);
+                    out.push(u8::from(dir.cast_shadow));
+                }
+                None => out.push(0),
+            }
+            for value in lighting.ambient.color {
+                write_f64(out, value);
+            }
+            write_f64(out, lighting.ambient.intensity);
+            write_u32(out, lighting.shadow_map_size);
+            match &lighting.environment {
+                Some(environment) => {
+                    out.push(1);
+                    write_u32(out, environment.map);
+                    write_f64(out, environment.intensity);
+                }
+                None => out.push(0),
+            }
+        }
+        OpV2::DrawMesh3D(mesh) => {
+            out.push(OPCODE_V2_DRAW_MESH3D);
+            write_u32(out, mesh.mesh);
+            for row in mesh.transform {
+                for value in row {
+                    write_f64(out, value);
+                }
+            }
+            for value in mesh.material.base_color {
+                write_f64(out, value);
+            }
+            write_f64(out, mesh.material.metallic);
+            write_f64(out, mesh.material.roughness);
+            for value in mesh.material.emissive {
+                write_f64(out, value);
+            }
+            out.push(mesh.opacity);
+            out.push(u8::from(mesh.depth_test));
+            write_opt_u32(out, mesh.material.base_color_texture);
+            write_opt_u32(out, mesh.material.metallic_roughness_texture);
+            write_opt_u32(out, mesh.material.normal_map);
+            write_f64(out, mesh.material.normal_scale);
+        }
+        OpV2::DrawCustom3D(draw) => {
+            out.push(OPCODE_V2_DRAW_CUSTOM3D);
+            write_u32(out, draw.shader);
+            write_u32(out, draw.instances);
+            write_u64(out, draw.seed);
+            for value in draw.bounds_min {
+                write_f64(out, value);
+            }
+            for value in draw.bounds_max {
+                write_f64(out, value);
+            }
+            write_f64(out, draw.size_world);
+            write_f64(out, draw.speed);
+            for slot in &draw.params {
+                for value in slot {
+                    write_f64(out, *value);
+                }
+            }
+            out.push(u8::from(draw.depth_test));
+        }
+        OpV2::CompositeTarget {
+            source,
+            blend,
+            opacity,
+            matte,
+        } => {
+            out.push(OPCODE_V2_COMPOSITE_TARGET);
+            write_u32(out, *source);
+            out.push(blend.to_u8());
+            out.push(*opacity);
+            out.push(matte.to_u8());
+        }
+        OpV2::PushTarget => {
+            out.push(OPCODE_V2_PUSH_TARGET);
+        }
+        OpV2::PopTarget => {
+            out.push(OPCODE_V2_POP_TARGET);
+        }
+        OpV2::PostOp(post_op) => {
+            out.push(OPCODE_V2_POST_OP);
+            encode_post_op(out, post_op);
+        }
+        OpV2::BeginShutter {
+            samples,
+            background,
+        } => {
+            out.push(OPCODE_V2_BEGIN_SHUTTER);
+            write_u32(out, *samples);
+            out.extend_from_slice(background);
+        }
+        OpV2::EndShutterSample => {
+            out.push(OPCODE_V2_END_SHUTTER_SAMPLE);
+        }
+    }
+
+    Ok(())
 }
 
 /// Decodes canonical `.rbc` v0.2 bytes into a validated [`ProgramV2`].
@@ -3140,326 +3573,7 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
 
     let mut ops = Vec::with_capacity(op_count_usize);
     for op_index in 0..op_count_usize {
-        let tag_offset = cursor.position();
-        let tag = cursor.read_u8("opcode tag")?;
-        let op = match tag {
-            OPCODE_V2_CLEAR => {
-                let rgb = cursor.read_array::<3>("clear rgb")?;
-                OpV2::Clear { rgb }
-            }
-            OPCODE_V2_FILL_SPAN => {
-                let offset = cursor.read_usize("fill_span offset")?;
-                let count = cursor.read_usize("fill_span count")?;
-                let rgb = cursor.read_array::<3>("fill_span rgb")?;
-                OpV2::FillSpan { offset, count, rgb }
-            }
-            OPCODE_V2_BLIT_RECT => {
-                let x = cursor.read_u32("blit_rect x")?;
-                let y = cursor.read_u32("blit_rect y")?;
-                let w = cursor.read_u32("blit_rect w")?;
-                let h = cursor.read_u32("blit_rect h")?;
-                let rgb = cursor.read_array::<3>("blit_rect rgb")?;
-                OpV2::BlitRect { x, y, w, h, rgb }
-            }
-            OPCODE_V2_BLIT_PIXELS => {
-                let offset = cursor.read_usize("blit_pixels offset")?;
-                let stride = cursor.read_usize("blit_pixels stride")?;
-                let w = cursor.read_u32("blit_pixels w")?;
-                let h = cursor.read_u32("blit_pixels h")?;
-                let byte_len_u64 = cursor.read_u64("blit_pixels byte_len")?;
-                let byte_len =
-                    usize::try_from(byte_len_u64).map_err(|_| IrError::IntegerOutOfRange {
-                        value: byte_len_u64,
-                        context: "blit_pixels byte_len",
-                    })?;
-                if byte_len > cursor.remaining() {
-                    return Err(IrError::UnexpectedEof {
-                        context: "blit_pixels pixel data",
-                        offset: cursor.position(),
-                    });
-                }
-                let pixels = cursor.read_bytes(byte_len)?.to_vec();
-                OpV2::BlitPixels {
-                    offset,
-                    stride,
-                    w,
-                    h,
-                    pixels,
-                }
-            }
-            OPCODE_V2_SET_CAMERA => {
-                let pos = [
-                    cursor.read_f64("set_camera pos.x")?,
-                    cursor.read_f64("set_camera pos.y")?,
-                    cursor.read_f64("set_camera pos.z")?,
-                ];
-                let target = [
-                    cursor.read_f64("set_camera target.x")?,
-                    cursor.read_f64("set_camera target.y")?,
-                    cursor.read_f64("set_camera target.z")?,
-                ];
-                let up = [
-                    cursor.read_f64("set_camera up.x")?,
-                    cursor.read_f64("set_camera up.y")?,
-                    cursor.read_f64("set_camera up.z")?,
-                ];
-                let fov_deg = cursor.read_f64("set_camera fov_deg")?;
-                let near = cursor.read_f64("set_camera near")?;
-                let far = cursor.read_f64("set_camera far")?;
-                OpV2::SetCamera(CameraV2 {
-                    pos,
-                    target,
-                    up,
-                    fov_deg,
-                    near,
-                    far,
-                })
-            }
-            OPCODE_V2_SET_VELOCITY => {
-                let mut corners = [[0.0_f64; 2]; 4];
-                for corner in &mut corners {
-                    corner[0] = cursor.read_f64("set_velocity corner.x")?;
-                    corner[1] = cursor.read_f64("set_velocity corner.y")?;
-                }
-                OpV2::SetVelocity { corners }
-            }
-            OPCODE_V2_DRAW_QUAD3D => {
-                let mut corners = [[0.0_f64; 3]; 4];
-                for corner in &mut corners {
-                    for coordinate in corner.iter_mut() {
-                        *coordinate = cursor.read_f64("draw_quad3d corner")?;
-                    }
-                }
-                let texture = read_opt_u32(&mut cursor, op_index, "draw_quad3d texture")?;
-                let tint = cursor.read_array::<4>("draw_quad3d tint")?;
-                let opacity = cursor.read_u8("draw_quad3d opacity")?;
-                let blend_byte = cursor.read_u8("draw_quad3d blend")?;
-                let blend = BlendMode::from_u8(blend_byte).ok_or_else(|| IrError::InvalidOpV2 {
-                    op_index,
-                    message: format!("draw_quad3d has unknown blend mode byte {blend_byte}"),
-                })?;
-                let mask = read_opt_u32(&mut cursor, op_index, "draw_quad3d mask")?;
-                let mask_byte = cursor.read_u8("draw_quad3d mask_mode")?;
-                let mask_mode =
-                    MaskMode::from_u8(mask_byte).ok_or_else(|| IrError::InvalidOpV2 {
-                        op_index,
-                        message: format!("draw_quad3d has unknown mask mode byte {mask_byte}"),
-                    })?;
-                let depth_byte = cursor.read_u8("draw_quad3d depth_test")?;
-                let depth_test = match depth_byte {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(IrError::InvalidOpV2 {
-                            op_index,
-                            message: format!("draw_quad3d depth_test byte {other} must be 0 or 1"),
-                        });
-                    }
-                };
-                OpV2::DrawQuad3D(DrawQuad3DV2 {
-                    corners,
-                    texture,
-                    tint,
-                    opacity,
-                    blend,
-                    mask,
-                    mask_mode,
-                    depth_test,
-                })
-            }
-            OPCODE_V2_COMPOSITE_TARGET => {
-                let source = cursor.read_u32("composite_target source")?;
-                let blend_byte = cursor.read_u8("composite_target blend")?;
-                let blend = BlendMode::from_u8(blend_byte).ok_or_else(|| IrError::InvalidOpV2 {
-                    op_index,
-                    message: format!("composite_target has unknown blend mode byte {blend_byte}"),
-                })?;
-                let opacity = cursor.read_u8("composite_target opacity")?;
-                let matte_byte = cursor.read_u8("composite_target matte")?;
-                let matte = MatteMode::from_u8(matte_byte).ok_or_else(|| IrError::InvalidOpV2 {
-                    op_index,
-                    message: format!("composite_target has unknown matte mode byte {matte_byte}"),
-                })?;
-                OpV2::CompositeTarget {
-                    source,
-                    blend,
-                    opacity,
-                    matte,
-                }
-            }
-            OPCODE_V2_SET_LIGHTING => {
-                let has_directional = cursor.read_u8("set_lighting directional presence")?;
-                let directional = match has_directional {
-                    0 => None,
-                    1 => {
-                        let dir = [
-                            cursor.read_f64("set_lighting dir.x")?,
-                            cursor.read_f64("set_lighting dir.y")?,
-                            cursor.read_f64("set_lighting dir.z")?,
-                        ];
-                        let color = [
-                            cursor.read_f64("set_lighting color.r")?,
-                            cursor.read_f64("set_lighting color.g")?,
-                            cursor.read_f64("set_lighting color.b")?,
-                        ];
-                        let intensity = cursor.read_f64("set_lighting intensity")?;
-                        let cast_byte = cursor.read_u8("set_lighting cast_shadow")?;
-                        let cast_shadow = match cast_byte {
-                            0 => false,
-                            1 => true,
-                            other => {
-                                return Err(IrError::InvalidOpV2 {
-                                    op_index,
-                                    message: format!(
-                                        "set_lighting cast_shadow byte {other} must be 0 or 1"
-                                    ),
-                                });
-                            }
-                        };
-                        Some(DirectionalLightV2 {
-                            dir,
-                            color,
-                            intensity,
-                            cast_shadow,
-                        })
-                    }
-                    other => {
-                        return Err(IrError::InvalidOpV2 {
-                            op_index,
-                            message: format!(
-                                "set_lighting directional presence byte {other} must be 0 or 1"
-                            ),
-                        });
-                    }
-                };
-                let ambient_color = [
-                    cursor.read_f64("set_lighting ambient.r")?,
-                    cursor.read_f64("set_lighting ambient.g")?,
-                    cursor.read_f64("set_lighting ambient.b")?,
-                ];
-                let ambient_intensity = cursor.read_f64("set_lighting ambient.intensity")?;
-                let shadow_map_size = cursor.read_u32("set_lighting shadow_map_size")?;
-                OpV2::SetLighting(LightingV2 {
-                    directional,
-                    ambient: AmbientLightV2 {
-                        color: ambient_color,
-                        intensity: ambient_intensity,
-                    },
-                    shadow_map_size,
-                })
-            }
-            OPCODE_V2_DRAW_MESH3D => {
-                let mesh = cursor.read_u32("draw_mesh3d mesh")?;
-                let mut transform = [[0.0_f64; 4]; 4];
-                for row in &mut transform {
-                    for value in row.iter_mut() {
-                        *value = cursor.read_f64("draw_mesh3d transform")?;
-                    }
-                }
-                let base_color = [
-                    cursor.read_f64("draw_mesh3d base_color.r")?,
-                    cursor.read_f64("draw_mesh3d base_color.g")?,
-                    cursor.read_f64("draw_mesh3d base_color.b")?,
-                ];
-                let metallic = cursor.read_f64("draw_mesh3d metallic")?;
-                let roughness = cursor.read_f64("draw_mesh3d roughness")?;
-                let emissive = [
-                    cursor.read_f64("draw_mesh3d emissive.r")?,
-                    cursor.read_f64("draw_mesh3d emissive.g")?,
-                    cursor.read_f64("draw_mesh3d emissive.b")?,
-                ];
-                let opacity = cursor.read_u8("draw_mesh3d opacity")?;
-                let depth_byte = cursor.read_u8("draw_mesh3d depth_test")?;
-                let depth_test = match depth_byte {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(IrError::InvalidOpV2 {
-                            op_index,
-                            message: format!("draw_mesh3d depth_test byte {other} must be 0 or 1"),
-                        });
-                    }
-                };
-                OpV2::DrawMesh3D(DrawMesh3DV2 {
-                    mesh,
-                    transform,
-                    material: PbrMaterialV2 {
-                        base_color,
-                        metallic,
-                        roughness,
-                        emissive,
-                    },
-                    opacity,
-                    depth_test,
-                })
-            }
-            OPCODE_V2_DRAW_CUSTOM3D => {
-                let shader = cursor.read_u32("draw_custom3d shader")?;
-                let instances = cursor.read_u32("draw_custom3d instances")?;
-                let seed = cursor.read_u64("draw_custom3d seed")?;
-                let bounds_min = [
-                    cursor.read_f64("draw_custom3d bounds_min.x")?,
-                    cursor.read_f64("draw_custom3d bounds_min.y")?,
-                    cursor.read_f64("draw_custom3d bounds_min.z")?,
-                ];
-                let bounds_max = [
-                    cursor.read_f64("draw_custom3d bounds_max.x")?,
-                    cursor.read_f64("draw_custom3d bounds_max.y")?,
-                    cursor.read_f64("draw_custom3d bounds_max.z")?,
-                ];
-                let size_world = cursor.read_f64("draw_custom3d size_world")?;
-                let speed = cursor.read_f64("draw_custom3d speed")?;
-                let mut params = [[0.0_f64; 4]; 4];
-                for slot in &mut params {
-                    for value in slot.iter_mut() {
-                        *value = cursor.read_f64("draw_custom3d params")?;
-                    }
-                }
-                let depth_byte = cursor.read_u8("draw_custom3d depth_test")?;
-                let depth_test = match depth_byte {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(IrError::InvalidOpV2 {
-                            op_index,
-                            message: format!(
-                                "draw_custom3d depth_test byte {other} must be 0 or 1"
-                            ),
-                        });
-                    }
-                };
-                OpV2::DrawCustom3D(DrawCustom3DV2 {
-                    shader,
-                    instances,
-                    seed,
-                    bounds_min,
-                    bounds_max,
-                    size_world,
-                    speed,
-                    params,
-                    depth_test,
-                })
-            }
-            OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
-            OPCODE_V2_POP_TARGET => OpV2::PopTarget,
-            OPCODE_V2_POST_OP => OpV2::PostOp(decode_post_op(&mut cursor, op_index)?),
-            OPCODE_V2_BEGIN_SHUTTER => {
-                let samples = cursor.read_u32("begin_shutter samples")?;
-                let background = cursor.read_array::<3>("begin_shutter background")?;
-                OpV2::BeginShutter {
-                    samples,
-                    background,
-                }
-            }
-            OPCODE_V2_END_SHUTTER_SAMPLE => OpV2::EndShutterSample,
-            other => {
-                return Err(IrError::UnknownOpcode {
-                    tag: other,
-                    offset: tag_offset,
-                });
-            }
-        };
-        ops.push(op);
+        ops.push(decode_one_op(&mut cursor, op_index)?);
     }
 
     if cursor.remaining() != 0 {
@@ -3483,6 +3597,367 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
     };
     program.validate()?;
     Ok(program)
+}
+
+/// Decodes a single canonical v0.2 instruction (including its opcode tag) from
+/// exactly `bytes`.
+pub fn decode_op_v2(bytes: &[u8]) -> Result<OpV2, IrError> {
+    let mut cursor = Cursor::new(bytes);
+    let op = decode_one_op(&mut cursor, 0)?;
+    if cursor.remaining() != 0 {
+        return Err(IrError::TrailingBytes {
+            offset: cursor.position(),
+            count: cursor.remaining(),
+        });
+    }
+    Ok(op)
+}
+
+fn decode_one_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<OpV2, IrError> {
+    let tag_offset = cursor.position();
+    let tag = cursor.read_u8("opcode tag")?;
+    let op = match tag {
+        OPCODE_V2_CLEAR => {
+            let rgb = cursor.read_array::<3>("clear rgb")?;
+            OpV2::Clear { rgb }
+        }
+        OPCODE_V2_FILL_SPAN => {
+            let offset = cursor.read_usize("fill_span offset")?;
+            let count = cursor.read_usize("fill_span count")?;
+            let rgb = cursor.read_array::<3>("fill_span rgb")?;
+            OpV2::FillSpan { offset, count, rgb }
+        }
+        OPCODE_V2_BLIT_RECT => {
+            let x = cursor.read_u32("blit_rect x")?;
+            let y = cursor.read_u32("blit_rect y")?;
+            let w = cursor.read_u32("blit_rect w")?;
+            let h = cursor.read_u32("blit_rect h")?;
+            let rgb = cursor.read_array::<3>("blit_rect rgb")?;
+            OpV2::BlitRect { x, y, w, h, rgb }
+        }
+        OPCODE_V2_BLIT_PIXELS => {
+            let offset = cursor.read_usize("blit_pixels offset")?;
+            let stride = cursor.read_usize("blit_pixels stride")?;
+            let w = cursor.read_u32("blit_pixels w")?;
+            let h = cursor.read_u32("blit_pixels h")?;
+            let byte_len_u64 = cursor.read_u64("blit_pixels byte_len")?;
+            let byte_len =
+                usize::try_from(byte_len_u64).map_err(|_| IrError::IntegerOutOfRange {
+                    value: byte_len_u64,
+                    context: "blit_pixels byte_len",
+                })?;
+            if byte_len > cursor.remaining() {
+                return Err(IrError::UnexpectedEof {
+                    context: "blit_pixels pixel data",
+                    offset: cursor.position(),
+                });
+            }
+            let pixels = cursor.read_bytes(byte_len)?.to_vec();
+            OpV2::BlitPixels {
+                offset,
+                stride,
+                w,
+                h,
+                pixels,
+            }
+        }
+        OPCODE_V2_SET_CAMERA => {
+            let pos = [
+                cursor.read_f64("set_camera pos.x")?,
+                cursor.read_f64("set_camera pos.y")?,
+                cursor.read_f64("set_camera pos.z")?,
+            ];
+            let target = [
+                cursor.read_f64("set_camera target.x")?,
+                cursor.read_f64("set_camera target.y")?,
+                cursor.read_f64("set_camera target.z")?,
+            ];
+            let up = [
+                cursor.read_f64("set_camera up.x")?,
+                cursor.read_f64("set_camera up.y")?,
+                cursor.read_f64("set_camera up.z")?,
+            ];
+            let fov_deg = cursor.read_f64("set_camera fov_deg")?;
+            let near = cursor.read_f64("set_camera near")?;
+            let far = cursor.read_f64("set_camera far")?;
+            OpV2::SetCamera(CameraV2 {
+                pos,
+                target,
+                up,
+                fov_deg,
+                near,
+                far,
+            })
+        }
+        OPCODE_V2_SET_VELOCITY => {
+            let mut corners = [[0.0_f64; 2]; 4];
+            for corner in &mut corners {
+                corner[0] = cursor.read_f64("set_velocity corner.x")?;
+                corner[1] = cursor.read_f64("set_velocity corner.y")?;
+            }
+            OpV2::SetVelocity { corners }
+        }
+        OPCODE_V2_DRAW_QUAD3D => {
+            let mut corners = [[0.0_f64; 3]; 4];
+            for corner in &mut corners {
+                for coordinate in corner.iter_mut() {
+                    *coordinate = cursor.read_f64("draw_quad3d corner")?;
+                }
+            }
+            let texture = read_opt_u32(cursor, op_index, "draw_quad3d texture")?;
+            let tint = cursor.read_array::<4>("draw_quad3d tint")?;
+            let opacity = cursor.read_u8("draw_quad3d opacity")?;
+            let blend_byte = cursor.read_u8("draw_quad3d blend")?;
+            let blend = BlendMode::from_u8(blend_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("draw_quad3d has unknown blend mode byte {blend_byte}"),
+            })?;
+            let mask = read_opt_u32(cursor, op_index, "draw_quad3d mask")?;
+            let mask_byte = cursor.read_u8("draw_quad3d mask_mode")?;
+            let mask_mode = MaskMode::from_u8(mask_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("draw_quad3d has unknown mask mode byte {mask_byte}"),
+            })?;
+            let depth_byte = cursor.read_u8("draw_quad3d depth_test")?;
+            let depth_test = match depth_byte {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_quad3d depth_test byte {other} must be 0 or 1"),
+                    });
+                }
+            };
+            OpV2::DrawQuad3D(DrawQuad3DV2 {
+                corners,
+                texture,
+                tint,
+                opacity,
+                blend,
+                mask,
+                mask_mode,
+                depth_test,
+            })
+        }
+        OPCODE_V2_COMPOSITE_TARGET => {
+            let source = cursor.read_u32("composite_target source")?;
+            let blend_byte = cursor.read_u8("composite_target blend")?;
+            let blend = BlendMode::from_u8(blend_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("composite_target has unknown blend mode byte {blend_byte}"),
+            })?;
+            let opacity = cursor.read_u8("composite_target opacity")?;
+            let matte_byte = cursor.read_u8("composite_target matte")?;
+            let matte = MatteMode::from_u8(matte_byte).ok_or_else(|| IrError::InvalidOpV2 {
+                op_index,
+                message: format!("composite_target has unknown matte mode byte {matte_byte}"),
+            })?;
+            OpV2::CompositeTarget {
+                source,
+                blend,
+                opacity,
+                matte,
+            }
+        }
+        OPCODE_V2_SET_LIGHTING => {
+            let has_directional = cursor.read_u8("set_lighting directional presence")?;
+            let directional = match has_directional {
+                0 => None,
+                1 => {
+                    let dir = [
+                        cursor.read_f64("set_lighting dir.x")?,
+                        cursor.read_f64("set_lighting dir.y")?,
+                        cursor.read_f64("set_lighting dir.z")?,
+                    ];
+                    let color = [
+                        cursor.read_f64("set_lighting color.r")?,
+                        cursor.read_f64("set_lighting color.g")?,
+                        cursor.read_f64("set_lighting color.b")?,
+                    ];
+                    let intensity = cursor.read_f64("set_lighting intensity")?;
+                    let cast_byte = cursor.read_u8("set_lighting cast_shadow")?;
+                    let cast_shadow = match cast_byte {
+                        0 => false,
+                        1 => true,
+                        other => {
+                            return Err(IrError::InvalidOpV2 {
+                                op_index,
+                                message: format!(
+                                    "set_lighting cast_shadow byte {other} must be 0 or 1"
+                                ),
+                            });
+                        }
+                    };
+                    Some(DirectionalLightV2 {
+                        dir,
+                        color,
+                        intensity,
+                        cast_shadow,
+                    })
+                }
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "set_lighting directional presence byte {other} must be 0 or 1"
+                        ),
+                    });
+                }
+            };
+            let ambient_color = [
+                cursor.read_f64("set_lighting ambient.r")?,
+                cursor.read_f64("set_lighting ambient.g")?,
+                cursor.read_f64("set_lighting ambient.b")?,
+            ];
+            let ambient_intensity = cursor.read_f64("set_lighting ambient.intensity")?;
+            let shadow_map_size = cursor.read_u32("set_lighting shadow_map_size")?;
+            let env_present = cursor.read_u8("set_lighting environment presence")?;
+            let environment = match env_present {
+                0 => None,
+                1 => Some(EnvironmentRefV2 {
+                    map: cursor.read_u32("set_lighting environment map")?,
+                    intensity: cursor.read_f64("set_lighting environment intensity")?,
+                }),
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "set_lighting environment presence byte {other} must be 0 or 1"
+                        ),
+                    });
+                }
+            };
+            OpV2::SetLighting(LightingV2 {
+                directional,
+                ambient: AmbientLightV2 {
+                    color: ambient_color,
+                    intensity: ambient_intensity,
+                },
+                environment,
+                shadow_map_size,
+            })
+        }
+        OPCODE_V2_DRAW_MESH3D => {
+            let mesh = cursor.read_u32("draw_mesh3d mesh")?;
+            let mut transform = [[0.0_f64; 4]; 4];
+            for row in &mut transform {
+                for value in row.iter_mut() {
+                    *value = cursor.read_f64("draw_mesh3d transform")?;
+                }
+            }
+            let base_color = [
+                cursor.read_f64("draw_mesh3d base_color.r")?,
+                cursor.read_f64("draw_mesh3d base_color.g")?,
+                cursor.read_f64("draw_mesh3d base_color.b")?,
+            ];
+            let metallic = cursor.read_f64("draw_mesh3d metallic")?;
+            let roughness = cursor.read_f64("draw_mesh3d roughness")?;
+            let emissive = [
+                cursor.read_f64("draw_mesh3d emissive.r")?,
+                cursor.read_f64("draw_mesh3d emissive.g")?,
+                cursor.read_f64("draw_mesh3d emissive.b")?,
+            ];
+            let opacity = cursor.read_u8("draw_mesh3d opacity")?;
+            let depth_byte = cursor.read_u8("draw_mesh3d depth_test")?;
+            let depth_test = match depth_byte {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_mesh3d depth_test byte {other} must be 0 or 1"),
+                    });
+                }
+            };
+            let base_color_texture =
+                read_opt_u32(cursor, op_index, "draw_mesh3d base_color_texture")?;
+            let metallic_roughness_texture =
+                read_opt_u32(cursor, op_index, "draw_mesh3d metallic_roughness_texture")?;
+            let normal_map = read_opt_u32(cursor, op_index, "draw_mesh3d normal_map")?;
+            let normal_scale = cursor.read_f64("draw_mesh3d normal_scale")?;
+            OpV2::DrawMesh3D(DrawMesh3DV2 {
+                mesh,
+                transform,
+                material: PbrMaterialV2 {
+                    base_color,
+                    metallic,
+                    roughness,
+                    emissive,
+                    base_color_texture,
+                    metallic_roughness_texture,
+                    normal_map,
+                    normal_scale,
+                },
+                opacity,
+                depth_test,
+            })
+        }
+        OPCODE_V2_DRAW_CUSTOM3D => {
+            let shader = cursor.read_u32("draw_custom3d shader")?;
+            let instances = cursor.read_u32("draw_custom3d instances")?;
+            let seed = cursor.read_u64("draw_custom3d seed")?;
+            let bounds_min = [
+                cursor.read_f64("draw_custom3d bounds_min.x")?,
+                cursor.read_f64("draw_custom3d bounds_min.y")?,
+                cursor.read_f64("draw_custom3d bounds_min.z")?,
+            ];
+            let bounds_max = [
+                cursor.read_f64("draw_custom3d bounds_max.x")?,
+                cursor.read_f64("draw_custom3d bounds_max.y")?,
+                cursor.read_f64("draw_custom3d bounds_max.z")?,
+            ];
+            let size_world = cursor.read_f64("draw_custom3d size_world")?;
+            let speed = cursor.read_f64("draw_custom3d speed")?;
+            let mut params = [[0.0_f64; 4]; 4];
+            for slot in &mut params {
+                for value in slot.iter_mut() {
+                    *value = cursor.read_f64("draw_custom3d params")?;
+                }
+            }
+            let depth_byte = cursor.read_u8("draw_custom3d depth_test")?;
+            let depth_test = match depth_byte {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!("draw_custom3d depth_test byte {other} must be 0 or 1"),
+                    });
+                }
+            };
+            OpV2::DrawCustom3D(DrawCustom3DV2 {
+                shader,
+                instances,
+                seed,
+                bounds_min,
+                bounds_max,
+                size_world,
+                speed,
+                params,
+                depth_test,
+            })
+        }
+        OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
+        OPCODE_V2_POP_TARGET => OpV2::PopTarget,
+        OPCODE_V2_POST_OP => OpV2::PostOp(decode_post_op(cursor, op_index)?),
+        OPCODE_V2_BEGIN_SHUTTER => {
+            let samples = cursor.read_u32("begin_shutter samples")?;
+            let background = cursor.read_array::<3>("begin_shutter background")?;
+            OpV2::BeginShutter {
+                samples,
+                background,
+            }
+        }
+        OPCODE_V2_END_SHUTTER_SAMPLE => OpV2::EndShutterSample,
+        other => {
+            return Err(IrError::UnknownOpcode {
+                tag: other,
+                offset: tag_offset,
+            });
+        }
+    };
+    Ok(op)
 }
 
 fn read_opt_u32(
@@ -3634,13 +4109,18 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                     }
                     None => out.push_str("set_lighting 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0 "),
                 }
+                let (env_token, env_intensity) = match &lighting.environment {
+                    Some(environment) => (environment.map.to_string(), environment.intensity),
+                    None => ("none".to_string(), 0.0),
+                };
                 out.push_str(&format!(
-                    "{:?} {:?} {:?} {:?} {}\n",
+                    "{:?} {:?} {:?} {:?} {} {env_token} {:?}\n",
                     lighting.ambient.color[0],
                     lighting.ambient.color[1],
                     lighting.ambient.color[2],
                     lighting.ambient.intensity,
-                    lighting.shadow_map_size
+                    lighting.shadow_map_size,
+                    env_intensity
                 ));
             }
             OpV2::DrawMesh3D(mesh) => {
@@ -3650,8 +4130,12 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                         out.push_str(&format!(" {value:?}"));
                     }
                 }
+                let format_opt = |value: Option<u32>| match value {
+                    Some(id) => id.to_string(),
+                    None => "none".to_string(),
+                };
                 out.push_str(&format!(
-                    " {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {}",
+                    " {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {} {:?}",
                     mesh.material.base_color[0],
                     mesh.material.base_color[1],
                     mesh.material.base_color[2],
@@ -3665,7 +4149,11 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                         "depth_on"
                     } else {
                         "depth_off"
-                    }
+                    },
+                    format_opt(mesh.material.base_color_texture),
+                    format_opt(mesh.material.metallic_roughness_texture),
+                    format_opt(mesh.material.normal_map),
+                    mesh.material.normal_scale
                 ));
                 out.push('\n');
             }
@@ -4213,9 +4701,9 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
         "set_lighting" => {
             expect_token_count(
                 tokens,
-                15,
+                17,
                 line,
-                "set_lighting <0|1> <dir xyz> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size>",
+                "set_lighting <0|1> <dir xyz> <r> <g> <b> <intensity> <cast 0|1> <amb r> <amb g> <amb b> <amb intensity> <shadow_map_size> <env_id|none> <env_intensity>",
             )?;
             let has_directional = match tokens[1] {
                 "0" => false,
@@ -4267,21 +4755,37 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
             ];
             let ambient_intensity = parse_f64(tokens[13], line, "set_lighting ambient intensity")?;
             let shadow_map_size = parse_u32(tokens[14], line, "set_lighting shadow_map_size")?;
+            let environment = if tokens[15] == "none" {
+                let intensity = parse_f64(tokens[16], line, "set_lighting environment intensity")?;
+                if intensity != 0.0 {
+                    return Err(text_error(
+                        line,
+                        "set_lighting environment token `none` requires intensity 0.0".to_string(),
+                    ));
+                }
+                None
+            } else {
+                Some(EnvironmentRefV2 {
+                    map: parse_u32(tokens[15], line, "set_lighting environment map")?,
+                    intensity: parse_f64(tokens[16], line, "set_lighting environment intensity")?,
+                })
+            };
             Ok(OpV2::SetLighting(LightingV2 {
                 directional,
                 ambient: AmbientLightV2 {
                     color: ambient_color,
                     intensity: ambient_intensity,
                 },
+                environment,
                 shadow_map_size,
             }))
         }
         "draw_mesh3d" => {
             expect_token_count(
                 tokens,
-                28,
+                32,
                 line,
-                "draw_mesh3d <mesh_id> <16 matrix f64> <base r g b> <metallic> <roughness> <emissive r g b> <opacity> <depth_on|depth_off>",
+                "draw_mesh3d <mesh_id> <16 matrix f64> <base r g b> <metallic> <roughness> <emissive r g b> <opacity> <depth_on|depth_off> <base_tex|none> <mr_tex|none> <normal_map|none> <normal_scale>",
             )?;
             let mesh = parse_u32(tokens[1], line, "draw_mesh3d mesh")?;
             let mut transform = [[0.0_f64; 4]; 4];
@@ -4315,6 +4819,18 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                     ));
                 }
             };
+            let parse_opt = |token: &str, what: &str| -> Result<Option<u32>, IrError> {
+                if token == "none" {
+                    Ok(None)
+                } else {
+                    Ok(Some(parse_u32(token, line, what)?))
+                }
+            };
+            let base_color_texture = parse_opt(tokens[28], "draw_mesh3d base_color_texture")?;
+            let metallic_roughness_texture =
+                parse_opt(tokens[29], "draw_mesh3d metallic_roughness_texture")?;
+            let normal_map = parse_opt(tokens[30], "draw_mesh3d normal_map")?;
+            let normal_scale = parse_f64(tokens[31], line, "draw_mesh3d normal_scale")?;
             Ok(OpV2::DrawMesh3D(DrawMesh3DV2 {
                 mesh,
                 transform,
@@ -4323,6 +4839,10 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                     metallic,
                     roughness,
                     emissive,
+                    base_color_texture,
+                    metallic_roughness_texture,
+                    normal_map,
+                    normal_scale,
                 },
                 opacity,
                 depth_test,
@@ -5634,6 +6154,8 @@ mod tests {
                 intensity: 0.4,
             },
             shadow_map_size: 512,
+
+            environment: None,
         }
     }
 
@@ -5651,6 +6173,10 @@ mod tests {
                 metallic: 0.85,
                 roughness: 0.25,
                 emissive: [0.02, 0.0, 0.0],
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                normal_map: None,
+                normal_scale: 1.0,
             },
             opacity: 255,
             depth_test: true,
@@ -5689,6 +6215,7 @@ mod tests {
                         intensity: 1.0,
                     },
                     shadow_map_size: 64,
+                    environment: None,
                 }),
                 OpV2::DrawMesh3D(sample_mesh_draw()),
             ],

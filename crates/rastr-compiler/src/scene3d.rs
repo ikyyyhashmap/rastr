@@ -14,7 +14,7 @@ use crate::composite::{RgbaBuffer, ShapeSpec};
 use crate::keyframes::{Curve, Keyframe, Track};
 use crate::math::{pow_f64, sin_cos_deg, sqrt_f64};
 use crate::spec::{AnimScalar, CompileError, NormalizedScene, parse_color};
-use rastr_ir::Rgb;
+use rastr_ir::{Rational, Rgb};
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -408,16 +408,19 @@ pub(crate) fn sample_vec3(anim: &AnimVec3, time: f64, range: [u64; 2]) -> Vec3 {
     }
 }
 
-pub(crate) fn sample_scalar(anim: &AnimScalar, time: f64, range: [u64; 2]) -> f64 {
-    let u = crate::eval::normalized_progress_time(time, range[0], range[1]);
-    match anim {
-        AnimScalar::Static(value) => *value,
-        AnimScalar::Tween { from, to, curve } => {
-            let e = curve.apply(u);
-            from + (to - from) * e
+pub(crate) fn sample_scalar(
+    anim: &AnimScalar,
+    time: f64,
+    range: [u64; 2],
+    fps: Rational,
+) -> Result<f64, CompileError> {
+    crate::eval::sample_anim_scalar(anim, time, range, fps).map_err(|message| {
+        CompileError::InvalidExpression {
+            id: "<scalar>".to_string(),
+            field: "expr".to_string(),
+            message,
         }
-        AnimScalar::Track(track) => track.sample_f64(time),
-    }
+    })
 }
 
 /// Camera declaration in YAML (`camera3d:`).
@@ -460,6 +463,9 @@ pub struct Camera3dSpec {
     /// Optional linear HDR optical bloom settings.
     #[serde(default)]
     pub bloom: Option<BloomSpec>,
+    /// Optional HDR environment map (Radiance `.hdr`) replacing studio IBL.
+    #[serde(default)]
+    pub environment: Option<EnvironmentSpec>,
 }
 
 /// Depth-of-field blur declaration on `camera3d`.
@@ -598,8 +604,8 @@ impl NormalizedCamera3d {
 }
 
 impl Camera3dSpec {
-    /// Normalizes and validates camera channels.
-    pub fn normalize(&self) -> Result<NormalizedCamera3d, CompileError> {
+    /// Normalizes and validates camera channels at rational frame rate `fps`.
+    pub fn normalize(&self, fps: Rational) -> Result<NormalizedCamera3d, CompileError> {
         let default = NormalizedCamera3d::default();
         if self.dof.is_some() && self.lens.is_some() {
             return Err(CompileError::InvalidGeometry {
@@ -642,7 +648,7 @@ impl Camera3dSpec {
                 None => None,
             },
         };
-        validate_camera(&camera, 0.0, [0, 1])?;
+        validate_camera(&camera, 0.0, [0, 1], fps)?;
         Ok(camera)
     }
 }
@@ -651,20 +657,21 @@ pub(crate) fn validate_camera(
     camera: &NormalizedCamera3d,
     time: f64,
     range: [u64; 2],
+    fps: Rational,
 ) -> Result<(), CompileError> {
     let id = "<camera3d>";
     camera.pos.validate(id, "camera3d.pos")?;
     camera.target.validate(id, "camera3d.target")?;
     camera.up.validate(id, "camera3d.up")?;
-    let fov = sample_scalar(&camera.fov_deg, time, range);
+    let fov = sample_scalar(&camera.fov_deg, time, range, fps)?;
     if !fov.is_finite() || fov <= 0.0 || fov >= 180.0 {
         return Err(CompileError::InvalidGeometry {
             id: id.to_string(),
             message: format!("camera3d fov_deg must be within (0, 180), found {fov}"),
         });
     }
-    let near = sample_scalar(&camera.near, time, range);
-    let far = sample_scalar(&camera.far, time, range);
+    let near = sample_scalar(&camera.near, time, range, fps)?;
+    let far = sample_scalar(&camera.far, time, range, fps)?;
     if !near.is_finite() || near <= 0.0 {
         return Err(CompileError::InvalidGeometry {
             id: id.to_string(),
@@ -679,7 +686,7 @@ pub(crate) fn validate_camera(
     }
     if let Some(lens) = &camera.lens {
         if let Some(channel) = &lens.focus_distance {
-            let focus = sample_scalar(channel, time, range);
+            let focus = sample_scalar(channel, time, range, fps)?;
             if !focus.is_finite() || focus <= lens.focal_length_mm {
                 return Err(CompileError::InvalidGeometry {
                     id: "<camera3d.lens>".to_string(),
@@ -759,6 +766,8 @@ pub enum LightSpec {
     Point(PointLightSpec),
     /// Uniform ambient light.
     Ambient(AmbientLightSpec),
+    /// HDR environment map light (`path` + optional `intensity`).
+    Environment(EnvironmentSpec),
 }
 
 impl<'de> Deserialize<'de> for LightSpec {
@@ -784,8 +793,11 @@ impl<'de> Deserialize<'de> for LightSpec {
             "ambient" => {
                 serde_yaml_ng::from_value::<AmbientLightSpec>(payload).map(LightSpec::Ambient)
             }
+            "environment" => {
+                serde_yaml_ng::from_value::<EnvironmentSpec>(payload).map(LightSpec::Environment)
+            }
             other => Err(de::Error::custom(format!(
-                "unknown light type `{other}`; expected directional, point, or ambient"
+                "unknown light type `{other}`; expected directional, point, ambient, or environment"
             ))),
         };
         parsed.map_err(de::Error::custom)
@@ -824,6 +836,8 @@ pub enum NormalizedLight {
         /// Intensity multiplier.
         intensity: f64,
     },
+    /// HDR environment light.
+    Environment(NormalizedEnvironment),
 }
 
 pub(crate) fn rgb_to_f64(rgb: Rgb) -> [f64; 3] {
@@ -893,6 +907,7 @@ impl LightSpec {
                 color: check_color(&spec.color)?,
                 intensity: check_intensity(spec.intensity)?,
             }),
+            Self::Environment(spec) => Ok(NormalizedLight::Environment(spec.normalize()?)),
         }
     }
 }
@@ -1160,6 +1175,7 @@ fn validate_scalar_3d(id: &str, field: &str, anim: &AnimScalar) -> Result<(), Co
             }
             Ok(())
         }
+        AnimScalar::Expr { .. } => Ok(()),
     }
 }
 
@@ -1189,6 +1205,50 @@ pub struct Material3d {
     pub roughness: f64,
     /// Linear emissive color emitted by IR v0.2 PBR shading.
     pub emissive: Rgb,
+    /// Optional base-color texture path (sRGB, relative to scene dir).
+    pub base_color_texture: Option<String>,
+    /// Optional metallic-roughness texture path (linear: G roughness, B metallic).
+    pub metallic_roughness_texture: Option<String>,
+    /// Optional tangent-space normal map path (linear RGB).
+    pub normal_map: Option<String>,
+    /// Normal-map strength multiplier (`>= 0`).
+    pub normal_scale: f64,
+}
+
+/// Resolves a YAML material override or derives a legacy material from a
+/// glTF model's embedded PBR factors when the override is omitted.
+pub(crate) fn resolve_material3d(
+    assets: &mut CompileAssets,
+    id: &str,
+    path: &str,
+    material: Option<&Material3d>,
+) -> Result<Material3d, CompileError> {
+    if let Some(material) = material {
+        return Ok(material.clone());
+    }
+    let model = crate::assets::load_gltf_model(assets, id, path)?;
+    let gltf = &model.material;
+    let base = [
+        crate::camera_optics::linear_to_srgb(gltf.base_color_factor[0]),
+        crate::camera_optics::linear_to_srgb(gltf.base_color_factor[1]),
+        crate::camera_optics::linear_to_srgb(gltf.base_color_factor[2]),
+    ];
+    Ok(Material3d {
+        base_color: Rgb([
+            (base[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (base[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (base[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]),
+        shading: Shading::BlinnPhong,
+        shininess: 32.0,
+        metallic: gltf.metallic_factor,
+        roughness: gltf.roughness_factor.clamp(0.02, 1.0),
+        emissive: Rgb([0, 0, 0]),
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+        normal_map: None,
+        normal_scale: gltf.normal_scale,
+    })
 }
 
 /// Parses a 3D material mapping strictly.
@@ -1202,10 +1262,19 @@ pub fn parse_material3d(value: &serde_yaml_ng::Value) -> Result<Material3d, Stri
         };
         if !matches!(
             name,
-            "base_color" | "shading" | "shininess" | "metallic" | "roughness" | "emissive"
+            "base_color"
+                | "shading"
+                | "shininess"
+                | "metallic"
+                | "roughness"
+                | "emissive"
+                | "base_color_texture"
+                | "metallic_roughness_texture"
+                | "normal_map"
+                | "normal_scale"
         ) {
             return Err(format!(
-                "unknown model3d material field `{name}`; expected base_color, shading, shininess, metallic, roughness, emissive"
+                "unknown model3d material field `{name}`; expected base_color, shading, shininess, metallic, roughness, emissive, base_color_texture, metallic_roughness_texture, normal_map, normal_scale"
             ));
         }
     }
@@ -1267,6 +1336,36 @@ pub fn parse_material3d(value: &serde_yaml_ng::Value) -> Result<Material3d, Stri
                 .map_err(|error| error.to_string())?
         }
     };
+    let parse_optional_texture = |key: &str| -> Result<Option<String>, String> {
+        match map.get(serde_yaml_ng::Value::String(key.to_string())) {
+            None | Some(serde_yaml_ng::Value::Null) => Ok(None),
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("model3d material `{key}` must be a path string"))?;
+                if text.trim().is_empty() || text.contains('\0') {
+                    return Err(format!(
+                        "model3d material `{key}` must be a non-empty path without NUL bytes"
+                    ));
+                }
+                Ok(Some(text.to_string()))
+            }
+        }
+    };
+    let base_color_texture = parse_optional_texture("base_color_texture")?;
+    let metallic_roughness_texture = parse_optional_texture("metallic_roughness_texture")?;
+    let normal_map = parse_optional_texture("normal_map")?;
+    let normal_scale = match map.get(serde_yaml_ng::Value::String("normal_scale".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => 1.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "model3d material `normal_scale` must be a number".to_string())?,
+    };
+    if !normal_scale.is_finite() || normal_scale < 0.0 {
+        return Err(format!(
+            "model3d material `normal_scale` must be finite and >= 0, found {normal_scale}"
+        ));
+    }
     Ok(Material3d {
         base_color,
         shading,
@@ -1274,7 +1373,98 @@ pub fn parse_material3d(value: &serde_yaml_ng::Value) -> Result<Material3d, Stri
         metallic,
         roughness,
         emissive,
+        base_color_texture,
+        metallic_roughness_texture,
+        normal_map,
+        normal_scale,
     })
+}
+
+/// Validated HDR environment declaration (`camera3d.environment` or a
+/// `lights: [{type: environment}]` entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalizedEnvironment {
+    /// Path to a Radiance `.hdr` file relative to the scene directory.
+    pub path: String,
+    /// Non-negative radiance intensity multiplier.
+    pub intensity: f64,
+}
+
+/// Raw HDR environment declaration accepted as a string path or mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentSpec {
+    /// Path to a Radiance `.hdr` file relative to the scene directory.
+    pub path: String,
+    /// Non-negative radiance intensity multiplier (default 1.0).
+    pub intensity: f64,
+}
+
+impl EnvironmentSpec {
+    /// Validates and normalizes the environment declaration.
+    pub fn normalize(&self) -> Result<NormalizedEnvironment, CompileError> {
+        if self.path.trim().is_empty() || self.path.contains('\0') {
+            return Err(CompileError::InvalidGeometry {
+                id: "<environment>".to_string(),
+                message: "environment path must be a non-empty path without NUL bytes".to_string(),
+            });
+        }
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(CompileError::InvalidGeometry {
+                id: "<environment>".to_string(),
+                message: format!(
+                    "environment intensity must be finite and >= 0, found {}",
+                    self.intensity
+                ),
+            });
+        }
+        Ok(NormalizedEnvironment {
+            path: self.path.clone(),
+            intensity: self.intensity,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvironmentSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+        if let Some(path) = value.as_str() {
+            return Ok(Self {
+                path: path.to_string(),
+                intensity: 1.0,
+            });
+        }
+        let map = value.as_mapping().ok_or_else(|| {
+            serde::de::Error::custom(
+                "environment must be a path string or mapping `{ path, intensity }`",
+            )
+        })?;
+        for key in map.keys() {
+            let name = key
+                .as_str()
+                .ok_or_else(|| serde::de::Error::custom("environment keys must be strings"))?;
+            if !matches!(name, "path" | "intensity") {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown environment field `{name}`; expected path, intensity"
+                )));
+            }
+        }
+        let path = map
+            .get(serde_yaml_ng::Value::String("path".to_string()))
+            .ok_or_else(|| serde::de::Error::custom("environment requires `path`"))?
+            .as_str()
+            .ok_or_else(|| serde::de::Error::custom("environment `path` must be a string"))?
+            .to_string();
+        let intensity = match map.get(serde_yaml_ng::Value::String("intensity".to_string())) {
+            None | Some(serde_yaml_ng::Value::Null) => 1.0,
+            Some(value) => value.as_f64().ok_or_else(|| {
+                serde::de::Error::custom("environment `intensity` must be a number")
+            })?,
+        };
+        Ok(Self { path, intensity })
+    }
 }
 
 fn parse_shading(name: &str) -> Result<Shading, String> {
@@ -1295,13 +1485,17 @@ pub struct ObjTriangle {
     pub positions: [Vec3; 3],
     /// Normals for the three corners (computed face normal if `vn` absent).
     pub normals: [Vec3; 3],
+    /// Texture coordinates for the three corners (`[0, 0]` when absent).
+    pub texcoords: [[f64; 2]; 3],
 }
 
-/// Parsed immutable `.obj` triangle mesh.
+/// Parsed immutable triangle mesh (`.obj` or glTF 2.0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjMesh {
     /// Triangles with computed/provided normals.
     pub triangles: Vec<ObjTriangle>,
+    /// True when every triangle carries valid per-corner texture coordinates.
+    pub has_texcoords: bool,
 }
 
 /// Loads (and caches) an `.obj` asset via the compilation asset cache.
@@ -1459,9 +1653,13 @@ pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
         triangles.push(ObjTriangle {
             positions,
             normals: normals_for_tri,
+            texcoords: [[0.0, 0.0]; 3],
         });
     }
-    Ok(ObjMesh { triangles })
+    Ok(ObjMesh {
+        triangles,
+        has_texcoords: false,
+    })
 }
 
 fn position_key(position: Vec3) -> [u64; 3] {
@@ -1600,6 +1798,12 @@ pub fn render_model3d(
     local_range: [u64; 2],
     dim: [f64; 2],
 ) -> Result<RgbaBuffer, CompileError> {
+    if scene.environment.is_some() {
+        return Err(CompileError::InvalidShape {
+            id: id.to_string(),
+            message: "HDR environment IBL requires `--emit-v2` (legacy v0.1 model3d renderer does not support environment maps)".to_string(),
+        });
+    }
     let mesh = load_mesh(assets, id, path)?;
     let width = dim[0].round().max(1.0) as usize;
     let height = dim[1].round().max(1.0) as usize;
@@ -1609,13 +1813,13 @@ pub fn render_model3d(
     }
     let camera = scene.camera3d.clone().unwrap_or_default();
     let scene_range = [0, scene.frames];
-    validate_camera(&camera, local_time, scene_range)?;
+    validate_camera(&camera, local_time, scene_range, scene.fps)?;
     let cam_pos = sample_vec3(&camera.pos, local_time, scene_range);
     let cam_target = sample_vec3(&camera.target, local_time, scene_range);
     let cam_up = sample_vec3(&camera.up, local_time, scene_range);
-    let fov = sample_scalar(&camera.fov_deg, local_time, scene_range);
-    let near = sample_scalar(&camera.near, local_time, scene_range);
-    let far = sample_scalar(&camera.far, local_time, scene_range);
+    let fov = sample_scalar(&camera.fov_deg, local_time, scene_range, scene.fps)?;
+    let near = sample_scalar(&camera.near, local_time, scene_range, scene.fps)?;
+    let far = sample_scalar(&camera.far, local_time, scene_range, scene.fps)?;
     let forward = v_normalize(v_sub(cam_target, cam_pos));
     let right = v_normalize(v_cross(forward, cam_up));
     if v_dot(forward, forward) <= 1e-12 || v_dot(right, right) <= 1e-12 {
@@ -1636,9 +1840,9 @@ pub fn render_model3d(
     let focal = cos_half / sin_half;
 
     let pos = sample_vec3(&transform.pos, local_time, local_range);
-    let rot_x = sample_scalar(&transform.rot_x, local_time, local_range);
-    let rot_y = sample_scalar(&transform.rot_y, local_time, local_range);
-    let rot_z = sample_scalar(&transform.rot_z, local_time, local_range);
+    let rot_x = sample_scalar(&transform.rot_x, local_time, local_range, scene.fps)?;
+    let rot_y = sample_scalar(&transform.rot_y, local_time, local_range, scene.fps)?;
+    let rot_z = sample_scalar(&transform.rot_z, local_time, local_range, scene.fps)?;
     let scale = sample_vec3(&transform.scale, local_time, local_range);
     let model = Mat4::translation(pos)
         .mul(&Mat4::rotation_z(rot_z))
@@ -1858,6 +2062,7 @@ pub(crate) fn shade_pixel(
                 }
                 let _ = dist;
             }
+            NormalizedLight::Environment(_) => {}
         }
     }
     let mut out = [0.0_f64; 3];

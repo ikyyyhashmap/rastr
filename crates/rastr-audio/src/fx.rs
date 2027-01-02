@@ -1,4 +1,5 @@
-//! Deterministic audio effects chain: biquad filters, soft limiter, echo.
+//! Deterministic audio effects chain: biquad filters, soft limiter, echo,
+//! parametric EQ, compressor, brickwall limiter, and Schroeder reverb.
 //!
 //! All processing uses deterministic IEEE-754 arithmetic and fixed coefficient
 //! formulas (no OS/random state). Per-clip effects run on the clip's local
@@ -6,6 +7,7 @@
 
 use crate::AudioError;
 use crate::clock::AudioFormat;
+use crate::dsp::{BiquadEq, BrickwallLimiter, Compressor, EqBandKind, SchroederReverb};
 use crate::synth::sin_cos_rad;
 use rastr_ir::Rational;
 use serde::Deserialize;
@@ -45,6 +47,48 @@ pub enum AudioFx {
         feedback: f64,
         /// Wet mix amount in `[0, 1]`.
         mix: f64,
+    },
+    /// Single RBJ biquad parametric EQ band (`rastr_audio::dsp::BiquadEq`).
+    Eq {
+        /// Band shape (`peaking`, `low_shelf`, `high_shelf`).
+        kind: EqBandKind,
+        /// Center/corner frequency in Hz (`0 < freq_hz < sample_rate/2`).
+        freq_hz: f64,
+        /// Boost/cut in dB within `[-24, 24]`.
+        gain_db: f64,
+        /// Quality factor (`> 0`).
+        q: f64,
+    },
+    /// Feed-forward dynamics compressor (`rastr_audio::dsp::Compressor`).
+    Compressor {
+        /// Compression threshold in dB within `[-120, 24]`.
+        threshold_db: f64,
+        /// Compression ratio (`>= 1`).
+        ratio: f64,
+        /// Attack time in milliseconds (`> 0`).
+        attack_ms: f64,
+        /// Release time in milliseconds (`> 0`).
+        release_ms: f64,
+        /// Soft-knee width in dB (`>= 0`).
+        knee_db: f64,
+        /// Post-compression makeup gain in dB within `[-24, 24]`.
+        makeup_db: f64,
+    },
+    /// Zero-lookahead brickwall limiter (`rastr_audio::dsp::BrickwallLimiter`).
+    Limiter {
+        /// Output ceiling in dB within `[-120, 24]`.
+        threshold_db: f64,
+        /// Release time in milliseconds (`> 0`).
+        release_ms: f64,
+    },
+    /// Schroeder algorithmic reverb (`rastr_audio::dsp::SchroederReverb`).
+    Reverb {
+        /// Room size in `[0, 1]`.
+        room_size: f64,
+        /// High-frequency damping in `[0, 1]`.
+        damping: f64,
+        /// Wet mix in `[0, 1]`.
+        wet_mix: f64,
     },
 }
 
@@ -94,20 +138,88 @@ impl AudioFx {
                 }
                 Ok(())
             }
+            Self::Eq {
+                kind,
+                freq_hz,
+                gain_db,
+                q,
+            } => BiquadEq {
+                kind: *kind,
+                freq_hz: *freq_hz,
+                gain_db: *gain_db,
+                q: *q,
+            }
+            .validate(AudioFormat::default())
+            .map_err(|error| error.to_string()),
+            Self::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                knee_db,
+                makeup_db,
+            } => Compressor {
+                threshold_db: *threshold_db,
+                ratio: *ratio,
+                attack_ms: *attack_ms,
+                release_ms: *release_ms,
+                knee_db: *knee_db,
+                makeup_db: *makeup_db,
+            }
+            .validate()
+            .map_err(|error| error.to_string()),
+            Self::Limiter {
+                threshold_db,
+                release_ms,
+            } => BrickwallLimiter {
+                threshold_db: *threshold_db,
+                release_ms: *release_ms,
+            }
+            .validate()
+            .map_err(|error| error.to_string()),
+            Self::Reverb {
+                room_size,
+                damping,
+                wet_mix,
+            } => SchroederReverb {
+                room_size: *room_size,
+                damping: *damping,
+                wet_mix: *wet_mix,
+            }
+            .validate()
+            .map_err(|error| error.to_string()),
         }
     }
 
     /// Validates effect parameters against a concrete audio format.
     pub fn validate_format(&self, format: AudioFormat) -> Result<(), String> {
         self.validate()?;
-        if let Self::LowPass { cutoff_hz, .. } | Self::HighPass { cutoff_hz, .. } = self {
-            let nyquist = f64::from(format.sample_rate) * 0.5;
-            if !cutoff_hz.is_finite() || *cutoff_hz <= 0.0 || *cutoff_hz >= nyquist {
-                return Err(format!(
-                    "filter cutoff_hz {cutoff_hz} must be within (0, {nyquist}) for sample rate {}",
-                    format.sample_rate
-                ));
+        match self {
+            Self::LowPass { cutoff_hz, .. } | Self::HighPass { cutoff_hz, .. } => {
+                let nyquist = f64::from(format.sample_rate) * 0.5;
+                if !cutoff_hz.is_finite() || *cutoff_hz <= 0.0 || *cutoff_hz >= nyquist {
+                    return Err(format!(
+                        "filter cutoff_hz {cutoff_hz} must be within (0, {nyquist}) for sample rate {}",
+                        format.sample_rate
+                    ));
+                }
             }
+            Self::Eq {
+                kind,
+                freq_hz,
+                gain_db,
+                q,
+            } => {
+                BiquadEq {
+                    kind: *kind,
+                    freq_hz: *freq_hz,
+                    gain_db: *gain_db,
+                    q: *q,
+                }
+                .validate(format)
+                .map_err(|error| error.to_string())?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -129,7 +241,9 @@ impl<'de> Deserialize<'de> for AudioFx {
         D: Deserializer<'de>,
     {
         let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-        parse_fx(&value).map_err(de::Error::custom)
+        let effect = parse_fx(&value).map_err(de::Error::custom)?;
+        effect.validate().map_err(de::Error::custom)?;
+        Ok(effect)
     }
 }
 
@@ -175,7 +289,7 @@ fn parse_fx(value: &serde_yaml_ng::Value) -> Result<AudioFx, String> {
             let q = optional_fx_number(&fields, "q")?.unwrap_or(std::f64::consts::FRAC_1_SQRT_2);
             Ok(AudioFx::HighPass { cutoff_hz, q })
         }
-        "soft_limiter" | "softlimiter" | "limiter" => {
+        "soft_limiter" | "softlimiter" => {
             reject_fx_fields(&fields, &["threshold", "ceiling"])?;
             let threshold = optional_fx_number(&fields, "threshold")?.unwrap_or(0.8);
             let ceiling = optional_fx_number(&fields, "ceiling")?.unwrap_or(0.98);
@@ -196,8 +310,87 @@ fn parse_fx(value: &serde_yaml_ng::Value) -> Result<AudioFx, String> {
                 mix,
             })
         }
+        "eq" | "biquad_eq" | "parametric_eq" => {
+            reject_fx_fields(&fields, &["kind", "type", "freq_hz", "gain_db", "q"])?;
+            let kind = match fields.get(serde_yaml_ng::Value::String("kind".to_string())) {
+                None | Some(serde_yaml_ng::Value::Null) => EqBandKind::Peaking,
+                Some(value) => {
+                    let text = value
+                        .as_str()
+                        .ok_or_else(|| "eq `kind` must be a string".to_string())?
+                        .to_ascii_lowercase()
+                        .replace('-', "_");
+                    match text.as_str() {
+                        "peaking" | "peak" | "bell" => EqBandKind::Peaking,
+                        "low_shelf" | "lowshelf" => EqBandKind::LowShelf,
+                        "high_shelf" | "highshelf" => EqBandKind::HighShelf,
+                        other => {
+                            return Err(format!(
+                                "unknown eq kind `{other}`; expected peaking, low_shelf, or high_shelf"
+                            ));
+                        }
+                    }
+                }
+            };
+            let freq_hz = required_fx_number(&fields, "freq_hz")?;
+            let gain_db = optional_fx_number(&fields, "gain_db")?.unwrap_or(0.0);
+            let q = optional_fx_number(&fields, "q")?.unwrap_or(std::f64::consts::FRAC_1_SQRT_2);
+            Ok(AudioFx::Eq {
+                kind,
+                freq_hz,
+                gain_db,
+                q,
+            })
+        }
+        "compressor" | "dynamics_compressor" => {
+            reject_fx_fields(
+                &fields,
+                &[
+                    "threshold_db",
+                    "ratio",
+                    "attack_ms",
+                    "release_ms",
+                    "knee_db",
+                    "makeup_db",
+                ],
+            )?;
+            let threshold_db = required_fx_number(&fields, "threshold_db")?;
+            let ratio = required_fx_number(&fields, "ratio")?;
+            let attack_ms = optional_fx_number(&fields, "attack_ms")?.unwrap_or(10.0);
+            let release_ms = optional_fx_number(&fields, "release_ms")?.unwrap_or(100.0);
+            let knee_db = optional_fx_number(&fields, "knee_db")?.unwrap_or(6.0);
+            let makeup_db = optional_fx_number(&fields, "makeup_db")?.unwrap_or(0.0);
+            Ok(AudioFx::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                knee_db,
+                makeup_db,
+            })
+        }
+        "limiter" | "brickwall_limiter" | "brickwall" => {
+            reject_fx_fields(&fields, &["threshold_db", "release_ms"])?;
+            let threshold_db = required_fx_number(&fields, "threshold_db")?;
+            let release_ms = optional_fx_number(&fields, "release_ms")?.unwrap_or(50.0);
+            Ok(AudioFx::Limiter {
+                threshold_db,
+                release_ms,
+            })
+        }
+        "reverb" | "schroeder_reverb" => {
+            reject_fx_fields(&fields, &["room_size", "damping", "wet_mix"])?;
+            let room_size = optional_fx_number(&fields, "room_size")?.unwrap_or(0.5);
+            let damping = optional_fx_number(&fields, "damping")?.unwrap_or(0.5);
+            let wet_mix = optional_fx_number(&fields, "wet_mix")?.unwrap_or(0.25);
+            Ok(AudioFx::Reverb {
+                room_size,
+                damping,
+                wet_mix,
+            })
+        }
         other => Err(format!(
-            "unknown audio fx `{other}`; expected low_pass, high_pass, soft_limiter, or echo"
+            "unknown audio fx `{other}`; expected low_pass, high_pass, soft_limiter, echo, eq, compressor, limiter, or reverb"
         )),
     }
 }
@@ -300,6 +493,88 @@ pub fn apply_fx_chain(
                     *feedback,
                     *mix,
                 )?;
+            }
+            AudioFx::Eq {
+                kind,
+                freq_hz,
+                gain_db,
+                q,
+            } => {
+                crate::dsp::apply_biquad_eq(
+                    samples,
+                    channels,
+                    format,
+                    &BiquadEq {
+                        kind: *kind,
+                        freq_hz: *freq_hz,
+                        gain_db: *gain_db,
+                        q: *q,
+                    },
+                )
+                .map_err(|error| AudioError::InvalidFx {
+                    message: format!("effect {effect_index}: {error}"),
+                })?;
+            }
+            AudioFx::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                knee_db,
+                makeup_db,
+            } => {
+                crate::dsp::apply_compressor(
+                    samples,
+                    channels,
+                    format,
+                    &Compressor {
+                        threshold_db: *threshold_db,
+                        ratio: *ratio,
+                        attack_ms: *attack_ms,
+                        release_ms: *release_ms,
+                        knee_db: *knee_db,
+                        makeup_db: *makeup_db,
+                    },
+                )
+                .map_err(|error| AudioError::InvalidFx {
+                    message: format!("effect {effect_index}: {error}"),
+                })?;
+            }
+            AudioFx::Limiter {
+                threshold_db,
+                release_ms,
+            } => {
+                crate::dsp::apply_brickwall_limiter(
+                    samples,
+                    channels,
+                    format,
+                    &BrickwallLimiter {
+                        threshold_db: *threshold_db,
+                        release_ms: *release_ms,
+                    },
+                )
+                .map_err(|error| AudioError::InvalidFx {
+                    message: format!("effect {effect_index}: {error}"),
+                })?;
+            }
+            AudioFx::Reverb {
+                room_size,
+                damping,
+                wet_mix,
+            } => {
+                crate::dsp::apply_schroeder_reverb(
+                    samples,
+                    channels,
+                    format,
+                    &SchroederReverb {
+                        room_size: *room_size,
+                        damping: *damping,
+                        wet_mix: *wet_mix,
+                    },
+                )
+                .map_err(|error| AudioError::InvalidFx {
+                    message: format!("effect {effect_index}: {error}"),
+                })?;
             }
         }
     }
@@ -586,5 +861,139 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn yaml_parses_eq_compressor_limiter_and_reverb_strictly() -> Result<(), String> {
+        let eq: AudioFx = serde_yaml_ng::from_str(
+            "type: eq\nkind: high_shelf\nfreq_hz: 4200\ngain_db: -6\nq: 0.9\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            eq,
+            AudioFx::Eq {
+                kind: crate::dsp::EqBandKind::HighShelf,
+                freq_hz: 4200.0,
+                gain_db: -6.0,
+                q: 0.9,
+            }
+        );
+        let comp: AudioFx = serde_yaml_ng::from_str(
+            "type: compressor\nthreshold_db: -18\nratio: 4\nattack_ms: 5\nrelease_ms: 80\nknee_db: 6\nmakeup_db: 2\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(matches!(comp, AudioFx::Compressor { .. }));
+        let limiter: AudioFx =
+            serde_yaml_ng::from_str("type: limiter\nthreshold_db: -3\nrelease_ms: 40\n")
+                .map_err(|e| e.to_string())?;
+        assert!(matches!(limiter, AudioFx::Limiter { .. }));
+        let reverb: AudioFx =
+            serde_yaml_ng::from_str("type: reverb\nroom_size: 0.7\ndamping: 0.4\nwet_mix: 0.3\n")
+                .map_err(|e| e.to_string())?;
+        assert!(matches!(reverb, AudioFx::Reverb { .. }));
+        // Unknown keys and invalid ranges fail loudly.
+        assert!(serde_yaml_ng::from_str::<AudioFx>("type: eq\nfreq_hz: 1000\nbogus: 1\n").is_err());
+        assert!(
+            serde_yaml_ng::from_str::<AudioFx>("type: compressor\nthreshold_db: -18\nratio: 0.5\n")
+                .is_err()
+        );
+        assert!(
+            serde_yaml_ng::from_str::<AudioFx>("type: limiter\nthreshold_db: -3\nrelease_ms: 0\n")
+                .is_err()
+        );
+        assert!(serde_yaml_ng::from_str::<AudioFx>("type: reverb\nroom_size: 1.5\n").is_err());
+        assert!(serde_yaml_ng::from_str::<AudioFx>("type: eq\nfreq_hz: 30000\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dsp_fx_chain_modifies_mixed_audio_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::{Digest, Sha256};
+        let format = stereo();
+        let clip = crate::synth::AudioClip {
+            range: [0, 4],
+            source: crate::synth::AudioSource::Sine { freq_hz: 440.0 },
+            gain: 0.5,
+            pan: 0.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            fx: vec![
+                AudioFx::Eq {
+                    kind: crate::dsp::EqBandKind::Peaking,
+                    freq_hz: 440.0,
+                    gain_db: 6.0,
+                    q: 1.0,
+                },
+                AudioFx::Reverb {
+                    room_size: 0.5,
+                    damping: 0.4,
+                    wet_mix: 0.25,
+                },
+            ],
+        };
+        let dry_clip = crate::synth::AudioClip {
+            fx: Vec::new(),
+            ..clip.clone()
+        };
+        let master = [
+            AudioFx::Compressor {
+                threshold_db: -12.0,
+                ratio: 4.0,
+                attack_ms: 5.0,
+                release_ms: 80.0,
+                knee_db: 6.0,
+                makeup_db: 0.0,
+            },
+            AudioFx::Limiter {
+                threshold_db: -3.0,
+                release_ms: 50.0,
+            },
+        ];
+        let wet = crate::mix::mix_tracks_with_fx(
+            std::slice::from_ref(&clip),
+            &master,
+            4,
+            Rational { num: 30, den: 1 },
+            format,
+        )?;
+        let wet_again = crate::mix::mix_tracks_with_fx(
+            std::slice::from_ref(&clip),
+            &master,
+            4,
+            Rational { num: 30, den: 1 },
+            format,
+        )?;
+        let dry = crate::mix::mix_tracks(
+            std::slice::from_ref(&dry_clip),
+            4,
+            Rational { num: 30, den: 1 },
+            format,
+        )?;
+        assert_eq!(wet, wet_again);
+        assert_ne!(wet, dry, "DSP effects must modify mixed output");
+        assert!(wet.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let digest = Sha256::digest(wet.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>());
+        let digest_again = Sha256::digest(
+            wet_again
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(digest, digest_again);
+        let wet_wav = crate::wav::encode_wav_pcm16(&wet, format)?;
+        let wet_wav_again = crate::wav::encode_wav_pcm16(&wet_again, format)?;
+        let dry_wav = crate::wav::encode_wav_pcm16(&dry, format)?;
+        assert_eq!(
+            Sha256::digest(&wet_wav),
+            Sha256::digest(&wet_wav_again),
+            "mixed WAV output must be byte-identical across runs"
+        );
+        assert_ne!(
+            Sha256::digest(&wet_wav),
+            Sha256::digest(&dry_wav),
+            "DSP effects must modify the encoded WAV output"
+        );
+        Ok(())
     }
 }

@@ -45,6 +45,7 @@ pub struct CompileAssets {
     video_frame_order: VecDeque<(PathBuf, u64)>,
     video_frame_counts: HashMap<PathBuf, u64>,
     obj_models: HashMap<PathBuf, Arc<crate::scene3d::ObjMesh>>,
+    gltf_models: HashMap<PathBuf, Arc<crate::gltf::GltfModel>>,
 }
 
 impl CompileAssets {
@@ -58,6 +59,7 @@ impl CompileAssets {
             video_frame_order: VecDeque::new(),
             video_frame_counts: HashMap::new(),
             obj_models: HashMap::new(),
+            gltf_models: HashMap::new(),
         }
     }
 
@@ -1235,7 +1237,48 @@ pub fn video_source_frame(
     }
 }
 
-/// Loads (and caches) an `.obj` model mesh relative to the scene directory.
+/// Returns true when `path` names a glTF 2.0 `.gltf` or `.glb` model.
+#[must_use]
+pub fn is_gltf_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".gltf") || lower.ends_with(".glb")
+}
+
+/// Loads (and caches) a glTF 2.0 `.gltf` / `.glb` model relative to the scene
+/// directory, including decoded PBR material textures.
+pub fn load_gltf_model(
+    assets: &mut CompileAssets,
+    id: &str,
+    path: &str,
+) -> Result<Arc<crate::gltf::GltfModel>, CompileError> {
+    let resolved = assets.resolve(path);
+    if let Some(model) = assets.gltf_models.get(&resolved) {
+        return Ok(Arc::clone(model));
+    }
+    let bytes = fs::read(&resolved).map_err(|error| CompileError::InvalidShape {
+        id: id.to_string(),
+        message: format!(
+            "failed to read glTF model `{}`: {error}",
+            resolved.display()
+        ),
+    })?;
+    let base_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
+    let model = crate::gltf::parse_gltf(&bytes, base_dir).map_err(|message| {
+        CompileError::InvalidShape {
+            id: id.to_string(),
+            message: format!(
+                "failed to parse glTF model `{}`: {message}",
+                resolved.display()
+            ),
+        }
+    })?;
+    let model = Arc::new(model);
+    assets.gltf_models.insert(resolved, Arc::clone(&model));
+    Ok(model)
+}
+
+/// Loads (and caches) an `.obj` or glTF 2.0 model mesh relative to the scene
+/// directory.
 pub fn load_obj_model(
     assets: &mut CompileAssets,
     id: &str,
@@ -1244,6 +1287,12 @@ pub fn load_obj_model(
     let resolved = assets.resolve(path);
     if let Some(model) = assets.obj_models.get(&resolved) {
         return Ok(Arc::clone(model));
+    }
+    if is_gltf_path(path) {
+        let gltf = load_gltf_model(assets, id, path)?;
+        let mesh = Arc::clone(&gltf.mesh);
+        assets.obj_models.insert(resolved, Arc::clone(&mesh));
+        return Ok(mesh);
     }
     let source = fs::read_to_string(&resolved).map_err(|error| CompileError::InvalidShape {
         id: id.to_string(),
@@ -1277,7 +1326,11 @@ pub fn preload_scene_assets(
                 let _ = load_image(&mut assets, &element.id, path)?;
             }
             ShapeSpec::Model3d { path, .. } => {
-                let _ = load_obj_model(&mut assets, &element.id, path)?;
+                if is_gltf_path(path) {
+                    let _ = load_gltf_model(&mut assets, &element.id, path)?;
+                } else {
+                    let _ = load_obj_model(&mut assets, &element.id, path)?;
+                }
             }
             ShapeSpec::Video {
                 path, loop_clip, ..

@@ -108,18 +108,24 @@ fn ease_to_curve(ease: Ease) -> Curve {
 /// preserves expanded element order (painter's order, bottom to top). This is
 /// the v0.1 compatibility view; use [`evaluate_scene_hierarchy`] for full
 /// transform and parent resolution.
-pub fn evaluate_frame(elements: &[ExpandedElement], t: u64) -> Vec<EvaluatedRect> {
+pub fn evaluate_frame(
+    elements: &[ExpandedElement],
+    t: u64,
+) -> Result<Vec<EvaluatedRect>, CompileError> {
     evaluate_frame_time(elements, t as f64)
 }
 
 /// Evaluates every element active at fractional frame time `time`.
-pub fn evaluate_frame_time(elements: &[ExpandedElement], time: f64) -> Vec<EvaluatedRect> {
+pub fn evaluate_frame_time(
+    elements: &[ExpandedElement],
+    time: f64,
+) -> Result<Vec<EvaluatedRect>, CompileError> {
     let mut out = Vec::new();
     for element in elements {
         if !is_active(element.range, time) {
             continue;
         }
-        let sampled = sample_element_channels(element, time);
+        let sampled = sample_element_channels(element, time)?;
         out.push(EvaluatedRect {
             id: element.id.clone(),
             parent: element.parent.clone(),
@@ -131,7 +137,7 @@ pub fn evaluate_frame_time(elements: &[ExpandedElement], time: f64) -> Vec<Evalu
             transform: sampled.transform,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Evaluates all elements (including inactive ones, which may still parent
@@ -154,7 +160,7 @@ pub fn evaluate_scene_hierarchy_with_overrides(
 ) -> Result<Vec<ResolvedElement>, CompileError> {
     let mut sampled: Vec<([f64; 2], Transform2D)> = Vec::with_capacity(elements.len());
     for element in elements {
-        let mut sampled_element = sample_element_channels(element, time);
+        let mut sampled_element = sample_element_channels(element, time)?;
         if let Some(position) = position_overrides.get(&element.id) {
             sampled_element.transform.position = *position;
         }
@@ -240,7 +246,7 @@ pub fn evaluate_element_local(
     element: &ExpandedElement,
     time: f64,
 ) -> Result<([f64; 2], Transform2D), CompileError> {
-    let sampled = sample_element_channels(element, time);
+    let sampled = sample_element_channels(element, time)?;
     validate_sampled(element, time, sampled.dim, sampled.transform.opacity)?;
     Ok((sampled.dim, sampled.transform))
 }
@@ -250,16 +256,28 @@ struct SampledChannels {
     transform: Transform2D,
 }
 
-fn sample_element_channels(element: &ExpandedElement, time: f64) -> SampledChannels {
+fn sample_element_channels(
+    element: &ExpandedElement,
+    time: f64,
+) -> Result<SampledChannels, CompileError> {
     let local_time = element.time_remap.local_time_f64(time);
     let range = element.local_range;
+    let fps = element.fps;
+    let map_err = |field: &str, message: String| CompileError::InvalidExpression {
+        id: element.id.clone(),
+        field: field.to_string(),
+        message,
+    };
     let mut position = sample_vec2_time(&element.pos, local_time, range);
     let dim = sample_vec2_time(&element.dim, local_time, range);
     let anchor = sample_vec2_time(&element.anchor, local_time, range);
     let mut scale = sample_vec2_time(&element.scale, local_time, range);
-    let mut rotation = sample_scalar_time(&element.rotation, local_time, range);
-    let skew = sample_scalar_time(&element.skew, local_time, range);
-    let opacity = sample_scalar_time(&element.opacity, local_time, range);
+    let mut rotation = sample_scalar_time(&element.rotation, local_time, range, fps)
+        .map_err(|m| map_err("rotation", m))?;
+    let skew = sample_scalar_time(&element.skew, local_time, range, fps)
+        .map_err(|m| map_err("skew", m))?;
+    let opacity = sample_scalar_time(&element.opacity, local_time, range, fps)
+        .map_err(|m| map_err("opacity", m))?;
     crate::sim::apply_move_effects(
         &element.move_effects,
         element.fps,
@@ -268,7 +286,7 @@ fn sample_element_channels(element: &ExpandedElement, time: f64) -> SampledChann
         &mut rotation,
         &mut scale,
     );
-    SampledChannels {
+    Ok(SampledChannels {
         dim,
         transform: Transform2D {
             position,
@@ -278,7 +296,7 @@ fn sample_element_channels(element: &ExpandedElement, time: f64) -> SampledChann
             skew,
             opacity,
         },
-    }
+    })
 }
 
 fn validate_sampled(
@@ -370,16 +388,38 @@ pub(crate) fn sample_vec2_time(anim: &AnimVec2, time: f64, range: [u64; 2]) -> [
     }
 }
 
-fn sample_scalar_time(anim: &AnimScalar, time: f64, range: [u64; 2]) -> f64 {
+fn sample_scalar_time(
+    anim: &AnimScalar,
+    time: f64,
+    range: [u64; 2],
+    fps: rastr_ir::Rational,
+) -> Result<f64, String> {
     let u = normalized_progress_time(time, range[0], range[1]);
     match anim {
-        AnimScalar::Static(value) => *value,
+        AnimScalar::Static(value) => Ok(*value),
         AnimScalar::Tween { from, to, curve } => {
             let e = curve.apply(u);
-            lerp(*from, *to, e)
+            Ok(lerp(*from, *to, e))
         }
-        AnimScalar::Track(track) => track.sample_f64(time),
+        AnimScalar::Track(track) => Ok(track.sample_f64(time)),
+        AnimScalar::Expr { source, program } => {
+            let fps_value = f64::from(fps.num) / f64::from(fps.den.max(1));
+            program
+                .eval(time, fps_value)
+                .map_err(|message| format!("`{source}`: {message}"))
+        }
     }
+}
+
+/// Samples a scalar animation channel at `time` for `fps`, evaluating
+/// deterministic expressions when present.
+pub(crate) fn sample_anim_scalar(
+    anim: &AnimScalar,
+    time: f64,
+    range: [u64; 2],
+    fps: rastr_ir::Rational,
+) -> Result<f64, String> {
+    sample_scalar_time(anim, time, range, fps)
 }
 
 fn lerp(from: f64, to: f64, e: f64) -> f64 {
@@ -488,19 +528,19 @@ elements:
         ] {
             let elements = expand_yaml(&tween_yaml(name, "[10, 15]"))?;
 
-            let at_start = evaluate_frame(&elements, 10);
+            let at_start = evaluate_frame(&elements, 10)?;
             assert_eq!(at_start.len(), 1);
             assert_eq!(at_start[0].id, "box");
             assert_eq!((at_start[0].x, at_start[0].y), (0.0, 10.0));
             assert_eq!((at_start[0].w, at_start[0].h), (10.0, 20.0));
             assert_eq!(at_start[0].rgb, Rgb([0x11, 0x22, 0x33]));
 
-            let at_end = evaluate_frame(&elements, 14);
+            let at_end = evaluate_frame(&elements, 14)?;
             assert_eq!(at_end.len(), 1);
             assert_eq!((at_end[0].x, at_end[0].y), (100.0, 110.0));
             assert_eq!((at_end[0].w, at_end[0].h), (30.0, 60.0));
 
-            let mid = evaluate_frame(&elements, 12);
+            let mid = evaluate_frame(&elements, 12)?;
             assert_eq!(mid.len(), 1);
             let expected_e = ease_by_name(name).apply(0.5);
             let expected_x = 0.0 + (100.0 - 0.0) * expected_e;
@@ -524,12 +564,12 @@ elements:
         let elements = expand_yaml(&tween_yaml("linear", "[10, 15]"))?;
         for t in [0, 9, 15, 16, 39] {
             assert!(
-                evaluate_frame(&elements, t).is_empty(),
+                evaluate_frame(&elements, t)?.is_empty(),
                 "frame {t} must be inactive for range [10, 15)"
             );
         }
         for t in 10..15 {
-            assert_eq!(evaluate_frame(&elements, t).len(), 1);
+            assert_eq!(evaluate_frame(&elements, t)?.len(), 1);
         }
         Ok(())
     }
@@ -537,10 +577,10 @@ elements:
     #[test]
     fn single_frame_range_uses_zero_progress() -> Result<(), Box<dyn std::error::Error>> {
         let elements = expand_yaml(&tween_yaml("linear", "[3, 4]"))?;
-        let rects = evaluate_frame(&elements, 3);
+        let rects = evaluate_frame(&elements, 3)?;
         assert_eq!(rects.len(), 1);
         assert_eq!((rects[0].x, rects[0].y), (0.0, 10.0));
-        assert!(evaluate_frame(&elements, 4).is_empty());
+        assert!(evaluate_frame(&elements, 4)?.is_empty());
         Ok(())
     }
 
@@ -562,7 +602,7 @@ elements:
 ";
         let elements = expand_yaml(yaml)?;
         for t in [1, 2, 3] {
-            let rects = evaluate_frame(&elements, t);
+            let rects = evaluate_frame(&elements, t)?;
             assert_eq!(rects.len(), 1);
             assert_eq!((rects[0].x, rects[0].y), (5.5, 6.25));
             assert_eq!((rects[0].w, rects[0].h), (7.0, 8.0));
@@ -593,7 +633,7 @@ elements:
 ";
         let elements = expand_yaml(yaml)?;
         for t in 0..5_u64 {
-            let rects = evaluate_frame(&elements, t);
+            let rects = evaluate_frame(&elements, t)?;
             assert_eq!(rects.len(), 1);
             assert_eq!(rects[0].x, 10.0);
             let expected_y = 20.0 + (t as f64).powi(2);
@@ -625,7 +665,7 @@ elements:
 ";
         let elements = expand_yaml(yaml)?;
         for t in 2..6_u64 {
-            let rects = evaluate_frame(&elements, t);
+            let rects = evaluate_frame(&elements, t)?;
             assert_eq!(rects.len(), 1);
             let dt = (t - 2) as f64;
             assert!((rects[0].x - 3.0 * dt).abs() < 1e-12);
@@ -661,7 +701,7 @@ elements:
     fill: \"#030303\"
 ";
         let elements = expand_yaml(yaml)?;
-        let ids: Vec<String> = evaluate_frame(&elements, 1)
+        let ids: Vec<String> = evaluate_frame(&elements, 1)?
             .into_iter()
             .map(|rect| rect.id)
             .collect();

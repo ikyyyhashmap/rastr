@@ -1491,6 +1491,10 @@ pub(crate) const MESH_SHADER: &str = r#"
 const PBR_PI: f32 = 3.141592653589793;
 const PBR_SHADOW_BIAS: f32 = 0.0025;
 const PBR_SHADOW_NORMAL_OFFSET: f32 = 0.02;
+const ENV_IRRADIANCE_SIZE: u32 = 16u;
+const ENV_PREFILTER_SIZE: u32 = 16u;
+const ENV_PREFILTER_LEVELS: u32 = 5u;
+const ENV_BRDF_SIZE: u32 = 16u;
 
 struct MeshUniforms {
     base_color: vec4<f32>,
@@ -1503,6 +1507,8 @@ struct MeshUniforms {
     basis_up: vec4<f32>,
     basis_fwd: vec4<f32>,
     bounds: vec4<f32>,
+    tex_flags: vec4<f32>,
+    env_params: vec4<f32>,
 };
 
 struct VsOut {
@@ -1510,6 +1516,8 @@ struct VsOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) view_z: f32,
+    @location(3) uv: vec2<f32>,
+    @location(4) tangent: vec4<f32>,
 };
 
 @vertex
@@ -1517,18 +1525,29 @@ fn vs_mesh(
     @location(0) clip: vec4<f32>,
     @location(1) world: vec3<f32>,
     @location(2) normal: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) tangent: vec4<f32>,
 ) -> VsOut {
     var out: VsOut;
     out.position = clip;
     out.world = world;
     out.normal = normal;
     out.view_z = clip.w;
+    out.uv = uv;
+    out.tangent = tangent;
     return out;
 }
 
 @group(0) @binding(0) var<uniform> u: MeshUniforms;
 @group(0) @binding(1) var t_shadow: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var t_base_color: texture_2d<f32>;
+@group(0) @binding(4) var t_metallic_roughness: texture_2d<f32>;
+@group(0) @binding(5) var t_normal_map: texture_2d<f32>;
+@group(0) @binding(6) var tex_sampler: sampler;
+@group(0) @binding(7) var t_env_irradiance: texture_2d<f32>;
+@group(0) @binding(8) var t_env_prefilter: texture_2d<f32>;
+@group(0) @binding(9) var t_env_brdf: texture_2d<f32>;
 
 struct FsOut {
     @location(0) color: vec4<f32>,
@@ -1573,6 +1592,14 @@ fn pbr_linear_to_srgb(c: f32) -> f32 {
     return clamp(1.055 * pow(v, 1.0 / 2.4) - 0.055, 0.0, 1.0);
 }
 
+fn pbr_srgb_to_linear(c: f32) -> f32 {
+    let v = clamp(c, 0.0, 1.0);
+    if (v <= 0.04045) {
+        return v / 12.92;
+    }
+    return pow((v + 0.055) / 1.055, 2.4);
+}
+
 fn pbr_shadow_factor(world: vec3<f32>) -> f32 {
     let lx = dot(world, u.basis_right.xyz);
     let ly = dot(world, u.basis_up.xyz);
@@ -1614,18 +1641,193 @@ fn pbr_shadow_factor(world: vec3<f32>) -> f32 {
     return select(1.0, lit / 9.0, in_bounds);
 }
 
+struct FaceUv {
+    face: u32,
+    u: f32,
+    v: f32,
+};
+
+fn cube_face_uv(dir: vec3<f32>) -> FaceUv {
+    let ax = abs(dir.x);
+    let ay = abs(dir.y);
+    let az = abs(dir.z);
+    var face = 0u;
+    var sc = 0.0;
+    var tc = 0.0;
+    var ma = 1.0;
+    if (ax >= ay && ax >= az) {
+        ma = max(ax, 1.0e-20);
+        if (dir.x >= 0.0) {
+            face = 0u;
+            sc = -dir.z;
+            tc = -dir.y;
+        } else {
+            face = 1u;
+            sc = dir.z;
+            tc = -dir.y;
+        }
+    } else if (ay >= ax && ay >= az) {
+        ma = max(ay, 1.0e-20);
+        if (dir.y >= 0.0) {
+            face = 2u;
+            sc = dir.x;
+            tc = dir.z;
+        } else {
+            face = 3u;
+            sc = dir.x;
+            tc = -dir.z;
+        }
+    } else {
+        ma = max(az, 1.0e-20);
+        if (dir.z >= 0.0) {
+            face = 4u;
+            sc = dir.x;
+            tc = -dir.y;
+        } else {
+            face = 5u;
+            sc = -dir.x;
+            tc = -dir.y;
+        }
+    }
+    var out: FaceUv;
+    out.face = face;
+    out.u = (sc / ma) * 0.5 + 0.5;
+    out.v = (tc / ma) * 0.5 + 0.5;
+    return out;
+}
+
+fn cube_fetch(
+    map: texture_2d<f32>,
+    max_i: i32,
+    base_y: i32,
+    ix: i32,
+    iy: i32,
+) -> vec3<f32> {
+    let cx = clamp(ix, 0, max_i);
+    let cy = clamp(iy, 0, max_i);
+    return textureLoad(map, vec2<i32>(cx, base_y + cy), 0).rgb;
+}
+
+fn sample_cube(
+    map: texture_2d<f32>,
+    size: u32,
+    layer: u32,
+    dir: vec3<f32>,
+) -> vec3<f32> {
+    let fuv = cube_face_uv(dir);
+    let size_f = f32(size);
+    let x = fuv.u * size_f - 0.5;
+    let y = fuv.v * size_f - 0.5;
+    let x0 = floor(x);
+    let y0 = floor(y);
+    let fx = x - x0;
+    let fy = y - y0;
+    let x0i = i32(x0);
+    let y0i = i32(y0);
+    let max_i = i32(size) - 1;
+    let base_y = i32((layer * 6u + fuv.face) * size);
+    let c00 = cube_fetch(map, max_i, base_y, x0i, y0i);
+    let c10 = cube_fetch(map, max_i, base_y, x0i + 1, y0i);
+    let c01 = cube_fetch(map, max_i, base_y, x0i, y0i + 1);
+    let c11 = cube_fetch(map, max_i, base_y, x0i + 1, y0i + 1);
+    let top = c00 + (c10 - c00) * fx;
+    let bottom = c01 + (c11 - c01) * fx;
+    return top + (bottom - top) * fy;
+}
+
+fn sample_prefilter(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let scaled = clamp(roughness, 0.0, 1.0) * f32(ENV_PREFILTER_LEVELS - 1u);
+    let level0 = floor(scaled);
+    let frac = scaled - level0;
+    let l0 = min(u32(level0), ENV_PREFILTER_LEVELS - 1u);
+    let l1 = min(l0 + 1u, ENV_PREFILTER_LEVELS - 1u);
+    let a = sample_cube(t_env_prefilter, ENV_PREFILTER_SIZE, l0, dir);
+    if (l1 == l0 || frac <= 0.0) {
+        return a;
+    }
+    let b = sample_cube(t_env_prefilter, ENV_PREFILTER_SIZE, l1, dir);
+    return a + (b - a) * frac;
+}
+
+fn brdf_fetch(map: texture_2d<f32>, max_i: i32, ix: i32, iy: i32) -> vec2<f32> {
+    let cx = clamp(ix, 0, max_i);
+    let cy = clamp(iy, 0, max_i);
+    return textureLoad(map, vec2<i32>(cx, cy), 0).rg;
+}
+
+fn sample_brdf(n_dot_v: f32, roughness: f32) -> vec2<f32> {
+    let size_f = f32(ENV_BRDF_SIZE);
+    let fx = clamp(n_dot_v, 0.0, 1.0) * size_f - 0.5;
+    let fy = clamp(roughness, 0.0, 1.0) * size_f - 0.5;
+    let x0 = floor(fx);
+    let y0 = floor(fy);
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let x0i = i32(x0);
+    let y0i = i32(y0);
+    let max_i = i32(ENV_BRDF_SIZE) - 1;
+    let c00 = brdf_fetch(t_env_brdf, max_i, x0i, y0i);
+    let c10 = brdf_fetch(t_env_brdf, max_i, x0i + 1, y0i);
+    let c01 = brdf_fetch(t_env_brdf, max_i, x0i, y0i + 1);
+    let c11 = brdf_fetch(t_env_brdf, max_i, x0i + 1, y0i + 1);
+    let top = c00 + (c10 - c00) * tx;
+    let bottom = c01 + (c11 - c01) * tx;
+    return top + (bottom - top) * ty;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> FsOut {
-    var n = normalize(in.normal);
     let v = normalize(u.camera_pos.xyz - in.world);
+    var n = normalize(in.normal);
     if (dot(n, v) < 0.0) {
         n = -n;
     }
-    let n_dot_v = max(dot(n, v), 1.0e-6);
-    let metallic = clamp(u.base_color.w, 0.0, 1.0);
-    let roughness = clamp(u.emissive.w, 0.02, 1.0);
-    let base = u.base_color.rgb;
+    let shadow_n = n;
+    var base = u.base_color.rgb;
+    var metallic = clamp(u.base_color.w, 0.0, 1.0);
+    var roughness = clamp(u.emissive.w, 0.02, 1.0);
     var out_rgb = u.emissive.rgb;
+
+    if (u.tex_flags.x > 0.5) {
+        let texel = textureSample(t_base_color, tex_sampler, in.uv);
+        var rgb = texel.rgb;
+        if (u.env_params.z > 0.5) {
+            rgb = vec3<f32>(
+                pbr_srgb_to_linear(rgb.r),
+                pbr_srgb_to_linear(rgb.g),
+                pbr_srgb_to_linear(rgb.b),
+            );
+        }
+        base = base * rgb;
+    }
+    if (u.tex_flags.y > 0.5) {
+        let texel = textureSample(t_metallic_roughness, tex_sampler, in.uv);
+        metallic = clamp(metallic * texel.b, 0.0, 1.0);
+        roughness = clamp(roughness * texel.g, 0.02, 1.0);
+    }
+    if (u.tex_flags.z > 0.5) {
+        let texel = textureSample(t_normal_map, tex_sampler, in.uv);
+        let scale = u.env_params.y;
+        let local = vec3<f32>(
+            (texel.r * 2.0 - 1.0) * scale,
+            (texel.g * 2.0 - 1.0) * scale,
+            texel.b * 2.0 - 1.0,
+        );
+        let raw_t = in.tangent.xyz;
+        let t_ortho = raw_t - n * dot(raw_t, n);
+        let t_len = length(t_ortho);
+        if (t_len > 1.0e-8) {
+            let t = t_ortho / t_len;
+            let b = cross(n, t) * in.tangent.w;
+            let mapped = normalize(t * local.x + b * local.y + n * local.z);
+            if (dot(mapped, v) < 0.0) {
+                n = -mapped;
+            } else {
+                n = mapped;
+            }
+        }
+    }
+    let n_dot_v = max(dot(n, v), 1.0e-6);
 
     let dir_len_sq = dot(u.dir_dir.xyz, u.dir_dir.xyz);
     if (dir_len_sq > 1.0e-12 && u.dir_dir.w > 0.0) {
@@ -1642,7 +1844,7 @@ fn fs_main(in: VsOut) -> FsOut {
             let d = pbr_ggx_ndf(n_dot_h, roughness);
             let g = pbr_smith_g1(n_dot_v, roughness) * pbr_smith_g1(n_dot_l, roughness);
             let denom = 4.0 * n_dot_v * n_dot_l;
-            let shadow_pos = in.world + n * PBR_SHADOW_NORMAL_OFFSET;
+            let shadow_pos = in.world + shadow_n * PBR_SHADOW_NORMAL_OFFSET;
             let shadow = select(1.0, pbr_shadow_factor(shadow_pos), u.dir_color.w > 0.5);
             for (var ch = 0; ch < 3; ch = ch + 1) {
                 let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
@@ -1656,21 +1858,35 @@ fn fs_main(in: VsOut) -> FsOut {
         }
     }
 
-    let ambient = u.ambient.rgb;
-    let horizon = ambient * 0.9;
-    let gradient = ambient * 0.5;
-    let irradiance = horizon + gradient * (2.0 / 3.0) * n.y;
-    let reflect_y = 2.0 * n_dot_v * n.y - v.y;
-    let blur = roughness * roughness;
-    let specular_y = reflect_y * (1.0 - blur) + (2.0 / 3.0) * n.y * blur;
-    let reflected = horizon + gradient * specular_y;
-    let grazing = pow(1.0 - n_dot_v, 5.0);
-    for (var ch = 0; ch < 3; ch = ch + 1) {
-        let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
-        let fresnel = f0 + (max(1.0 - roughness, f0) - f0) * grazing;
-        let diffuse_ambient = base[ch] * (1.0 - metallic) * (1.0 - fresnel) * irradiance[ch];
-        let specular_ambient = fresnel * reflected[ch];
-        out_rgb[ch] = out_rgb[ch] + diffuse_ambient + specular_ambient;
+    if (u.tex_flags.w > 0.5) {
+        let intensity = u.env_params.x;
+        let irradiance = sample_cube(t_env_irradiance, ENV_IRRADIANCE_SIZE, 0u, n);
+        let reflect = 2.0 * n_dot_v * n - v;
+        let prefiltered = sample_prefilter(reflect, roughness);
+        let brdf = sample_brdf(clamp(n_dot_v, 0.0, 1.0), roughness);
+        for (var ch = 0; ch < 3; ch = ch + 1) {
+            let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
+            let specular = prefiltered[ch] * (f0 * brdf.x + brdf.y);
+            let diffuse = base[ch] * (1.0 - metallic) * irradiance[ch];
+            out_rgb[ch] = out_rgb[ch] + (diffuse + specular) * intensity;
+        }
+    } else {
+        let ambient = u.ambient.rgb;
+        let horizon = ambient * 0.9;
+        let gradient = ambient * 0.5;
+        let irradiance = horizon + gradient * (2.0 / 3.0) * n.y;
+        let reflect_y = 2.0 * n_dot_v * n.y - v.y;
+        let blur = roughness * roughness;
+        let specular_y = reflect_y * (1.0 - blur) + (2.0 / 3.0) * n.y * blur;
+        let reflected = horizon + gradient * specular_y;
+        let grazing = pow(1.0 - n_dot_v, 5.0);
+        for (var ch = 0; ch < 3; ch = ch + 1) {
+            let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
+            let fresnel = f0 + (max(1.0 - roughness, f0) - f0) * grazing;
+            let diffuse_ambient = base[ch] * (1.0 - metallic) * (1.0 - fresnel) * irradiance[ch];
+            let specular_ambient = fresnel * reflected[ch];
+            out_rgb[ch] = out_rgb[ch] + diffuse_ambient + specular_ambient;
+        }
     }
 
     let alpha = clamp(u.camera_pos.w, 0.0, 1.0);
