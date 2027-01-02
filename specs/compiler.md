@@ -144,6 +144,32 @@ from the frame header's integer `frame_index` and rational `fps` (no float
 seconds are stored in IR), and a bit-identical identity at `amplitude_px == 0`.
 CPU golden and GPU parity are covered by deterministic tests (`MAE <= 1.0`).
 
+## Wave D VFX post-effects (`zoom_blur`, `swirl`, `circular_ripple`, `edge_glow`, `replace_color`, `pixelate`, `spectral_map`, `radial_rays`)
+
+Strict YAML effect types (aliases in parentheses) lower to per-element
+`EffectSpec` variants and display-space IR v0.2 post ops:
+
+| YAML `type` | Fields (defaults) | Validation |
+| --- | --- | --- |
+| `zoom_blur` (`zoomblur`) | `center?` `[0.5, 0.5]`, `strength?` `0.25`, `samples?` `16` | `center` finite in `[0, 1]^2`; `strength` in `[0, 2]`; `samples` in `[2, 64]`. `strength: 0` is a no-op. |
+| `swirl` | `center?` `[0.5, 0.5]`, `radius?` `128`, `strength?` `1.0`, `angle_deg?` `90` | `radius >= 0`; `strength` in `[-4, 4]`; `angle_deg` in `[-360, 360]`. Zero radius/strength/angle is a no-op. |
+| `circular_ripple` (`circularripple`) | `center?`, `frequency?` `4.0`, `amplitude?` `8.0`, `phase?` `0.0`, `radius?` `256`, `falloff?` `0.25` | `frequency` in `(0, 1024]`; `amplitude >= 0`; `phase` finite; `radius >= 0`; `falloff` in `[0, 1]`. |
+| `edge_glow` (`edgeglow`) | `color?` `#ffffff`, `threshold?` `0.05`, `intensity?` `1.0`, `radius?` `4.0` | `threshold` in `[0, 1]`; `intensity` in `[0, 16]`; `radius` in `[0, 64]`. |
+| `replace_color` (`replacecolor`) | `target_color?` `#000000`, `new_color?` `#ffffff`, `tolerance?` `0.15`, `softness?` `0.1` | `tolerance`/`softness` in `[0, 1]`. |
+| `pixelate` | `block_size` required | integer in `[1, 1024]`; `1` is a no-op. |
+| `spectral_map` (`spectralmap`) | `phase?` `0.0`, `spread?` `1.0`, `mix?` `1.0` | `phase`/`mix` in `[0, 1]`; `spread` in `[0, 4]`; `mix: 0` is a no-op. |
+| `radial_rays` (`radialrays`) | `center?`, `intensity?` `1.0`, `decay?` `0.9`, `samples?` `24`, `threshold?` `0.6` | `intensity` in `[0, 16]`; `decay` in `[0, 1]`; `samples` in `[2, 64]`; `threshold` in `[0, 1]`. |
+
+Unknown keys, non-finite numbers, negative radius/frequency/block size, or
+out-of-range strengths/samples fail loudly at YAML parse and IR validation.
+Global `post_effects` and per-element `effects` both accept these ops (they are
+display-space ops, unlike linear-HDR grading). `--plan` prints one
+`post_effect <name> display ...` line per op with the exact lowered math (see
+`rastr_compiler::lower::post_effect_plan_lines`). CPU golden implementations
+live in `rastr_ir::post::apply_*`; WGSL shaders in
+`rastr_backend::v2_gpu_wgsl` mirror them and are covered by Vulkan parity tests
+(`MAE <= 1.0`).
+
 ## Reusable compositions / pre-comps
 
 ```yaml

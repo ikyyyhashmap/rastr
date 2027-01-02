@@ -1271,7 +1271,15 @@ fn remap_op(op: &OpV2, maps: &CategoryRemaps, group: &str) -> Result<OpV2, Proje
             | PostOpV2::ChromaticAberration { .. }
             | PostOpV2::LensDistortion { .. }
             | PostOpV2::TurbulentDisplace { .. }
-            | PostOpV2::HdrBloom { .. } => {}
+            | PostOpV2::HdrBloom { .. }
+            | PostOpV2::ZoomBlur { .. }
+            | PostOpV2::Swirl { .. }
+            | PostOpV2::CircularRipple { .. }
+            | PostOpV2::EdgeGlow { .. }
+            | PostOpV2::ReplaceColor { .. }
+            | PostOpV2::Pixelate { .. }
+            | PostOpV2::SpectralMap { .. }
+            | PostOpV2::RadialRays { .. } => {}
         },
         OpV2::CompositeTarget { source, .. } => {
             *source = source

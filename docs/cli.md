@@ -666,6 +666,20 @@ rastr schema --kind all > rastr-schemas.json
   `octaves`, optional `persistence`/`amplitude_px`/`speed`), emitted as IR v0.2
   display post-op tag 21. `lens_distortion` is linear-HDR post-op tag 20.
 
+### Wave D CLI notes
+
+- IR v0.2 adds post-op tags `23..30` for the reusable display-space VFX ops:
+  `zoom_blur`, `swirl`, `circular_ripple`, `edge_glow`, `replace_color`,
+  `pixelate`, `spectral_map`, and `radial_rays`. They are available in global
+  `post_effects` and per-element `effects` (`--emit-v2`), with CPU golden and
+  Vulkan GPU parity (`MAE <= 1.0`, `cargo test --features gpu --test v2_gpu`).
+- `rastr compile --emit-v2 --plan` prints one
+  `post_effect <name> display ...` line per VFX op with its exact lowered math
+  (scale/rotation/wheel formulas, Sobel normalization, bilinear filtering, and
+  identity-at-zero behavior).
+- `rastr schema --kind scene` includes all eight effect schemas with strict
+  bounds and `additionalProperties: false`.
+
 ### Wave A CLI notes
 
 - IR v0.2 `.rbc` format version is `3` (adds `draw_path`, `working_space`,

@@ -2887,3 +2887,381 @@ fn fs_aov_b(in: AovVsOut) -> AovFsOutB {
     return out;
 }
 "#;
+
+// ---------------------------------------------------------------------------
+// Wave D display-space VFX post-effect shaders (CPU golden parity)
+// ---------------------------------------------------------------------------
+
+pub(crate) const VFX_BILINEAR_FN: &str = r#"
+fn vfx_sample_bilinear(t: texture_2d<f32>, px: f32, py: f32, dims: vec2<i32>) -> vec4<f32> {
+    let ix = px - 0.5;
+    let iy = py - 0.5;
+    let x0 = floor(ix);
+    let y0 = floor(iy);
+    let fx = ix - x0;
+    let fy = iy - y0;
+    let max_x = max(dims.x - 1, 0);
+    let max_y = max(dims.y - 1, 0);
+    let x0i = i32(x0);
+    let y0i = i32(y0);
+    let c00 = textureLoad(t, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c10 = textureLoad(t, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c01 = textureLoad(t, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let c11 = textureLoad(t, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let top = c00 + (c10 - c00) * fx;
+    let bottom = c01 + (c11 - c01) * fx;
+    return top + (bottom - top) * fy;
+}
+
+fn vfx_straight(pixel: vec4<f32>) -> vec3<f32> {
+    let alpha = clamp(pixel.a, 0.0, 1.0);
+    if (alpha <= 1.0e-12) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    return clamp(pixel.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"#;
+
+pub(crate) const ZOOM_BLUR_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // center.x, center.y, strength, samples
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let strength = p.a.z;
+    let n = u32(p.a.w);
+    if (strength == 0.0 || n < 2u) {
+        return textureLoad(t0, c, 0);
+    }
+    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
+    let cx = p.a.x * dims_f.x;
+    let cy = p.a.y * dims_f.y;
+    var acc = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let t = f32(i) / f32(n - 1u);
+        let scale = 1.0 + strength * (t - 0.5);
+        let sx = cx + (pos.x - cx) * scale;
+        let sy = cy + (pos.y - cy) * scale;
+        acc = acc + vfx_sample_bilinear(t0, sx, sy, dims);
+    }
+    return acc / f32(n);
+}
+"#;
+
+pub(crate) const SWIRL_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // center.x, center.y, radius, strength
+    b: vec4<f32>, // angle_deg, 0, 0, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let radius = p.a.z;
+    let strength = p.a.w;
+    let angle_deg = p.b.x;
+    if (radius <= 0.0 || strength == 0.0 || angle_deg == 0.0) {
+        return textureLoad(t0, c, 0);
+    }
+    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
+    let cx = p.a.x * dims_f.x;
+    let cy = p.a.y * dims_f.y;
+    let dx = pos.x - cx;
+    let dy = pos.y - cy;
+    let r = sqrt(dx * dx + dy * dy);
+    if (r >= radius) {
+        return textureLoad(t0, c, 0);
+    }
+    let t = r / radius;
+    let falloff = 1.0 - t * t;
+    let theta = radians(angle_deg * strength * falloff);
+    let sin_t = sin(theta);
+    let cos_t = cos(theta);
+    let sx = cx + dx * cos_t - dy * sin_t;
+    let sy = cy + dx * sin_t + dy * cos_t;
+    return vfx_sample_bilinear(t0, sx, sy, dims);
+}
+"#;
+
+pub(crate) const CIRCULAR_RIPPLE_SHADER: &str = r#"
+const RIPPLE_PI: f32 = 3.141592653589793;
+
+struct Params {
+    a: vec4<f32>, // center.x, center.y, frequency, amplitude
+    b: vec4<f32>, // phase_deg, radius, falloff, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let amplitude = p.a.w;
+    let radius = p.b.y;
+    if (amplitude == 0.0 || radius <= 0.0) {
+        return textureLoad(t0, c, 0);
+    }
+    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
+    let cx = p.a.x * dims_f.x;
+    let cy = p.a.y * dims_f.y;
+    let dx = pos.x - cx;
+    let dy = pos.y - cy;
+    let r = sqrt(dx * dx + dy * dy);
+    if (r <= 1.0e-12 || r > radius) {
+        return textureLoad(t0, c, 0);
+    }
+    let falloff = clamp(p.b.z, 0.0, 1.0);
+    let inner = radius * (1.0 - falloff);
+    var weight = 1.0;
+    if (falloff > 0.0 && r > inner) {
+        let span = radius - inner;
+        if (span <= 1.0e-12) {
+            weight = 0.0;
+        } else {
+            weight = clamp((radius - r) / span, 0.0, 1.0);
+        }
+    }
+    if (weight <= 0.0) {
+        return textureLoad(t0, c, 0);
+    }
+    let wave = sin(2.0 * RIPPLE_PI * p.a.z * (r / radius) + radians(p.b.x));
+    let offset = amplitude * weight * wave;
+    let scale = (r + offset) / r;
+    let sx = cx + dx * scale;
+    let sy = cy + dy * scale;
+    return vfx_sample_bilinear(t0, sx, sy, dims);
+}
+"#;
+
+pub(crate) const EDGE_GLOW_MASK_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // threshold, 0, 0, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+fn edge_glow_luma(t: texture_2d<f32>, x: i32, y: i32) -> f32 {
+    let straight = vfx_straight(textureLoad(t, vec2<i32>(x, y), 0));
+    return 0.2126 * straight.r + 0.7152 * straight.g + 0.0722 * straight.b;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let x0 = max(c.x - 1, 0);
+    let x1 = min(c.x + 1, dims.x - 1);
+    let y0 = max(c.y - 1, 0);
+    let y1 = min(c.y + 1, dims.y - 1);
+    let l00 = edge_glow_luma(t0, x0, y0);
+    let l10 = edge_glow_luma(t0, c.x, y0);
+    let l20 = edge_glow_luma(t0, x1, y0);
+    let l01 = edge_glow_luma(t0, x0, c.y);
+    let l21 = edge_glow_luma(t0, x1, c.y);
+    let l02 = edge_glow_luma(t0, x0, y1);
+    let l12 = edge_glow_luma(t0, c.x, y1);
+    let l22 = edge_glow_luma(t0, x1, y1);
+    let gx = (l20 + 2.0 * l21 + l22) - (l00 + 2.0 * l01 + l02);
+    let gy = (l02 + 2.0 * l12 + l22) - (l00 + 2.0 * l10 + l20);
+    let magnitude = sqrt(gx * gx + gy * gy) / 4.0;
+    let threshold = p.a.x;
+    let denom = max(1.0 - threshold, 1.0e-6);
+    let edge = clamp((magnitude - threshold) / denom, 0.0, 1.0);
+    return vec4<f32>(edge, 0.0, 0.0, 1.0);
+}
+"#;
+
+pub(crate) const EDGE_GLOW_COMBINE_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // color.r, color.g, color.b, intensity
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+@group(0) @binding(2) var t1: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let base = textureLoad(t0, c, 0);
+    let mask = textureLoad(t1, c, 0).r;
+    let coverage = clamp(mask * p.a.w, 0.0, 1.0);
+    let alpha = clamp(base.a, 0.0, 1.0);
+    let rgb = clamp(base.rgb * (1.0 - coverage) + p.a.rgb * coverage, vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_alpha = clamp(alpha * (1.0 - coverage) + coverage, 0.0, 1.0);
+    return vec4<f32>(rgb, out_alpha);
+}
+"#;
+
+pub(crate) const REPLACE_COLOR_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // target.r, target.g, target.b, tolerance
+    b: vec4<f32>, // new.r, new.g, new.b, softness
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let base = textureLoad(t0, c, 0);
+    let alpha = clamp(base.a, 0.0, 1.0);
+    if (alpha <= 1.0e-12) {
+        return base;
+    }
+    let straight = vfx_straight(base);
+    let diff = straight - p.a.rgb;
+    let distance = sqrt((diff.r * diff.r + diff.g * diff.g + diff.b * diff.b) / 3.0);
+    let tolerance = p.a.w;
+    let softness = p.b.w;
+    var weight = 0.0;
+    if (distance <= tolerance) {
+        weight = 1.0;
+    } else if (softness > 0.0 && distance < tolerance + softness) {
+        weight = clamp((tolerance + softness - distance) / softness, 0.0, 1.0);
+    }
+    if (weight <= 0.0) {
+        return base;
+    }
+    let out_rgb = clamp(straight + (p.b.rgb - straight) * weight, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;
+    return vec4<f32>(out_rgb, alpha);
+}
+"#;
+
+pub(crate) const PIXELATE_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // block_size, 0, 0, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let block = u32(max(p.a.x, 1.0));
+    if (block <= 1u) {
+        return textureLoad(t0, c, 0);
+    }
+    let bx = (u32(c.x) / block) * block;
+    let by = (u32(c.y) / block) * block;
+    let sx = min(bx + block / 2u, u32(max(dims.x - 1, 0)));
+    let sy = min(by + block / 2u, u32(max(dims.y - 1, 0)));
+    return textureLoad(t0, vec2<i32>(i32(sx), i32(sy)), 0);
+}
+"#;
+
+pub(crate) const SPECTRAL_MAP_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // phase, spread, mix, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+fn spectral_wheel(hue: f32) -> vec3<f32> {
+    let wrapped = hue - floor(hue);
+    let scaled = wrapped * 6.0;
+    let fl = floor(scaled);
+    let sector = i32(fl) % 6;
+    let frac = scaled - fl;
+    if (sector == 0) {
+        return vec3<f32>(1.0, frac, 0.0);
+    }
+    if (sector == 1) {
+        return vec3<f32>(1.0 - frac, 1.0, 0.0);
+    }
+    if (sector == 2) {
+        return vec3<f32>(0.0, 1.0, frac);
+    }
+    if (sector == 3) {
+        return vec3<f32>(0.0, 1.0 - frac, 1.0);
+    }
+    if (sector == 4) {
+        return vec3<f32>(frac, 0.0, 1.0);
+    }
+    return vec3<f32>(1.0, 0.0, 1.0 - frac);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let base = textureLoad(t0, c, 0);
+    let mix = p.a.z;
+    if (mix <= 0.0) {
+        return base;
+    }
+    let alpha = clamp(base.a, 0.0, 1.0);
+    if (alpha <= 1.0e-12) {
+        return base;
+    }
+    let straight = vfx_straight(base);
+    let luma = 0.2126 * straight.r + 0.7152 * straight.g + 0.0722 * straight.b;
+    let spectral = spectral_wheel(p.a.x + luma * p.a.y) * luma;
+    let out_rgb = clamp(straight * (1.0 - mix) + spectral * mix, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;
+    return vec4<f32>(out_rgb, alpha);
+}
+"#;
+
+pub(crate) const RADIAL_RAYS_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // center.x, center.y, intensity, decay
+    b: vec4<f32>, // samples, threshold, 0, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let intensity = p.a.z;
+    let n = u32(p.b.x);
+    if (intensity <= 0.0 || n < 2u) {
+        return textureLoad(t0, c, 0);
+    }
+    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
+    let cx = p.a.x * dims_f.x;
+    let cy = p.a.y * dims_f.y;
+    let decay = p.a.w;
+    let threshold = p.b.y;
+    let denom = max(1.0 - threshold, 1.0e-6);
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_alpha = 0.0;
+    var weight_sum = 0.0;
+    var weight = 1.0;
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let t = f32(i) / f32(n - 1u);
+        let sx = pos.x + (cx - pos.x) * t;
+        let sy = pos.y + (cy - pos.y) * t;
+        let sample = vfx_sample_bilinear(t0, sx, sy, dims);
+        let straight = vfx_straight(sample);
+        let luma = 0.2126 * straight.r + 0.7152 * straight.g + 0.0722 * straight.b;
+        let bright = clamp((luma - threshold) / denom, 0.0, 1.0);
+        acc_rgb = acc_rgb + sample.rgb * bright * weight;
+        acc_alpha = acc_alpha + sample.a * bright * weight;
+        weight_sum = weight_sum + weight;
+        weight = weight * decay;
+    }
+    if (weight_sum <= 0.0) {
+        return textureLoad(t0, c, 0);
+    }
+    let base = textureLoad(t0, c, 0);
+    let alpha = clamp(base.a, 0.0, 1.0);
+    let scale = intensity / weight_sum;
+    let rgb = clamp(base.rgb + acc_rgb * scale, vec3<f32>(0.0), vec3<f32>(1.0));
+    let added_alpha = clamp(acc_alpha * scale, 0.0, 1.0);
+    let out_alpha = clamp(alpha + added_alpha * (1.0 - alpha), 0.0, 1.0);
+    return vec4<f32>(rgb, out_alpha);
+}
+"#;

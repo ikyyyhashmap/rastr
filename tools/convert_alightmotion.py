@@ -11,28 +11,49 @@ Design notes
 ------------
 * The converter is deterministic: no wall-clock values, sorted maps, stable
   float formatting (`%.6f`), stdlib + Pillow + numpy only.
+* Canvas geometry is taken from the XML scene `width`/`height` (previously the
+  AM 1080x1920 canvas was hardcoded; now `RastrModel.am_w/am_h` follow the
+  project so 720x900 and 1080x1920 projects both scale exactly).
 * Time base: AM transform keyframes store normalized time (`t` in layer
   duration units).  Reference/export frame `k` is verified to sample AM
-  timeline time `(k - 1) / fps` (see CONVERSION_REPORT.md in the generated
-  project); all keyframes and effect properties are evaluated at that time.
+  timeline time `(k - 1) / fps`; all keyframes and effect properties are
+  evaluated at that time.  Nested `<embedScene>` layers remap their nested
+  `<scene>` timeline through the embed layer's `startTime`/`speed`.
 * Easing: `e` on a keyframe applies to the segment *ending* at that keyframe
   (incoming convention, verified against rig geometry).  `cubicBezier x1 y1
   x2 y2` is CSS-style; `cyclic <period> ...` is evaluated as
   `0.5 - 0.5*cos(2*pi*u/period)` (verified against the rig rotation curve).
 * Animation is sampled per output frame and emitted as linear keyframes so
   fractional AM keyframe times survive the integer frame clock exactly.
-* Adjustments (AM label "Cc" shapes 152/153) are lowered to global
-  `post_effects` (linear-HDR `curves` tone LUT + `hue_saturation` + `sharpen`).
-* `swing2` is emitted as a baked orbital wobble + micro-rotation (see
-  SWING_* constants and CONVERSION_REPORT.md); `oscillate3`, `tile`, `lift`,
-  `swirl4`, and the missing `am:` gradient-overlay texture are documented
-  approximations / explicit omissions in the report.
+* Nested `<embedScene>` pre-comps are **flattened** into the main scene: each
+  embedScene becomes a transform-only group element and its nested `<scene>`
+  children are emitted with namespaced ids and parent chains.  Flattening is
+  used instead of Wave B `groups/` because rastr group caches compile each
+  group as an isolated scene; flattening preserves the AM parent hierarchy,
+  per-layer VFX stacks, and time remapping without duplicating global post
+  effects (see CONVERSION_REPORT.md).
+* `<text>` elements lower to rastr `text` shapes using the deterministic
+  built-in bitmap font fallback (AM imported fonts are not shipped with the
+  XML); size/color/alignment/transform are preserved.
+* `<camera>` transforms lower to a `camera3d` block whose projection is
+  calibrated to the AM camera position/fov (1:1 canvas mapping for the project
+  camera).  `<drawing>` elements are unmapped and listed explicitly.
+* AM VFX effects `zoomblur3`, `streaks` (mapped to radial `zoom_blur`),
+  `swirl4`, `circularripple2`, `edgeglow`, `replacecolor`, `pixelate2`,
+  `spectralmap`, and `radialrays` lower to per-element rastr `effects:`
+  entries (display-space IR v0.2 post-effect ops).  Hidden effects and all
+  truly unmapped ops are listed explicitly in CONVERSION_REPORT.md.
+* Missing `am:` media URIs resolve to deterministic generated placeholder
+  PNGs (seeded by the URI hash) and are documented in the report.
 """
 from __future__ import annotations
 
 import argparse
+import colorsys
+import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -261,9 +282,12 @@ class Channel:
             self.value: Any = None
         elif "value" in node.attrib:
             raw = [float(x) for x in node.attrib["value"].split(",")]
-            self.value = raw[:2] if vector else raw[0]
-        else:
+            self.value = raw if vector else raw[0]
+        elif any(child.tag == "kf" for child in node):
             self.value = Track(node, vector)
+        else:
+            # Empty channel element (e.g. `<location />`): use the default.
+            self.value = None
 
     def is_track(self) -> bool:
         return isinstance(self.value, Track)
@@ -285,29 +309,134 @@ class Channel:
 # Scene parsing
 # ---------------------------------------------------------------------------
 
+BLEND_MAP = {
+    "normal": "normal",
+    "screen": "screen",
+    "multiply": "multiply",
+    "overlay": "overlay",
+    "add": "add",
+    "linear-dodge": "add",
+    "difference": "difference",
+    "exclude": "difference",
+    "mask": "normal",
+}
+
+# AM effect short ids that map to dedicated rastr ops.
+MAPPED_VFX = {
+    "zoomblur3",
+    "streaks",
+    "swirl4",
+    "circularripple2",
+    "edgeglow",
+    "replacecolor",
+    "pixelate2",
+    "spectralmap",
+    "radialrays",
+    "ridges2",
+    "chromakey",
+    "cube2",
+    "flip3",
+    "motionblur4",
+    "pulsate2",
+    "repeat.scatter",
+    "lift",
+}
+
+# Explicitly documented truly-unmapped ops (always listed in the report).
+UNMAPPED_OPS = [
+    "drawing",
+    "magnifybg",
+    "innerblur",
+    "texttransform",
+]
+
+# Layer style / utility effects parsed but not represented in rastr.
+DOCUMENTED_UNMAPPED_EFFECTS = {
+    "magnifybg": "background magnification blur; approximated/omitted",
+    "innerblur": "inner edge blur; approximated/omitted",
+    "texttransform": "per-character AM text animator; omitted",
+    "drawing": "freehand AM drawing element (metadata-only / no path data in XML); omitted",
+    "qualityfixer": "AM render quality hint; no visual effect",
+    "smoothedges": "AM edge smoothing hint; omitted",
+    "tile": "AM tile fill; mapped to identity only at scale 1 when documented",
+    "spin": "baked rotation integration (existing converter behaviour)",
+    "exposure": "global display-space tone approximation (wave C pipeline)",
+    "brightcont2": "folded into global tone approximation",
+    "satvib": "saturation mapped; vibrance omitted",
+    "sharpen": "global sharpen amount 72 (AM strength 0.72)",
+    "colorbalance": "hidden effect skipped loudly",
+    "hueshift": "hidden effect skipped loudly",
+    "gradientoverlay2": "hidden effect skipped loudly",
+    "oscillate3": "pixel-space oscillator omitted",
+    "swing2": "baked orbital wobble + micro-rotation approximation",
+}
+
+
+def effect_short(effect_id: str) -> str:
+    if effect_id.endswith("repeat.scatter"):
+        return "repeat.scatter"
+    return effect_id.split(".")[-1]
+
+
+def parse_float_list(text: str) -> list[float]:
+    return [float(x) for x in text.split(",")]
+
+
 class Shape:
     def __init__(self, node: ET.Element) -> None:
         self.node = node
-        self.id = node.attrib["id"]
+        self.raw_id = node.attrib["id"]
         self.tag = node.tag
         self.attrs = dict(node.attrib)
         self.label = node.attrib.get("label", "")
-        self.parent = node.attrib.get("parent")
+        self.raw_parent = node.attrib.get("parent")
         self.start = int(node.attrib.get("startTime", "0")) / 1000.0
         self.end = int(node.attrib.get("endTime", "0")) / 1000.0
         self.duration = self.end - self.start
+        self.speed = float(node.attrib.get("speed", "1.0") or 1.0)
         transform = node.find("transform")
         self.channels: dict[str, Channel] = {}
         if transform is not None:
             for child in transform:
-                if child.tag in ("location", "scale", "rotation", "opacity"):
-                    vector = child.tag in ("location", "scale")
+                if child.tag in ("location", "scale", "rotation", "opacity", "pivot"):
+                    vector = child.tag in ("location", "scale", "pivot")
                     self.channels[child.tag] = Channel(child, vector)
-        size_node = node.find("property[@name='size']")
-        if size_node is not None and "value" in size_node.attrib:
-            raw = [float(x) for x in size_node.attrib["value"].split(",")]
-            self.size = [raw[0], raw[1]]
-        else:
+        self.size: list[float] | None = None
+        self.size_track: Track | None = None
+        self.extra_props: dict[str, Any] = {}
+        self.prop_tracks: dict[str, Track] = {}
+        for prop in node.findall("property"):
+            name = prop.attrib.get("name")
+            if not name:
+                continue
+            ptype = prop.attrib.get("type")
+            if name == "size":
+                if "value" in prop.attrib:
+                    self.size = parse_float_list(prop.attrib["value"])[:2]
+                elif any(c.tag == "kf" for c in prop):
+                    self.size_track = Track(prop, True)
+                continue
+            kfs = [c for c in prop if c.tag == "kf"]
+            if kfs:
+                vector = ptype == "vec2"
+                self.prop_tracks[name] = Track(prop, vector)
+                if vector:
+                    self.extra_props[name] = [float(x) for x in kfs[0].attrib["v"].split(",")][:2]
+                else:
+                    self.extra_props[name] = float(kfs[0].attrib["v"])
+            elif "value" in prop.attrib:
+                raw = prop.attrib["value"]
+                if ptype == "float":
+                    self.extra_props[name] = float(raw)
+                elif ptype == "int":
+                    self.extra_props[name] = int(raw)
+                elif ptype == "bool":
+                    self.extra_props[name] = raw == "true"
+                elif ptype == "vec2":
+                    self.extra_props[name] = [float(x) for x in raw.split(",")][:2]
+                else:
+                    self.extra_props[name] = raw
+        if self.size is None:
             self.size = [50.0, 50.0]
         fill_node = node.find("fillColor")
         self.fill_color = fill_node.attrib.get("value", "#ff000000") if fill_node is not None else None
@@ -318,33 +447,85 @@ class Shape:
         self.blending = node.attrib.get("blending", "normal")
         self.shape_selector = node.attrib.get("s", ".rect")
         self.effects = [Effect(e) for e in node.findall("effect")]
-        self.extra_props = {}
-        for prop in node.findall("property"):
-            name = prop.attrib.get("name")
-            if name:
-                self.extra_props[name] = prop.attrib.get("value")
+        self.path_stroke: dict[str, Any] = {}
+        stroke_node = node.find("path-stroke")
+        if stroke_node is not None:
+            enabled = stroke_node.attrib.get("enabled", "true") != "false"
+            color_node = stroke_node.find("color")
+            size_node = stroke_node.find("size")
+            self.path_stroke = {
+                "enabled": enabled,
+                "color": color_node.attrib.get("value", "#ffffffff") if color_node is not None else "#ffffffff",
+                "size": float(size_node.attrib.get("value", "0")) if size_node is not None else 0.0,
+                "cap": stroke_node.attrib.get("cap", "butt"),
+                "join": stroke_node.attrib.get("join", "miter"),
+            }
+        self.shadow: dict[str, Any] = {}
+        shadow_node = node.find("shadow")
+        if shadow_node is not None:
+            size_node = shadow_node.find("size")
+            off_node = shadow_node.find("offset")
+            self.shadow = {
+                "enabled": shadow_node.attrib.get("enabled", "true") != "false",
+                "size": float(size_node.attrib.get("value", "0")) if size_node is not None else 0.0,
+                "offset": parse_float_list(off_node.attrib.get("value", "0,0"))[:2]
+                if off_node is not None else [0.0, 0.0],
+            }
+        self.text_content = (node.findtext("content") or "") if self.tag == "text" else ""
+        self.text_font = node.attrib.get("font", "") if self.tag == "text" else ""
+        self.text_size = float(node.attrib.get("size", "32")) if self.tag == "text" else 0.0
+        self.text_wrap = float(node.attrib.get("wrapWidth", "512")) if self.tag == "text" else 0.0
+        self.text_align = node.attrib.get("align", "left") if self.tag == "text" else "left"
+        self.camera_fov = 45.0
+        if self.tag == "camera":
+            fov_node = node.find("fov")
+            if fov_node is not None and "value" in fov_node.attrib:
+                self.camera_fov = float(fov_node.attrib["value"])
+        # Filled in by AmProject flattening.
+        self.uid = self.raw_id
+        self.parent_uid: str | None = None
+        self.parent_in_scene = False
+        self.scene_k = (1.0, 1.0)
+        self.scene_center = (0.0, 0.0)
+        self.outer_start = self.start
+        self.outer_end = self.end
+        self.outer_offset = 0.0
+        self.outer_speed = 1.0
+        self.embedded_effect_sources: list[Effect] = []
 
     def effect_by_suffix(self, suffix: str) -> "Effect | None":
         for effect in self.effects:
-            if effect.effect_id.endswith("." + suffix) or effect.effect_id == suffix:
+            short = effect_short(effect.effect_id)
+            if short == suffix or effect.effect_id == suffix:
                 return effect
         return None
+
+    def sample_size(self, u: float) -> list[float]:
+        if self.size_track is not None:
+            value = self.size_track.sample(u)
+            if isinstance(value, list) and len(value) >= 2:
+                return [float(value[0]), float(value[1])]
+        return [float(self.size[0]), float(self.size[1])]
 
 
 class Effect:
     def __init__(self, node: ET.Element) -> None:
         self.effect_id = node.attrib["id"]
+        self.node = node
         self.hidden = node.attrib.get("hidden") == "true"
         self.attrs = dict(node.attrib)
         self.props: dict[str, tuple[str, Any]] = {}
+        self.raw_props: dict[str, dict[str, str]] = {}
         for prop in node:
             if prop.tag != "property":
                 continue
             name = prop.attrib["name"]
             ptype = prop.attrib.get("type")
+            self.raw_props[name] = dict(prop.attrib)
             kfs = [k for k in prop if k.tag == "kf"]
+            is_vec = ptype in ("vec2", "vec3")
             if kfs:
-                self.props[name] = ("track", Track(prop, vector=False))
+                self.props[name] = ("track", Track(prop, vector=is_vec))
             elif "value" in prop.attrib:
                 raw = prop.attrib["value"]
                 if ptype == "float":
@@ -353,6 +534,8 @@ class Effect:
                     val = int(raw)
                 elif ptype == "bool":
                     val = raw == "true"
+                elif is_vec:
+                    val = [float(x) for x in raw.split(",")]
                 else:
                     val = raw
                 self.props[name] = ("const", val)
@@ -376,6 +559,64 @@ class Effect:
         return val.sample(0.0)
 
 
+def extract_drawing_svg_path(node: ET.Element) -> str | None:
+    """Extract SVG path `d` string from a <drawing> element when geometry exists."""
+    for attr in ("d", "path", "svgPath"):
+        val = (node.attrib.get(attr) or "").strip()
+        if val:
+            return val
+    for child in node.iter():
+        if child is node:
+            continue
+        if child.tag in ("path", "stroke", "polyline", "curve"):
+            for attr in ("d", "path", "data"):
+                val = (child.attrib.get(attr) or "").strip()
+                if val:
+                    return val
+            pts_attr = (child.attrib.get("points") or "").strip()
+            if pts_attr:
+                coords = []
+                for token in pts_attr.replace(",", " ").split():
+                    try:
+                        coords.append(float(token))
+                    except ValueError:
+                        coords = []
+                        break
+                if len(coords) >= 4 and len(coords) % 2 == 0:
+                    pts = [[coords[i], coords[i + 1]] for i in range(0, len(coords), 2)]
+                    return polygon_svg_data(pts)
+    return None
+
+
+def shape_has_active_lift(shape: Shape) -> bool:
+    for effect in shape.effects:
+        if not effect.hidden and effect_short(effect.effect_id) == "lift":
+            return True
+    return False
+
+
+def rgb_hex_to_hsl_deg(hex_color: str) -> tuple[float, float, float]:
+    """Convert #rrggbb or #aarrggbb to (hue_deg [0,360), sat [0,1], luma [0,1])."""
+    rgb = argb_to_rgb(hex_color)[1:]
+    r = int(rgb[0:2], 16) / 255.0
+    g = int(rgb[2:4], 16) / 255.0
+    b = int(rgb[4:6], 16) / 255.0
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    return h * 360.0, s, l
+
+
+def copy_cube_obj(media_dir: Path) -> str | None:
+    """Copy repo examples/assets/cube.obj deterministically into media_dir."""
+    src = Path(__file__).resolve().parent.parent / "examples" / "assets" / "cube.obj"
+    if not src.is_file():
+        return None
+    media_dir.mkdir(parents=True, exist_ok=True)
+    dst = media_dir / "cube.obj"
+    if not dst.exists() or dst.read_bytes() != src.read_bytes():
+        shutil.copyfile(src, dst)
+    return "media/cube.obj"
+
+
 class AmProject:
     def __init__(self, xml_path: Path) -> None:
         self.xml_path = xml_path
@@ -391,6 +632,10 @@ class AmProject:
         self.bookmarks: list[float] = []
         self.media: list[dict[str, str]] = []
         self.audio: list[dict[str, str]] = []
+        self.cameras: list[str] = []
+        self.drawings: list[dict[str, str]] = []
+        self.has_cc_adjustments = False
+        self.embed_groups: list[str] = []
         for child in root:
             if child.tag == "bookmark":
                 self.bookmarks.append(int(child.attrib["t"]) / 1000.0)
@@ -398,10 +643,93 @@ class AmProject:
                 self.media.append(dict(child.attrib))
             elif child.tag == "audio":
                 self.audio.append(dict(child.attrib))
-            elif child.tag in ("shape", "nullobj"):
+        self._scan_scene(
+            root,
+            prefix="",
+            scene_k=(1.0, 1.0),
+            scene_center=(0.0, 0.0),
+            outer_offset=0.0,
+            outer_speed=1.0,
+            default_parent=None,
+        )
+
+    def _scan_scene(self, container: ET.Element, prefix: str, scene_k: tuple[float, float],
+                    scene_center: tuple[float, float], outer_offset: float, outer_speed: float,
+                    default_parent: str | None) -> None:
+        children = [c for c in container
+                    if c.tag in ("shape", "nullobj", "embedScene", "text", "camera", "drawing")]
+        known_ids = {c.attrib.get("id") for c in children}
+        for child in children:
+            raw_id = child.attrib.get("id")
+            uid = prefix + raw_id
+            tag = child.tag
+            if tag == "drawing":
+                svg_d = extract_drawing_svg_path(child)
+                if svg_d is None:
+                    self.drawings.append({"id": uid, "label": child.attrib.get("label", ""), "mapped": "false"})
+                    continue
+                self.drawings.append({"id": uid, "label": child.attrib.get("label", ""), "mapped": "true"})
                 shape = Shape(child)
-                self.elements[shape.id] = shape
-                self.order.append(shape.id)
+                shape.uid = uid
+                shape.extra_props["__drawing_svg_d__"] = svg_d
+                shape.scene_k = scene_k
+                shape.scene_center = scene_center
+                shape.outer_offset = outer_offset
+                shape.outer_speed = outer_speed
+                shape.outer_start = outer_offset + shape.start / outer_speed
+                shape.outer_end = outer_offset + shape.end / outer_speed
+                shape.parent_uid = default_parent
+                shape.parent_in_scene = False
+                self.elements[uid] = shape
+                self.order.append(uid)
+                continue
+            shape = Shape(child)
+            shape.uid = uid
+            shape.scene_k = scene_k
+            shape.scene_center = scene_center
+            shape.outer_offset = outer_offset
+            shape.outer_speed = outer_speed
+            shape.outer_start = outer_offset + shape.start / outer_speed
+            shape.outer_end = outer_offset + shape.end / outer_speed
+            raw_parent = shape.raw_parent
+            if raw_parent and raw_parent in known_ids:
+                shape.parent_uid = prefix + raw_parent
+                shape.parent_in_scene = True
+            elif raw_parent and raw_parent in {e.raw_id for e in self.elements.values()}:
+                shape.parent_uid = prefix + raw_parent
+                shape.parent_in_scene = True
+            else:
+                shape.parent_uid = default_parent
+                shape.parent_in_scene = False
+            if shape.label == "Cc":
+                self.has_cc_adjustments = True
+            self.elements[uid] = shape
+            self.order.append(uid)
+            if tag == "camera":
+                self.cameras.append(uid)
+            if tag == "embedScene":
+                self.embed_groups.append(uid)
+                nested = child.find("scene")
+                if nested is not None:
+                    nw = float(nested.attrib.get("width", str(self.canvas_width)) or self.canvas_width)
+                    nh = float(nested.attrib.get("height", str(self.canvas_height)) or self.canvas_height)
+                    if nw <= 0.0:
+                        nw = float(self.canvas_width)
+                    if nh <= 0.0:
+                        nh = float(self.canvas_height)
+                    inner_k = (float(self.canvas_width) / nw, float(self.canvas_height) / nh)
+                    inner_center = (nw / 2.0, nh / 2.0)
+                    inner_offset = outer_offset + shape.start / outer_speed
+                    inner_speed = outer_speed * (shape.speed if shape.speed > 0.0 else 1.0)
+                    self._scan_scene(
+                        nested,
+                        prefix=uid + "__",
+                        scene_k=inner_k,
+                        scene_center=inner_center,
+                        outer_offset=inner_offset,
+                        outer_speed=inner_speed,
+                        default_parent=uid,
+                    )
 
     def media_elements(self) -> list[Shape]:
         return [self.elements[eid] for eid in self.order
@@ -412,9 +740,341 @@ class AmProject:
         for eid in self.order:
             s = self.elements[eid]
             if (s.tag == "shape" and s.fill_type == "media"
-                    and s.start <= t < s.end):
+                    and s.outer_start <= t < s.outer_end):
                 active.append(s)
         return active
+
+    def inherited_group_effects(self, uid: str) -> list[Effect]:
+        out: list[Effect] = []
+        cur = self.elements.get(uid)
+        guard = 0
+        while cur is not None and cur.parent_uid is not None:
+            guard += 1
+            if guard > 128:
+                raise ValueError("parent hierarchy cycle at %s" % uid)
+            parent = self.elements.get(cur.parent_uid)
+            if parent is None:
+                break
+            if parent.tag == "embedScene":
+                out.extend(parent.effects)
+            cur = parent
+        return out
+
+
+# ---------------------------------------------------------------------------
+# AM VFX lowering (per-element rastr effects)
+# ---------------------------------------------------------------------------
+
+def clamp_finite(value: float, lo: float, hi: float, default: float = 0.0) -> float:
+    if not math.isfinite(value):
+        return default
+    return clamp(value, lo, hi)
+
+
+def map_vfx_effect(effect: Effect, model: "RastrModel", u: float = 0.5,
+                   screen_fill: bool = False) -> dict[str, Any] | None:
+    """Lower one AM VFX effect to a rastr display `effects:` mapping.
+
+    Animated AM effect properties are sampled at the layer midpoint `u = 0.5`
+    (rastr per-element effect parameters are static); no-op identity results
+    are skipped.
+    """
+    short = effect_short(effect.effect_id)
+    min_dim = float(min(model.width, model.height))
+    if short in ("zoomblur3", "streaks"):
+        raw = effect.evaluate("strength", u, 0.0)
+        try:
+            strength = clamp_finite(float(raw), 0.0, 2.0, 0.0)
+        except (TypeError, ValueError):
+            strength = 0.0
+        strength = abs(strength)
+        if strength <= 1e-9:
+            return None
+        return {
+            "type": "zoom_blur",
+            "center": [0.5, 0.5],
+            "strength": strength,
+            "samples": 16,
+        }
+    if short == "swirl4":
+        raw = clamp_finite(float(effect.evaluate("strength", u, 0.0)), -4.0, 4.0, 0.0)
+        radius_norm = clamp_finite(float(effect.evaluate("radius", u, 0.8)), 0.0, 4.0, 0.8)
+        radius_px = radius_norm * min_dim * 0.5
+        if abs(raw) <= 1e-9 or radius_px <= 1e-9:
+            return None
+        return {
+            "type": "swirl",
+            "center": [0.5, 0.5],
+            "radius": radius_px,
+            "strength": raw,
+            "angle_deg": 180.0,
+        }
+    if short == "circularripple2":
+        freq_raw = float(effect.evaluate("frequency", u, 0.63))
+        amp_raw = float(effect.evaluate("strength", u, 0.1))
+        phase_raw = float(effect.evaluate("phase", u, 0.0))
+        radius_norm = clamp_finite(float(effect.evaluate("radius", u, 0.8)), 0.0, 4.0, 0.8)
+        feather = clamp_finite(float(effect.evaluate("feather", u, 0.1)), 0.0, 1.0, 0.1)
+        radius_px = radius_norm * min_dim * 0.5
+        amplitude = clamp_finite(abs(amp_raw) * min_dim * 0.25, 0.0, 2048.0, 0.0)
+        frequency = clamp_finite(abs(freq_raw), 1e-6, 1024.0, 0.63)
+        phase_deg = phase_raw * 360.0
+        if amplitude <= 1e-9 or radius_px <= 1e-9:
+            return None
+        return {
+            "type": "circular_ripple",
+            "center": [0.5, 0.5],
+            "frequency": frequency,
+            "amplitude": amplitude,
+            "phase": phase_deg,
+            "radius": radius_px,
+            "falloff": feather,
+        }
+    if short == "edgeglow":
+        fill_hex = effect.raw_props.get("fillColor", {}).get("value", "#ffffffff")
+        color = argb_to_rgb(fill_hex)
+        if fill_hex.lower() in ("#ff000000", "#000000"):
+            return None
+        if screen_fill:
+            # AM screen-fill edge glow: use the layer fill color for the edge.
+            color = screen_fill
+        threshold = clamp_finite(float(effect.evaluate("threshold", u, 0.0)), 0.0, 1.0, 0.0)
+        strength = clamp_finite(abs(float(effect.evaluate("strength", u, 0.2))), 0.0, 4.0, 0.2)
+        smoothing = clamp_finite(abs(float(effect.evaluate("smoothing", u, 10.0))), 0.0, 128.0, 10.0)
+        intensity = clamp_finite(strength * 4.0, 0.0, 16.0, 0.0)
+        radius = clamp_finite(smoothing * 0.5, 0.0, 64.0, 0.0)
+        if intensity <= 1e-9:
+            return None
+        return {
+            "type": "edge_glow",
+            "color": color,
+            "threshold": threshold,
+            "intensity": intensity,
+            "radius": radius,
+        }
+    if short == "replacecolor":
+        old = argb_to_rgb(effect.raw_props.get("oldcolor", {}).get("value", "#ff000000"))
+        new = argb_to_rgb(effect.raw_props.get("newcolor", {}).get("value", "#ffffffff"))
+        tolerance = clamp_finite(float(effect.evaluate("threshold", u, 0.5)), 0.0, 1.0, 0.5)
+        softness = clamp_finite(float(effect.evaluate("feather", u, 0.1)), 0.0, 1.0, 0.1)
+        if tolerance <= 1e-9 and softness <= 1e-9:
+            return None
+        return {
+            "type": "replace_color",
+            "target_color": old,
+            "new_color": new,
+            "tolerance": tolerance,
+            "softness": softness,
+        }
+    if short == "pixelate2":
+        size = clamp_finite(abs(float(effect.evaluate("size", u, 8.0))), 1.0, 1024.0, 8.0)
+        block = int(clamp(round(size * model.sx), 1.0, 1024.0))
+        if block <= 1:
+            return None
+        return {
+            "type": "pixelate",
+            "block_size": block,
+        }
+    if short == "spectralmap":
+        phase = clamp_finite(float(effect.evaluate("phase", u, 0.0)), 0.0, 1.0, 0.0)
+        repeat = clamp_finite(float(effect.evaluate("repeat", u, 0.5)), 0.0, 2.0, 0.5)
+        alpha = clamp_finite(float(effect.evaluate("alpha", u, 1.0)), 0.0, 1.0, 1.0)
+        spread = clamp_finite(repeat * 2.0, 0.0, 4.0, 1.0)
+        if alpha <= 1e-9:
+            return None
+        return {
+            "type": "spectral_map",
+            "phase": phase,
+            "spread": spread,
+            "mix": alpha,
+        }
+    if short == "radialrays":
+        point_count = clamp_finite(float(effect.evaluate("pointCount", u, 14.0)), 2.0, 64.0, 14.0)
+        alpha = clamp_finite(float(effect.evaluate("alpha", u, 1.0)), 0.0, 16.0, 1.0)
+        radial_feather = clamp_finite(float(effect.evaluate("radialFeather", u, 1.0)), 0.0, 4.0, 1.0)
+        samples = int(clamp(round(point_count), 2, 64))
+        decay = clamp_finite(1.0 - radial_feather * 0.15, 0.0, 1.0, 0.85)
+        if alpha <= 1e-9:
+            return None
+        return {
+            "type": "radial_rays",
+            "center": [0.5, 0.5],
+            "intensity": alpha,
+            "decay": decay,
+            "samples": samples,
+            "threshold": 0.5,
+        }
+    return None
+
+
+def map_global_effect(effect: Effect, model: "RastrModel", uid: str, u: float = 0.5) -> dict[str, Any] | None:
+    """Lower an AM effect that must live in global `post_effects:`."""
+    short = effect_short(effect.effect_id)
+    if short == "ridges2":
+        scale = clamp_finite(abs(float(effect.evaluate("scale", u, 1.0))), 0.01, 512.0, 1.0)
+        intensity = clamp_finite(abs(float(effect.evaluate("intensity", u, 1.0))), 0.0, 16.0, 1.0)
+        seed_raw = float(effect.evaluate("seed", u, 0.0))
+        seed = int(round(abs(seed_raw))) if math.isfinite(seed_raw) and seed_raw != 0.0 else (
+            int.from_bytes(hashlib.sha256(uid.encode("utf-8")).digest()[:4], "big")
+        )
+        # Approximate evolution animation as cycles/sec speed.
+        speed = 0.0
+        evo_entry = effect.props.get("evolution")
+        if evo_entry is not None and evo_entry[0] == "track":
+            v0 = float(evo_entry[1].sample(0.0))
+            v1 = float(evo_entry[1].sample(1.0))
+            if model.frames > 1:
+                dur_s = max(1e-3, model.frames / model.fps)
+                speed = clamp_finite((v1 - v0) / dur_s, -8.0, 8.0, 0.0)
+        amplitude_px = clamp_finite(intensity * 6.0, 0.0, 64.0, 0.0)
+        if amplitude_px <= 1e-9:
+            return None
+        return {
+            "type": "turbulent_displace",
+            "seed": seed,
+            "frequency": clamp_finite(scale * 2.0, 0.01, 1024.0, 2.0),
+            "octaves": 3,
+            "persistence": 0.5,
+            "amplitude_px": amplitude_px,
+            "speed": speed,
+        }
+    if short == "chromakey":
+        key_hex = effect.raw_props.get("keyColor", {}).get("value", "#ff000000")
+        hue_deg, sat, luma = rgb_hex_to_hsl_deg(key_hex)
+        threshold = clamp_finite(float(effect.evaluate("threshold", u, 0.1)), 0.01, 1.0, 0.1)
+        feather = clamp_finite(float(effect.evaluate("feather", u, 0.1)), 0.0, 1.0, 0.1)
+        invert = bool(effect.evaluate("invert", u, False))
+        hue_range = clamp_finite(threshold * 180.0, 1.0, 180.0, 18.0)
+        spread = clamp_finite(max(0.05, threshold), 0.05, 1.0, 0.1)
+        sat_min = clamp_finite(sat - spread, 0.0, 0.99, 0.0)
+        sat_max = clamp_finite(max(sat_min + 0.01, sat + spread), 0.01, 1.0, 1.0)
+        luma_min = clamp_finite(luma - spread, 0.0, 0.99, 0.0)
+        luma_max = clamp_finite(max(luma_min + 0.01, luma + spread), 0.01, 1.0, 1.0)
+        return {
+            "type": "hsl_qualifier",
+            "hue_center_deg": hue_deg,
+            "hue_range_deg": hue_range,
+            "sat_min": sat_min,
+            "sat_max": sat_max,
+            "luma_min": luma_min,
+            "luma_max": luma_max,
+            "softness": feather,
+            "matte_mode": "alpha_inverted" if invert else "alpha",
+        }
+    if short == "exposure":
+        ev = clamp_finite(float(effect.evaluate("exposure", u, 0.0)), -2.0, 2.0, 0.0)
+        offset = clamp_finite(float(effect.evaluate("offset", u, 0.0)), -1.0, 1.0, 0.0)
+        lightness = clamp_finite(ev * 0.2 + offset, -1.0, 1.0, 0.0)
+        if abs(lightness) <= 1e-6:
+            return None
+        return {
+            "type": "hue_saturation",
+            "hue": 0.0,
+            "saturation": 1.0,
+            "lightness": lightness,
+        }
+    if short == "brightcont2":
+        bright = clamp_finite(float(effect.evaluate("brightness", u, 0.0)), -1.0, 1.0, 0.0)
+        if abs(bright) <= 1e-6:
+            return None
+        return {
+            "type": "hue_saturation",
+            "hue": 0.0,
+            "saturation": 1.0,
+            "lightness": bright,
+        }
+    if short == "satvib":
+        sat = clamp_finite(1.0 + float(effect.evaluate("saturation", u, 0.0)), 0.0, 10.0, 1.0)
+        if abs(sat - 1.0) <= 1e-6:
+            return None
+        return {
+            "type": "hue_saturation",
+            "hue": 0.0,
+            "saturation": sat,
+            "lightness": 0.0,
+        }
+    if short == "sharpen":
+        amount = clamp_finite(abs(float(effect.evaluate("strength", u, 0.72))) * 100.0, 0.0, 100.0, 72.0)
+        if amount <= 1e-6:
+            return None
+        return {
+            "type": "sharpen",
+            "amount": amount,
+        }
+    return map_vfx_effect(effect, model, u=u)
+
+
+def collect_rastr_effects(shape: Shape, model: "RastrModel") -> list[dict[str, Any]]:
+    """Map the shape's own per-element VFX effects then inherited embedScene group VFX."""
+    out: list[dict[str, Any]] = []
+    fill_hex = (shape.fill_color or "").strip()
+    fill_color = argb_to_rgb(fill_hex) if shape.fill_type == "color" and fill_hex else None
+    for effect in shape.effects:
+        if effect.hidden:
+            continue
+        mapped = map_vfx_effect(effect, model, screen_fill=fill_color)
+        if mapped is not None:
+            out.append(mapped)
+    for effect in model.project.inherited_group_effects(shape.uid):
+        if effect.hidden:
+            continue
+        mapped = map_vfx_effect(effect, model, screen_fill=fill_color)
+        if mapped is not None:
+            out.append(mapped)
+    return out
+
+
+def collect_global_post_effects(project: AmProject, model: "RastrModel") -> list[dict[str, Any]]:
+    """Collect deduplicated global post_effects (lift lens passes, ridges2, chromakey, Cc)."""
+    seen_types: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    def add_effect(eff: dict[str, Any]) -> None:
+        kind = eff["type"]
+        if kind not in seen_types:
+            seen_types[kind] = eff
+            order.append(kind)
+
+    if project.has_cc_adjustments:
+        add_effect({
+            "type": "hue_saturation",
+            "hue": 0.0,
+            "saturation": SATURATION_MULT,
+            "lightness": LIGHTNESS_OFFSET,
+        })
+        add_effect({
+            "type": "sharpen",
+            "amount": SHARPEN_AMOUNT,
+        })
+
+    for uid in project.order:
+        shape = project.elements[uid]
+        is_lift = shape_has_active_lift(shape)
+        for effect in shape.effects:
+            if effect.hidden:
+                continue
+            short = effect_short(effect.effect_id)
+            if short == "lift":
+                continue
+            if is_lift:
+                # Skip global replace_color when AM uses lockLuminance with high
+                # tolerance, which would tint the entire black canvas in rastr.
+                if short == "replacecolor":
+                    tol = float(effect.evaluate("threshold", 0.5, 0.5))
+                    lock_lum = bool(effect.evaluate("lockLuminance", 0.5, False))
+                    if lock_lum and tol >= 0.5:
+                        continue
+                mapped = map_global_effect(effect, model, uid)
+                if mapped is not None:
+                    add_effect(mapped)
+            elif short == "ridges2":
+                mapped = map_global_effect(effect, model, uid)
+                if mapped is not None:
+                    add_effect(mapped)
+            # Note: per-layer `chromakey` cannot run globally as `hsl_qualifier`
+            # with `matte_mode: alpha` without erasing the whole multi-layer
+            # composition outside that layer's keyColor; documented in report.
+    return [seen_types[k] for k in order]
 
 
 # ---------------------------------------------------------------------------
@@ -427,21 +1087,28 @@ class RastrModel:
         self.project = project
         self.width = width
         self.height = height
+        self.am_w = float(project.canvas_width)
+        self.am_h = float(project.canvas_height)
         self.fps_num = fps_num
         self.fps_den = fps_den
         self.fps = fps_num / fps_den
         self.frames = frames
-        self.sx = width / AM_CANVAS_W
-        self.sy = height / AM_CANVAS_H
+        self.sx = width / self.am_w
+        self.sy = height / self.am_h
+        self.sample_frames = list(range(frames))
+        self._placeholders: dict[str, str] = {}
 
     def frame_time(self, frame_index: int) -> float:
         return (frame_index + AM_FRAME_OFFSET) * self.fps_den / self.fps_num
 
+    def shape_local_time(self, shape: Shape, t: float) -> float:
+        return (t - shape.outer_offset) * shape.outer_speed
+
     def active_range(self, shape: Shape) -> tuple[int, int]:
-        # active when start <= (k - 1)/fps < end
+        # active when outer_start <= (k - 1)/fps < outer_end
         eps = 1e-9
-        k0 = math.ceil(shape.start * self.fps + 1.0 - eps)
-        k1 = math.ceil(shape.end * self.fps + 1.0 - eps)
+        k0 = math.ceil(shape.outer_start * self.fps + 1.0 - eps)
+        k1 = math.ceil(shape.outer_end * self.fps + 1.0 - eps)
         k0 = max(0, min(self.frames, k0))
         k1 = max(0, min(self.frames, k1))
         return k0, k1
@@ -449,7 +1116,8 @@ class RastrModel:
     def _u(self, shape: Shape, t: float) -> float:
         if shape.duration <= 0.0:
             return 0.0
-        return (t - shape.start) / shape.duration
+        local_t = self.shape_local_time(shape, t)
+        return (local_t - shape.start) / shape.duration
 
     def _base_channels(self, shape: Shape, t: float) -> tuple[list[float], list[float], float, float]:
         u = self._u(shape, t)
@@ -461,6 +1129,12 @@ class RastrModel:
         scale_v = list(scale.sample(u, [1.0, 1.0])[:2]) if scale else [1.0, 1.0]
         rot_v = float(rot.sample(u, 0.0)) if rot else 0.0
         op_v = float(opacity.sample(u, 1.0)) if opacity else 1.0
+        kx, ky = shape.scene_k
+        if shape.parent_in_scene:
+            loc_v = [loc_v[0] * kx, loc_v[1] * ky]
+        else:
+            cx, cy = shape.scene_center
+            loc_v = [(loc_v[0] - cx) * kx, (loc_v[1] - cy) * ky]
         return loc_v, scale_v, rot_v, op_v
 
     def _swing_terms(self, shape: Shape, t: float, u: float) -> tuple[list[float], float]:
@@ -497,17 +1171,38 @@ class RastrModel:
             revs = duration * rpm_integral / 60.0
             return revs * 360.0
         track: Track = val
-        # integrate rpm over normalized layer time from 0 to u
         u_clamped = max(0.0, u)
         integral = track.linear_integral(u_clamped)
         revs = duration * integral / 60.0
         return revs * 360.0
+
+    def _pulsate_factor(self, shape: Shape, u: float) -> float:
+        factor = 1.0
+        for effect in shape.effects:
+            if effect.hidden:
+                continue
+            short = effect_short(effect.effect_id)
+            if short not in ("pulsate2", "pulsate"):
+                continue
+            freq = float(effect.evaluate("freq", u, 1.0))
+            min_s = float(effect.evaluate("minsize", u, 1.0))
+            max_s = float(effect.evaluate("maxsize", u, 1.0))
+            phase = float(effect.evaluate("phase", u, 0.0))
+            mid = 0.5 * (min_s + max_s)
+            amp = 0.5 * (max_s - min_s)
+            local_t = shape.duration * u
+            wave = math.sin(2.0 * math.pi * freq * local_t + math.radians(phase))
+            factor *= max(0.01, mid + amp * wave)
+        return factor
 
     def element_transform(self, shape: Shape, frame_index: int) -> dict[str, Any]:
         """Evaluate shape channels (in AM canvas units / degrees) at frame."""
         t = self.frame_time(frame_index)
         u = self._u(shape, t)
         loc, scale, rot, opacity = self._base_channels(shape, t)
+        pulse = self._pulsate_factor(shape, u)
+        if abs(pulse - 1.0) > 1e-6:
+            scale = [scale[0] * pulse, scale[1] * pulse]
         if shape.tag == "shape":
             orbit, swing_rot = self._swing_terms(shape, t, u)
             loc = [loc[0] + orbit[0], loc[1] + orbit[1]]
@@ -528,7 +1223,6 @@ class RastrModel:
         sx, sy = tf["scale"]
         rot = math.radians(tf["rot"])
         c, s = math.cos(rot), math.sin(rot)
-        # T(loc) * R(rot) * S(scale) acting on box-centered canvas coords
         m = np.array([
             [c * sx, -s * sy, loc[0]],
             [s * sx, c * sy, loc[1]],
@@ -541,16 +1235,15 @@ class RastrModel:
         chain = []
         cur = shape
         guard = 0
-        while cur.parent is not None:
+        while cur.parent_uid is not None:
             guard += 1
-            if guard > 64:
-                raise ValueError("parent hierarchy cycle at %s" % cur.id)
-            parent = self.project.elements.get(cur.parent)
+            if guard > 128:
+                raise ValueError("parent hierarchy cycle at %s" % cur.uid)
+            parent = self.project.elements.get(cur.parent_uid)
             if parent is None:
-                raise ValueError("missing parent %s for %s" % (cur.parent, cur.id))
+                raise ValueError("missing parent %s for %s" % (cur.parent_uid, cur.uid))
             chain.append(parent)
             cur = parent
-        # immediate parent applies first: world = root @ ... @ parent @ local
         for parent in chain:
             m = self.local_matrix(parent, frame_index) @ m
         return m
@@ -558,28 +1251,29 @@ class RastrModel:
     def source_to_screen_matrix(self, shape: Shape, frame_index: int) -> np.ndarray:
         """3x3 matrix mapping source normalized pixels (u,v) in [0,1]^2 to
         output screen pixels (x,y)."""
-        bw = 2.0 * shape.size[0]
-        bh = 2.0 * shape.size[1]
-        src_w = AM_CANVAS_W
-        src_h = AM_CANVAS_H
+        bw = 2.0 * shape.size[0] * shape.scene_k[0] * self.sx
+        bh = 2.0 * shape.size[1] * shape.scene_k[1] * self.sy
+        src_w = self.am_w
+        src_h = self.am_h
         cover = max(bw / src_w, bh / src_h)
         dw = src_w * cover
         dh = src_h * cover
         qx0 = (bw - dw) / 2.0 - bw / 2.0
         qy0 = (bh - dh) / 2.0 - bh / 2.0
-        # qrel = A * [u,v,1] with A mapping normalized source to box-centered
         a = np.array([
-            [dw, 0.0, qx0],
-            [0.0, dh, qy0],
+            [dw * self.sx, 0.0, qx0],
+            [0.0, dh * self.sy, qy0],
             [0.0, 0.0, 1.0],
         ], dtype=np.float64)
         world = self.world_matrix(shape, frame_index)
-        screen = np.array([
-            [self.width / AM_CANVAS_W, 0.0, 0.0],
-            [0.0, self.height / AM_CANVAS_H, 0.0],
+        return self.screen_matrix() @ world @ a
+
+    def screen_matrix(self) -> np.ndarray:
+        return np.array([
+            [self.sx, 0.0, 0.0],
+            [0.0, self.sy, 0.0],
             [0.0, 0.0, 1.0],
         ], dtype=np.float64)
-        return screen @ world @ a
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +1438,11 @@ def extract_media_assets(model: RastrModel, media_map: dict[str, Any], media_dir
             active = model.project.topmost_media_at(t)
             if explicit_eid is not None:
                 top = model.project.elements.get(explicit_eid)
+                if top is None:
+                    for candidate in model.project.elements.values():
+                        if candidate.raw_id == explicit_eid:
+                            top = candidate
+                            break
                 if top is None or top.tag != "shape" or top.fill_image != uri:
                     skipped += 1
                     continue
@@ -762,9 +1461,9 @@ def extract_media_assets(model: RastrModel, media_map: dict[str, Any], media_dir
                 s = model.project.elements[eid]
                 if s.tag != "shape":
                     continue
-                if s.fill_type == "media" or s.label == "Cc" or s.id == top.id:
+                if s.fill_type == "media" or s.label == "Cc" or s.uid == top.uid:
                     continue
-                if s.start <= t < s.end and s.id != "202424135":
+                if s.outer_start <= t < s.outer_end and s.raw_id != "202424135":
                     overlay = True
                     break
             if overlay:
@@ -863,6 +1562,10 @@ def yaml_value_vec(v: list[float]) -> str:
     return "[%s, %s]" % (fmt_float(v[0]), fmt_float(v[1]))
 
 
+def yaml_str(value: str) -> str:
+    return json.dumps(value)
+
+
 def emit_keyframed(lines: list[str], indent: str, key: str, frames: list[int],
                    values: list[Any], is_vec: bool) -> None:
     """Emit `key: static` when constant, else keyframes at every frame."""
@@ -895,6 +1598,274 @@ def emit_keyframed(lines: list[str], indent: str, key: str, frames: list[int],
                      % (indent, frame, vtext))
 
 
+def emit_keyframed3(lines: list[str], indent: str, key: str, frames: list[int],
+                    values: list[list[float]]) -> None:
+    first = values[0]
+    constant = all(abs(v[i] - first[i]) <= 1e-7 for v in values for i in range(3))
+    if constant:
+        lines.append("%s%s: [%s, %s, %s]" % (indent, key, fmt_float(first[0]),
+                                             fmt_float(first[1]), fmt_float(first[2])))
+        return
+    lines.append("%s%s:" % (indent, key))
+    lines.append("%s  keyframes:" % indent)
+    for frame, value in zip(frames, values):
+        lines.append("%s    - {frame: %d, value: [%s, %s, %s], ease_out: linear}"
+                     % (indent, frame, fmt_float(value[0]), fmt_float(value[1]),
+                        fmt_float(value[2])))
+
+
+def emit_rastr_effect_list(lines: list[str], effects: list[dict[str, Any]], header: str, indent: str) -> None:
+    if not effects:
+        return
+    lines.append(header)
+    inner = indent + "  "
+    for eff in effects:
+        kind = eff["type"]
+        lines.append("%s- type: %s" % (indent, kind))
+        if kind == "zoom_blur":
+            lines.append("%scenter: %s" % (inner, yaml_value_vec(eff["center"])))
+            lines.append("%sstrength: %s" % (inner, fmt_float(eff["strength"])))
+            lines.append("%ssamples: %d" % (inner, int(eff["samples"])))
+        elif kind == "swirl":
+            lines.append("%scenter: %s" % (inner, yaml_value_vec(eff["center"])))
+            lines.append("%sradius: %s" % (inner, fmt_float(eff["radius"])))
+            lines.append("%sstrength: %s" % (inner, fmt_float(eff["strength"])))
+            lines.append("%sangle_deg: %s" % (inner, fmt_float(eff["angle_deg"])))
+        elif kind == "circular_ripple":
+            lines.append("%scenter: %s" % (inner, yaml_value_vec(eff["center"])))
+            lines.append("%sfrequency: %s" % (inner, fmt_float(eff["frequency"])))
+            lines.append("%samplitude: %s" % (inner, fmt_float(eff["amplitude"])))
+            lines.append("%sphase: %s" % (inner, fmt_float(eff["phase"])))
+            lines.append("%sradius: %s" % (inner, fmt_float(eff["radius"])))
+            lines.append("%sfalloff: %s" % (inner, fmt_float(eff["falloff"])))
+        elif kind == "edge_glow":
+            lines.append('%scolor: "%s"' % (inner, eff["color"]))
+            lines.append("%sthreshold: %s" % (inner, fmt_float(eff["threshold"])))
+            lines.append("%sintensity: %s" % (inner, fmt_float(eff["intensity"])))
+            lines.append("%sradius: %s" % (inner, fmt_float(eff["radius"])))
+        elif kind == "replace_color":
+            lines.append('%starget_color: "%s"' % (inner, eff["target_color"]))
+            lines.append('%snew_color: "%s"' % (inner, eff["new_color"]))
+            lines.append("%stolerance: %s" % (inner, fmt_float(eff["tolerance"])))
+            lines.append("%ssoftness: %s" % (inner, fmt_float(eff["softness"])))
+        elif kind == "pixelate":
+            lines.append("%sblock_size: %d" % (inner, int(eff["block_size"])))
+        elif kind == "spectral_map":
+            lines.append("%sphase: %s" % (inner, fmt_float(eff["phase"])))
+            lines.append("%sspread: %s" % (inner, fmt_float(eff["spread"])))
+            lines.append("%smix: %s" % (inner, fmt_float(eff["mix"])))
+        elif kind == "radial_rays":
+            lines.append("%scenter: %s" % (inner, yaml_value_vec(eff["center"])))
+            lines.append("%sintensity: %s" % (inner, fmt_float(eff["intensity"])))
+            lines.append("%sdecay: %s" % (inner, fmt_float(eff["decay"])))
+            lines.append("%ssamples: %d" % (inner, int(eff["samples"])))
+            lines.append("%sthreshold: %s" % (inner, fmt_float(eff["threshold"])))
+        elif kind == "turbulent_displace":
+            lines.append("%sseed: %d" % (inner, int(eff["seed"])))
+            lines.append("%sfrequency: %s" % (inner, fmt_float(eff["frequency"])))
+            lines.append("%soctaves: %d" % (inner, int(eff["octaves"])))
+            lines.append("%spersistence: %s" % (inner, fmt_float(eff["persistence"])))
+            lines.append("%samplitude_px: %s" % (inner, fmt_float(eff["amplitude_px"])))
+            lines.append("%sspeed: %s" % (inner, fmt_float(eff["speed"])))
+        elif kind == "hsl_qualifier":
+            lines.append("%shue_center_deg: %s" % (inner, fmt_float(eff["hue_center_deg"])))
+            lines.append("%shue_range_deg: %s" % (inner, fmt_float(eff["hue_range_deg"])))
+            lines.append("%ssat_min: %s" % (inner, fmt_float(eff["sat_min"])))
+            lines.append("%ssat_max: %s" % (inner, fmt_float(eff["sat_max"])))
+            lines.append("%sluma_min: %s" % (inner, fmt_float(eff["luma_min"])))
+            lines.append("%sluma_max: %s" % (inner, fmt_float(eff["luma_max"])))
+            lines.append("%ssoftness: %s" % (inner, fmt_float(eff["softness"])))
+            lines.append("%smatte_mode: %s" % (inner, eff["matte_mode"]))
+        elif kind == "hue_saturation":
+            lines.append("%shue: %s" % (inner, fmt_float(eff["hue"])))
+            lines.append("%ssaturation: %s" % (inner, fmt_float(eff["saturation"])))
+            lines.append("%slightness: %s" % (inner, fmt_float(eff["lightness"])))
+        elif kind == "color_grade":
+            lines.append("%sbrightness: %s" % (inner, fmt_float(eff["brightness"])))
+            lines.append("%scontrast: %s" % (inner, fmt_float(eff["contrast"])))
+            lines.append("%ssaturation: %s" % (inner, fmt_float(eff["saturation"])))
+            lines.append("%sgamma: %s" % (inner, fmt_float(eff["gamma"])))
+        elif kind == "sharpen":
+            lines.append("%samount: %s" % (inner, fmt_float(eff["amount"])))
+        else:
+            raise ValueError("unsupported rastr effect %r" % kind)
+
+
+def emit_rastr_effects(lines: list[str], effects: list[dict[str, Any]]) -> None:
+    emit_rastr_effect_list(lines, effects, "    effects:", "      ")
+
+
+def ensure_placeholder_media(model: RastrModel, uri: str, media_dir: Path) -> str:
+    """Create a deterministic placeholder PNG seeded by the missing AM URI."""
+    if uri in model._placeholders:
+        return model._placeholders[uri]
+    digest = hashlib.sha256(uri.encode("utf-8")).digest()
+    size = 128
+    c0 = np.array([digest[0], digest[1], digest[2]], dtype=np.float64) / 255.0
+    c1 = np.array([digest[3], digest[4], digest[5]], dtype=np.float64) / 255.0
+    yy, xx = np.mgrid[0:size, 0:size]
+    t = (xx + yy) / float(2 * size - 2)
+    img = c0[None, None, :] * (1.0 - t[..., None]) + c1[None, None, :] * t[..., None]
+    # Deterministic coarse check pattern from the URI hash bits.
+    cell = 16
+    block = ((xx // cell) + (yy // cell)) % 2
+    bits = np.array([value & 1 for value in digest], dtype=np.float64)
+    bit = bits[((xx // cell) + (yy // cell)) % 32]
+    img = np.where(block[..., None] == 1, img * (0.75 + 0.5 * bit[..., None]), img)
+    img_u8 = np.clip(np.round(img * 255.0), 0, 255).astype(np.uint8)
+    media_dir.mkdir(parents=True, exist_ok=True)
+    rel = "media/placeholder_%s.png" % digest.hex()[:8]
+    Image.fromarray(img_u8, "RGB").save(media_dir.parent / rel)
+    model._placeholders[uri] = rel
+    return rel
+
+
+def shape_point(shape: Shape, name: str, u: float, default: list[float]) -> list[float]:
+    if name in shape.prop_tracks:
+        val = shape.prop_tracks[name].sample(u)
+        if isinstance(val, list) and len(val) >= 2:
+            return [float(val[0]), float(val[1])]
+    val = shape.extra_props.get(name)
+    if isinstance(val, list) and len(val) >= 2:
+        return [float(val[0]), float(val[1])]
+    return default
+
+
+def shape_scalar_prop(shape: Shape, name: str, u: float, default: float) -> float:
+    if name in shape.prop_tracks:
+        val = shape.prop_tracks[name].sample(u)
+        if not isinstance(val, list):
+            return float(val)
+    val = shape.extra_props.get(name)
+    if isinstance(val, (int, float)):
+        return float(val)
+    return default
+
+
+def polygon_svg_data(points: list[list[float]]) -> str:
+    parts = []
+    for index, (x, y) in enumerate(points):
+        cmd = "M" if index == 0 else "L"
+        parts.append("%s %s %s" % (cmd, fmt_float(x), fmt_float(y)))
+    parts.append("Z")
+    return " ".join(parts)
+
+
+def circle_svg_data(rx: float, ry: float, segments: int = 32) -> str:
+    pts: list[list[float]] = []
+    for i in range(segments):
+        ang = 2.0 * math.pi * i / segments
+        pts.append([rx + rx * math.cos(ang), ry + ry * math.sin(ang)])
+    return polygon_svg_data(pts)
+
+
+def plus_points(half_w: float, half_h: float, arm_x: float, arm_y: float) -> list[list[float]]:
+    cx, cy = half_w, half_h
+    pts = [
+        [cx - arm_x, 0.0], [cx + arm_x, 0.0], [cx + arm_x, cy - arm_y],
+        [2 * half_w, cy - arm_y], [2 * half_w, cy + arm_y], [cx + arm_x, cy + arm_y],
+        [cx + arm_x, 2 * half_h], [cx - arm_x, 2 * half_h], [cx - arm_x, cy + arm_y],
+        [0.0, cy + arm_y], [0.0, cy - arm_y], [cx - arm_x, cy - arm_y],
+    ]
+    return pts
+
+
+def find_motionblur_shutter(project: AmProject) -> dict[str, Any] | None:
+    best_tune = 0.0
+    for uid in project.order:
+        shape = project.elements[uid]
+        for effect in shape.effects:
+            if effect.hidden:
+                continue
+            if effect_short(effect.effect_id) == "motionblur4":
+                tune = clamp_finite(abs(float(effect.evaluate("tune", 0.5, 0.5))), 0.0, 1.0, 0.5)
+                best_tune = max(best_tune, tune)
+    if best_tune <= 1e-6:
+        return None
+    return {
+        "angle_deg": clamp_finite(best_tune * 360.0, 1.0, 360.0, 180.0),
+        "phase_deg": -90.0,
+        "samples": 8,
+        "mode": "velocity",
+    }
+
+
+def build_camera_lines(project: AmProject, model: RastrModel) -> list[str]:
+    if not project.cameras:
+        return []
+    camera = project.elements[project.cameras[0]]
+    frames = list(range(model.frames))
+    pos_world: list[list[float]] = []
+    targets: list[list[float]] = []
+    fovs: list[float] = []
+    for frame in frames:
+        t = model.frame_time(frame)
+        u = model._u(camera, t)
+        loc = camera.channels.get("location")
+        loc_v = list(loc.sample(u, [0.0, 0.0])[:2]) if loc else [0.0, 0.0]
+        # AM location z lives in the 3rd component of the track; re-sample vector length 3.
+        if loc is not None and loc.is_track():
+            raw = loc.value.sample(u)
+            if isinstance(raw, list) and len(raw) >= 3:
+                loc3 = [float(raw[0]), float(raw[1]), float(raw[2])]
+            else:
+                loc3 = [loc_v[0], loc_v[1], 0.0]
+        elif loc is not None:
+            raw = loc.sample(u, [0.0, 0.0, 0.0], 3)
+            loc3 = [float(raw[0]), float(raw[1]), float(raw[2]) if len(raw) >= 3 else 0.0]
+        else:
+            loc3 = [loc_v[0], loc_v[1], 0.0]
+        # AM canvas -> rastr world: x right, y up, canvas centered; AM -z is in
+        # front of the canvas, mapped to rastr +z so the camera faces -z.
+        px = loc3[0] * model.sx
+        py = loc3[1] * model.sy
+        pz = loc3[2] * model.sx
+        wx = px - model.width / 2.0
+        wy = model.height / 2.0 - py
+        wz = -pz
+        pos_world.append([wx, wy, wz])
+        targets.append([wx, wy, 0.0])
+        fovs.append(camera.camera_fov)
+    if all(abs(p[2]) <= 1e-6 for p in pos_world):
+        return []
+    z_max = max(abs(p[2]) for p in pos_world)
+    far = max(1000.0, z_max * 4.0 + 100.0)
+    near = max(0.1, min(1.0, z_max * 0.001))
+    lines: list[str] = []
+    lines.append("camera3d:")
+    emit_keyframed3(lines, "  ", "pos", frames, pos_world)
+    emit_keyframed3(lines, "  ", "target", frames, targets)
+    lines.append("  up: [0, 1, 0]")
+    emit_keyframed(lines, "  ", "fov_deg", frames, fovs, False)
+    lines.append("  near: %s" % fmt_float(near))
+    lines.append("  far: %s" % fmt_float(far))
+    shutter = find_motionblur_shutter(project)
+    if shutter is not None:
+        lines.append("  shutter:")
+        lines.append("    angle_deg: %s" % fmt_float(shutter["angle_deg"]))
+        lines.append("    phase_deg: %s" % fmt_float(shutter["phase_deg"]))
+        lines.append("    samples: %d" % int(shutter["samples"]))
+        lines.append("    mode: %s" % shutter["mode"])
+    lines.append("")
+    return lines
+
+
+def build_lights_lines(project: AmProject) -> list[str]:
+    has_cube = any(
+        (not e.hidden and effect_short(e.effect_id) == "cube2")
+        for uid in project.order
+        for e in project.elements[uid].effects
+    )
+    if not has_cube:
+        return []
+    return [
+        "lights:",
+        '  - {type: ambient, color: "#404040", intensity: 1.0}',
+        '  - {type: directional, dir: [0.4, 0.8, 1.0], color: "#ffffff", intensity: 1.2}',
+        "",
+    ]
+
+
 def build_scene_yaml(project: AmProject, model: RastrModel, media_map: dict[str, Any],
                      out_path: Path) -> str:
     lines: list[str] = []
@@ -908,47 +1879,37 @@ def build_scene_yaml(project: AmProject, model: RastrModel, media_map: dict[str,
     lines.append('  background: "#000000"')
     lines.append("")
 
+    lines.extend(build_camera_lines(project, model))
+    lines.extend(build_lights_lines(project))
+
     media_entries = media_map.get("media", {})
     audio_map = media_map.get("audio", {})
 
-    lines.append("post_effects:")
-    lines.append("  # AM Cc adjustment layers 152/153: exposure / brightcont2 /")
-    lines.append("  # exposure+sharpen/satvib tone chain approximated in display space")
-    lines.append("  # by a global gain (lightness) and saturation multiplier.")
-    lines.append("  - type: hue_saturation")
-    lines.append("    hue: 0.0")
-    lines.append("    saturation: %s" % fmt_float(SATURATION_MULT))
-    lines.append("    lightness: %s" % fmt_float(LIGHTNESS_OFFSET))
-    lines.append("  - type: sharpen")
-    lines.append("    amount: %s" % fmt_float(SHARPEN_AMOUNT))
-    lines.append("")
-    lines.append("elements:")
+    global_post_effects = collect_global_post_effects(project, model)
+    if global_post_effects:
+        emit_rastr_effect_list(lines, global_post_effects, "post_effects:", "  ")
+        lines.append("")
 
+    lines.append("elements:")
+    media_dir = out_path.parent / "media"
+    cube_obj_rel = copy_cube_obj(media_dir) if build_lights_lines(project) else None
+    placeholder_records: list[str] = []
     emitted = 0
-    skipped_elements: list[str] = []
-    for eid in project.order:
-        shape = project.elements[eid]
-        # Layer 154: Cc gradient overlay with screen blending; its fillImage is
-        # an external `am:` texture missing from the XML export and the
-        # reference shows ~zero contribution. Documented omission.
-        if shape.id == "202424154":
-            skipped_elements.append(shape.id)
+    for uid in project.order:
+        shape = project.elements[uid]
+        if shape.tag == "camera":
             continue
         if shape.tag == "shape" and shape.label == "Cc":
-            # adjustment layers 152/153 are lowered to global post_effects
-            skipped_elements.append(shape.id)
             continue
-        if shape.fill_type == "media" and shape.fill_image is None:
-            skipped_elements.append(shape.id)
+        if shape.tag == "shape" and shape_has_active_lift(shape):
+            # AM `lift` (Copy Background) turns the shape into an adjustment
+            # lens over everything behind it; its attached effects are emitted
+            # in global `post_effects:` instead of a blocking solid rectangle.
             continue
-        if shape.fill_type == "media":
-            spec = media_entries.get(shape.fill_image)
-            if spec is None or not spec.get("file"):
-                raise ValueError("no media mapping for %s (layer %s)"
-                                 % (shape.fill_image, shape.id))
+        if shape.tag == "text" and not shape.text_content.strip():
+            continue
         k0, k1 = model.active_range(shape)
         if k1 <= k0:
-            skipped_elements.append(shape.id)
             continue
         frames = list(range(k0, k1))
         transforms = [model.element_transform(shape, k) for k in frames]
@@ -956,77 +1917,292 @@ def build_scene_yaml(project: AmProject, model: RastrModel, media_map: dict[str,
         scales = [[t["scale"][0], t["scale"][1]] for t in transforms]
         rots = [t["rot"] for t in transforms]
         opacities = [t["opacity"] for t in transforms]
-        if shape.tag == "nullobj":
-            dim = [0.0, 0.0]
-            anchor = [0.0, 0.0]
-        else:
-            dim = [2.0 * shape.size[0] * model.sx, 2.0 * shape.size[1] * model.sy]
-            anchor = [dim[0] / 2.0, dim[1] / 2.0]
+        us = [t["u"] for t in transforms]
+        kx, ky = shape.scene_k
 
-        lines.append("  - id: am_%s" % shape.id)
-        if shape.parent:
-            lines.append("    parent: am_%s" % shape.parent)
+        element_id = "am_%s" % uid.replace("/", "_")
+        lines.append("  - id: %s" % element_id)
+        if shape.parent_uid is not None:
+            lines.append("    parent: am_%s" % shape.parent_uid.replace("/", "_"))
         lines.append("    range: [%d, %d]" % (k0, k1))
         emit_keyframed(lines, "    ", "pos", frames, locs, True)
-        lines.append("    dim: [%s, %s]" % (fmt_float(dim[0]), fmt_float(dim[1])))
-        lines.append("    anchor: [%s, %s]" % (fmt_float(anchor[0]), fmt_float(anchor[1])))
         emit_keyframed(lines, "    ", "scale", frames, scales, True)
         emit_keyframed(lines, "    ", "rotation", frames, rots, False)
-        if shape.tag == "shape":
+        if shape.tag in ("shape", "text"):
             emit_keyframed(lines, "    ", "opacity", frames, opacities, False)
 
+        kind = "group"
         if shape.tag == "nullobj":
-            lines.append("    fill: \"#000000\"")
+            lines.append("    dim: [0, 0]")
+            lines.append("    anchor: [0, 0]")
+            lines.append('    fill: "#000000"')
             lines.append("    shape: rect")
-        elif shape.fill_type == "media":
-            rel = media_entries[shape.fill_image]["file"]
-            # paths in YAML are relative to the scene.yaml directory
+        elif shape.tag == "embedScene":
+            lines.append("    dim: [0, 0]")
+            lines.append("    anchor: [0, 0]")
+            lines.append('    fill: "#000000"')
+            lines.append("    shape: rect")
+        elif shape.tag == "drawing":
+            svg_d = shape.extra_props.get("__drawing_svg_d__", "")
+            dim_v = [float(model.width), float(model.height)]
+            anchor_v = [dim_v[0] / 2.0, dim_v[1] / 2.0]
+            lines.append("    dim: %s" % yaml_value_vec(dim_v))
+            lines.append("    anchor: %s" % yaml_value_vec(anchor_v))
             lines.append("    shape:")
-            lines.append("      type: image")
-            lines.append("      path: %s" % rel)
-            lines.append("      fit: cover")
-        elif shape.fill_type == "color":
-            lines.append("    fill: \"%s\"" % argb_to_rgb(shape.fill_color or "#ff000000"))
-            if shape.shape_selector == ".circle":
-                lines.append("    shape: circle")
-            else:
-                lines.append("    shape: rect")
-        elif shape.fill_type == "gradient":
-            grad = shape.gradient or {}
-            start_color = argb_to_rgb(grad.get("startColor", "#ff000000"))
-            end_color = argb_to_rgb(grad.get("endColor", "#ffffffff"))
+            lines.append("      type: svg_path")
+            lines.append("      data: %s" % yaml_str(svg_d))
+            lines.append("      stroke:")
+            lines.append('        color: "%s"' % argb_to_rgb(shape.fill_color or "#ffffffff"))
+            lines.append("        width: 2")
+            kind = "svg_path"
+        elif shape.tag == "text":
+            content = shape.text_content
+            n_lines = content.count("\n") + 1
+            k_avg = 0.5 * (kx + ky)
+            font_px = max(1.0, shape.text_size * k_avg * model.sx)
+            dim_w = max(1.0, shape.text_wrap * kx * model.sx)
+            dim_h = max(font_px, font_px * 1.25 * n_lines)
+            dim_v = [dim_w, dim_h]
+            anchor_v = [dim_w / 2.0, dim_h / 2.0]
+            lines.append("    dim: %s" % yaml_value_vec(dim_v))
+            lines.append("    anchor: %s" % yaml_value_vec(anchor_v))
+            color = argb_to_rgb(shape.fill_color) if shape.fill_color else "#ffffff"
+            align = shape.text_align if shape.text_align in ("left", "center", "right") else "left"
             lines.append("    shape:")
-            lines.append("      type: gradient_ellipse")
-            lines.append('      start_color: "%s"' % start_color)
-            lines.append('      end_color: "%s"' % end_color)
-            lines.append("      angle: %s" % fmt_float(GRADIENT_CIRCLE_ANGLE_DEG))
+            lines.append("      type: text")
+            lines.append("      content: %s" % yaml_str(content))
+            lines.append("      font_size: %s" % fmt_float(font_px))
+            lines.append('      color: "%s"' % color)
+            lines.append("      line_height: 1.2")
+            lines.append("      align: %s" % align)
+            kind = "text"
         else:
-            raise ValueError("unsupported fillType %r on %s" % (shape.fill_type, shape.id))
-        if shape.blending and shape.blending != "normal":
-            lines.append("    blend: %s" % shape.blending)
+            selector = shape.shape_selector
+            fill_type = shape.fill_type
+            sizes = [shape.sample_size(u) for u in us]
+            dims = [[2.0 * sz[0] * kx * model.sx, 2.0 * sz[1] * ky * model.sy] for sz in sizes]
+            anchors = [[d[0] / 2.0, d[1] / 2.0] for d in dims]
+            if selector in (".triangle", ".plus") or (selector == ".circle" and fill_type == "none") \
+                    or (selector == ".rect" and fill_type == "none"):
+                u_mid = 0.5
+                dim_v = dims[0]
+                anchor_v = anchors[0]
+                stroke = shape.path_stroke
+                stroke_enabled = bool(stroke) and stroke.get("enabled", True) and stroke.get("size", 0.0) > 0.0
+                fill_color: str | None = None
+                if fill_type == "color":
+                    fill_color = argb_to_rgb(shape.fill_color or "#ff000000")
+                if selector == ".triangle":
+                    p1 = shape_point(shape, "p1", u_mid, [-100.0, 100.0])
+                    p2 = shape_point(shape, "p2", u_mid, [0.0, -75.0])
+                    p3 = shape_point(shape, "p3", u_mid, [100.0, 100.0])
+                    raw_pts = [p1, p2, p3]
+                elif selector == ".plus":
+                    half_w = sizes[0][0]
+                    half_h = sizes[0][1]
+                    arm_x = max(1.0, half_w * 0.35)
+                    arm_y = max(1.0, half_h * 0.35)
+                    raw_pts = plus_points(half_w, half_h, arm_x, arm_y)
+                else:
+                    rx = sizes[0][0]
+                    ry = sizes[0][1]
+                    if selector == ".circle":
+                        raw_pts = []
+                        for i in range(32):
+                            ang = 2.0 * math.pi * i / 32
+                            raw_pts.append([rx + rx * math.cos(ang), ry + ry * math.sin(ang)])
+                    else:
+                        raw_pts = [[0.0, 0.0], [2 * rx, 0.0], [2 * rx, 2 * ry], [0.0, 2 * ry]]
+                min_x = min(p[0] for p in raw_pts)
+                max_x = max(p[0] for p in raw_pts)
+                min_y = min(p[1] for p in raw_pts)
+                max_y = max(p[1] for p in raw_pts)
+                span_x = max(max_x - min_x, 1e-6)
+                span_y = max(max_y - min_y, 1e-6)
+                dim_v = [span_x * kx * model.sx, span_y * ky * model.sy]
+                anchor_v = [(-min_x) * kx * model.sx, (-min_y) * ky * model.sy]
+                # Scale points into the exact element box so svg_path's
+                # aspect-preserving fit is 1:1.
+                local_pts = [((p[0] - min_x) / span_x * dim_v[0],
+                              (p[1] - min_y) / span_y * dim_v[1]) for p in raw_pts]
+                lines.append("    dim: %s" % yaml_value_vec(dim_v))
+                lines.append("    anchor: %s" % yaml_value_vec(anchor_v))
+                lines.append("    shape:")
+                lines.append("      type: svg_path")
+                lines.append("      data: %s" % yaml_str(polygon_svg_data(local_pts)))
+                if fill_color is not None:
+                    lines.append('      fill: "%s"' % fill_color)
+                if stroke_enabled:
+                    stroke_w = stroke["size"] * 0.5 * (kx + ky) * 0.5 * (model.sx + model.sy) * 0.5
+                    stroke_w = stroke["size"] * (0.5 * (kx + ky)) * (0.5 * (model.sx + model.sy))
+                    stroke_color = argb_to_rgb(stroke.get("color", "#ffffffff"))
+                    lines.append("      stroke:")
+                    lines.append('        color: "%s"' % stroke_color)
+                    lines.append("        width: %s" % fmt_float(max(1.0, stroke_w)))
+                    join = stroke.get("join", "miter")
+                    if join not in ("miter", "round", "bevel"):
+                        join = "miter"
+                    cap = stroke.get("cap", "butt")
+                    if cap not in ("butt", "round", "square"):
+                        cap = "butt"
+                    lines.append("        join: %s" % join)
+                    lines.append("        cap: %s" % cap)
+                if fill_color is None and not stroke_enabled:
+                    lines.append('      stroke:')
+                    lines.append('        color: "#ffffff"')
+                    lines.append("        width: 1")
+                kind = "svg_path"
+            else:
+                emit_keyframed(lines, "    ", "dim", frames, dims, True)
+                emit_keyframed(lines, "    ", "anchor", frames, anchors, True)
+                if fill_type == "media":
+                    uri = shape.fill_image or ""
+                    spec = media_entries.get(uri)
+                    if spec is not None and spec.get("file"):
+                        rel = spec["file"]
+                    else:
+                        rel = ensure_placeholder_media(model, uri or ("missing:%s" % uid), media_dir)
+                        placeholder_records.append(
+                            "- media `%s` (element `%s`) has no mapping/extractable "
+                            "source; generated deterministic placeholder `%s`." % (uri, uid, rel))
+                    lines.append("    shape:")
+                    lines.append("      type: image")
+                    lines.append("      path: %s" % rel)
+                    lines.append("      fit: cover")
+                    kind = "image"
+                elif fill_type == "color":
+                    lines.append('    fill: "%s"' % argb_to_rgb(shape.fill_color or "#ff000000"))
+                    if selector == ".circle":
+                        lines.append("    shape: circle")
+                    else:
+                        lines.append("    shape: rect")
+                    kind = "color"
+                elif fill_type == "gradient":
+                    grad = shape.gradient or {}
+                    start_color = argb_to_rgb(grad.get("startColor", "#ff000000"))
+                    end_color = argb_to_rgb(grad.get("endColor", "#ffffffff"))
+                    lines.append("    shape:")
+                    lines.append("      type: gradient_ellipse")
+                    lines.append('      start_color: "%s"' % start_color)
+                    lines.append('      end_color: "%s"' % end_color)
+                    lines.append("      angle: %s" % fmt_float(GRADIENT_CIRCLE_ANGLE_DEG))
+                    kind = "gradient"
+                else:
+                    raise ValueError("unsupported fillType %r on %s" % (fill_type, uid))
+
+        blend = BLEND_MAP.get(shape.blending or "normal", "normal")
+        if blend != "normal":
+            lines.append("    blend: %s" % blend)
+
+        # flip3 -> native transform3d rot_x / rot_y
+        flip_eff = shape.effect_by_suffix("flip3")
+        if flip_eff is not None and not flip_eff.hidden:
+            rx_vals: list[float] = []
+            ry_vals: list[float] = []
+            for u_val in us:
+                ang = float(flip_eff.evaluate("angle", u_val, 0.0))
+                axis = float(flip_eff.evaluate("axis", u_val, 0.0))
+                rad = math.radians(axis)
+                rx_vals.append(ang * math.cos(rad))
+                ry_vals.append(ang * math.sin(rad))
+            if any(abs(v) > 1e-6 for v in rx_vals) or any(abs(v) > 1e-6 for v in ry_vals):
+                lines.append("    is_3d: true")
+                lines.append("    transform3d:")
+                emit_keyframed(lines, "      ", "rot_x", frames, rx_vals, False)
+                emit_keyframed(lines, "      ", "rot_y", frames, ry_vals, False)
+
+        # repeat.scatter -> native radial repeat (on concrete 2D shapes)
+        scatter_eff = shape.effect_by_suffix("repeat.scatter")
+        if (scatter_eff is not None and not scatter_eff.hidden
+                and kind not in ("group",)):
+            raw_count = float(scatter_eff.evaluate("count", 0.5, 1.0))
+            count = int(clamp(round(raw_count), 1.0, 32.0))
+            radius = clamp_finite(abs(float(scatter_eff.evaluate("radius", 0.5, 0.0))) * min(model.sx, model.sy), 0.0, 4096.0, 0.0)
+            start_deg = clamp_finite(float(scatter_eff.evaluate("angle", 0.5, 0.0)), -360.0, 360.0, 0.0)
+            if count > 1 and radius > 1e-6:
+                lines.append("    repeat:")
+                lines.append("      count: %d" % count)
+                lines.append("      step_pos: [0, 0]")
+                lines.append("      step_delay: 0")
+                lines.append("      mode:")
+                lines.append("        radial:")
+                lines.append("          radius: %s" % fmt_float(radius))
+                lines.append("          start_deg: %s" % fmt_float(start_deg))
+                lines.append("          sweep_deg: 360")
+
+        if kind not in ("group",):
+            effects = collect_rastr_effects(shape, model)
+            emit_rastr_effects(lines, effects)
         lines.append("")
         emitted += 1
 
+        # cube2 -> native model3d using examples/assets/cube.obj
+        cube_eff = shape.effect_by_suffix("cube2")
+        if cube_eff is not None and not cube_eff.hidden and cube_obj_rel is not None:
+            rx_c: list[float] = []
+            ry_c: list[float] = []
+            rz_c: list[float] = []
+            for u_val in us:
+                rot_raw = cube_eff.evaluate("rotate", u_val, [0.0, 0.0, 0.0])
+                if isinstance(rot_raw, list) and len(rot_raw) >= 3:
+                    rx_c.append(float(rot_raw[0]))
+                    ry_c.append(float(rot_raw[1]))
+                    rz_c.append(float(rot_raw[2]))
+                else:
+                    rx_c.append(0.0)
+                    ry_c.append(0.0)
+                    rz_c.append(0.0)
+            sx_c = clamp_finite(abs(float(cube_eff.evaluate("width", 0.5, 1.0))), 0.01, 100.0, 1.0)
+            sy_c = clamp_finite(abs(float(cube_eff.evaluate("height", 0.5, 1.0))), 0.01, 100.0, 1.0)
+            sz_c = clamp_finite(abs(float(cube_eff.evaluate("depth", 0.5, 1.0))), 0.01, 100.0, 1.0)
+            lines.append("  - id: %s_cube3d" % element_id)
+            lines.append("    parent: %s" % element_id)
+            lines.append("    range: [%d, %d]" % (k0, k1))
+            lines.append("    pos: [0, 0]")
+            lines.append("    dim: [%d, %d]" % (model.width, model.height))
+            lines.append("    shape:")
+            lines.append("      type: model3d")
+            lines.append("      path: %s" % cube_obj_rel)
+            lines.append('      material: {base_color: "#808080", shading: BlinnPhong, shininess: 32}')
+            lines.append("    transform3d:")
+            lines.append("      scale: [%s, %s, %s]" % (fmt_float(sx_c), fmt_float(sy_c), fmt_float(sz_c)))
+            emit_keyframed(lines, "      ", "rot_x", frames, rx_c, False)
+            emit_keyframed(lines, "      ", "rot_y", frames, ry_c, False)
+            emit_keyframed(lines, "      ", "rot_z", frames, rz_c, False)
+            lines.append("")
+            emitted += 1
+
+    # Explicit per-run placeholder notes for the report.
+    media_map.setdefault("_placeholder_records", placeholder_records)
+
     # Audio clip(s)
-    lines.append("audio:")
-    audio_emitted = False
-    for a in project.audio:
-        src = a.get("src")
-        mapped = audio_map.get(src)
-        if not mapped or not mapped.get("file"):
-            continue
-        lines.append("  - range: [0, %d]" % model.frames)
-        lines.append("    source:")
-        lines.append("      type: wav_file")
-        lines.append("      path: %s" % mapped["file"])
-        lines.append("    gain: 1.0")
-        lines.append("    pan: 0.0")
-        audio_emitted = True
-    if not audio_emitted:
-        # remove the empty audio key
-        lines.pop()
-        lines.pop()
-    lines.append("")
+    audio_lines: list[str] = []
+    audio_track = media_map.get("audio_track")
+    if isinstance(audio_track, dict) and audio_track.get("file"):
+        audio_lines.append("audio:")
+        audio_lines.append("  - range: [0, %d]" % model.frames)
+        audio_lines.append("    source:")
+        audio_lines.append("      type: wav_file")
+        audio_lines.append("      path: %s" % audio_track["file"])
+        audio_lines.append("    gain: 1.0")
+        audio_lines.append("    pan: 0.0")
+    else:
+        for a in project.audio:
+            src = a.get("src")
+            mapped = audio_map.get(src)
+            if not mapped or not mapped.get("file"):
+                continue
+            if not audio_lines:
+                audio_lines.append("audio:")
+            audio_lines.append("  - range: [0, %d]" % model.frames)
+            audio_lines.append("    source:")
+            audio_lines.append("      type: wav_file")
+            audio_lines.append("      path: %s" % mapped["file"])
+            audio_lines.append("    gain: 1.0")
+            audio_lines.append("    pan: 0.0")
+    if audio_lines:
+        lines.extend(audio_lines)
+        lines.append("")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     out_path.write_text(text, encoding="utf-8")
@@ -1037,16 +2213,68 @@ def build_scene_yaml(project: AmProject, model: RastrModel, media_map: dict[str,
 # Conversion report
 # ---------------------------------------------------------------------------
 
+EFFECT_MAPPING_NOTES = {
+    "zoomblur3": ("rastr `zoom_blur` (center [0.5, 0.5], 16 radial taps); AM "
+                  "`strength` sampled at layer midpoint u=0.5", "mapped (animated strength frozen at midpoint)"),
+    "streaks": ("rastr `zoom_blur` radial streak approximation; AM `strength` "
+                "sampled at layer midpoint", "approximated (directional streaks mapped to radial zoom blur; see note)"),
+    "swirl4": ("rastr `swirl` (center [0.5,0.5], radius = AM radius * min(w,h)/2, "
+               "strength = AM strength, angle_deg = 180 deg); midpoint sample", "mapped (midpoint sample)"),
+    "circularripple2": ("rastr `circular_ripple` (center [0.5,0.5], frequency = AM "
+                        "frequency, amplitude = |strength| * min(w,h)/4, "
+                        "radius = AM radius * min(w,h)/2, falloff = feather)", "mapped (amplitudes calibrated)"),
+    "edgeglow": ("rastr `edge_glow` (color = AM fillColor, threshold = AM threshold, "
+                 "intensity = strength * 4, radius = smoothing * 0.5)", "mapped (calibrated scale)"),
+    "replacecolor": ("rastr `replace_color` (target = oldcolor, new = newcolor, "
+                     "tolerance = threshold, softness = feather)", "mapped"),
+    "pixelate2": ("rastr `pixelate` (block_size = round(AM size * canvas scale))",
+                  "mapped (stretch/angle/vignette omitted)"),
+    "spectralmap": ("rastr `spectral_map` (phase = AM phase midpoint, spread = repeat * 2, "
+                    "mix = alpha); built-in spectral wheel replaces AM custom colours", "approximated"),
+    "radialrays": ("rastr `radial_rays` (center [0.5,0.5], intensity = alpha, "
+                   "decay = 1 - radialFeather*0.15, samples = pointCount, threshold = 0.5)",
+                   "approximated (AM ray geometry/colour/bend omitted)"),
+    "swing2": ("baked per-frame orbital translation + micro-rotation in the layer "
+               "parent frame (calibrated against reference)", "approximated"),
+    "oscillate3": ("parsed; no geometric translation emitted", "approximated/omitted"),
+    "exposure": ("global display-space gain approximation (only when Cc adjustment "
+                 "layers are present)", "approximated"),
+    "brightcont2": ("folded into the same global gain approximation", "approximated"),
+    "satvib": ("`hue_saturation` saturation = 1 + saturation; vibrance omitted", "partially mapped"),
+    "sharpen": ("global `sharpen` amount 72 (AM strength 0.72)", "mapped (radius approximated)"),
+    "lift": ("omitted solid fillColor rectangle; attached non-hidden effects routed to deduplicated global `post_effects:` lens passes", "mapped (global lens pass; time-windowing approximated)"),
+    "cube2": ("native 3D `model3d` (`media/cube.obj`) with `transform3d` rot_x/rot_y/rot_z keyframes and scene `lights:`", "approximated (cube mesh replaces textured AM faces)"),
+    "flip3": ("native `is_3d: true` + `transform3d.rot_x`/`rot_y` decomposed from AM `angle` and `axis`", "mapped"),
+    "chromakey": ("mapped to `hsl_qualifier` helper (matte note only when global `matte_mode: alpha` would zero out the multi-layer scene outside a single layer's `keyColor`)", "approximated (per-layer key cannot run as global matte without erasing frame)"),
+    "motionblur4": ("native `camera3d.shutter` (angle_deg = tune * 360, samples = 8, mode = velocity) when `camera3d` is active", "mapped (camera3d scenes only)"),
+    "pulsate2": ("baked per-frame scale oscillation `mid + amp * sin(2*pi*freq*t + phase)` multiplied into element `scale` keyframes", "mapped"),
+    "ridges2": ("native global `turbulent_displace` (seed, frequency = scale * 2, octaves = 3, amplitude_px = intensity * 6, speed from evolution slope)", "approximated (global procedural displacement replacing AM ridges texture)"),
+    "repeat.scatter": ("native element `repeat:` with `mode: radial` (count clamped to 32, radius scaled to canvas, start_deg = AM angle)", "approximated (uniform radial ring replaces seeded scatter)"),
+    "spin": ("baked rotation keyframes integrating rpm over layer lifetime", "mapped"),
+    "tile": ("AM tile fill; at scale 1 mapped to the single layer fill", "mapped (non-identity tile parameters omitted)"),
+}
+
+CONTROL_ONLY_EFFECTS = {"qualityfixer", "smoothedges"}
+
+
 def render_report(project: AmProject, model: RastrModel, media_map: dict[str, Any],
                   report_path: Path, extraction_lines: list[str], out_yaml: Path) -> None:
-    hidden_effects: list[str] = []
     effect_counts: dict[str, int] = {}
-    for eid in project.order:
-        shape = project.elements[eid]
+    hidden_effects: list[str] = []
+    hidden_counts: dict[str, int] = {}
+    for uid in project.order:
+        shape = project.elements[uid]
         for effect in shape.effects:
-            effect_counts[effect.effect_id] = effect_counts.get(effect.effect_id, 0) + 1
+            short = effect_short(effect.effect_id)
+            effect_counts[short] = effect_counts.get(short, 0) + 1
             if effect.hidden:
-                hidden_effects.append("%s on %s" % (effect.effect_id, shape.id))
+                hidden_effects.append("`%s` on `%s`" % (effect.effect_id, uid))
+                hidden_counts[short] = hidden_counts.get(short, 0) + 1
+    tag_counts: dict[str, int] = {}
+    for uid in project.order:
+        tag = project.elements[uid].tag
+        tag_counts[tag] = tag_counts.get(tag, 0) + 1
+
     lines: list[str] = []
     lines.append("# Alight Motion -> rastr conversion report")
     lines.append("")
@@ -1058,124 +2286,143 @@ def render_report(project: AmProject, model: RastrModel, media_map: dict[str, An
                  % (out_yaml.name, model.width, model.height, model.fps_num,
                     model.fps_den, model.frames))
     lines.append("- Timeline mapping: output frame `k` samples AM time `(k - 1) / fps` "
-                 "(verified against rig keyframes and the black fade layer; AM frame 0 "
-                 "corresponds to output frame 1).")
+                 "(AM frame 0 corresponds to output frame 1). Nested `<embedScene>` "
+                 "timelines are remapped through the embed `startTime`/`speed`.")
     lines.append("- Bookmark count: %d, media declarations: %d, audio clips: %d"
                  % (len(project.bookmarks), len(project.media), len(project.audio)))
+    lines.append("- Element tags flattened into the scene: %s"
+                 % ", ".join("%s=%d" % (k, tag_counts[k]) for k in sorted(tag_counts)))
+    lines.append("- Nested `<embedScene>` groups flattened: %d; `<drawing>` elements "
+                 "skipped: %d; `<camera>` elements: %d"
+                 % (len(project.embed_groups), len(project.drawings), len(project.cameras)))
     lines.append("")
     lines.append("## Effect mapping")
     lines.append("")
-    lines.append("| AM effect | Occurrences | Mapping in rastr | Status |")
-    lines.append("| --- | --- | --- | --- |")
-    lines.append("| `tile` (scale 1, phase 0, angle 0) | %d | identity fill within the "
-                 "layer box (single tile) | mapped (verified no repeat at scale=1; "
-                 "non-identity tile params are not implemented) |" % effect_counts.get("com.alightcreative.effects.tile", 0))
-    lines.append("| `swing2` | %d | baked per-frame orbital translation + micro-rotation "
-                 "in the layer parent frame: phase = 2*pi*(freq/2)*u, radius = "
-                 "duration*2*pi*freq*amp*%s, micro-rotation = %s*a1*cos + %s*a2*sin deg "
-                 "| approximated (calibrated against reference; residual motion < 1 px "
-                 "per frame in the project; keyframed a1/a2 decay not applied as "
-                 "observed amplitude stays constant over layer lifetime)"
-                 % (effect_counts.get("com.alightcreative.effects.swing2", 0),
-                    fmt_float(SWING_RADIUS_GAIN), fmt_float(SWING_COS_DEG_PER_AMP),
-                    fmt_float(SWING_SIN_DEG_PER_AMP)))
-    lines.append("| `oscillate3` | %d | parsed (`angle`, `freq`, `mag`, `type`, `phase`, "
-                 "`direction`); no geometric translation emitted | approximated/omitted "
-                 "(correlation of measured layer motion with the decaying oscillator is "
-                 "< 1 px RMS; no representable rastr equivalent for pixel-space distortion)"
-                 % effect_counts.get("com.alightcreative.effects.oscillate3", 0))
-    lines.append("| `exposure` | %d | gamma/exposure/offset parsed; applied through a global "
-                 "display-space gain %s (`hue_saturation.lightness = %s`) approximating the "
-                 "calibrated transfer (linear-HDR `curves` would blend layer opacity in linear "
-                 "light and broke the fade/circle transitions) | approximated"
-                 % (effect_counts.get("com.alightcreative.effects.exposure", 0),
-                    fmt_float(TONE_GAIN), fmt_float(LIGHTNESS_OFFSET)))
-    lines.append("| `brightcont2` | %d | folded into the same global gain approximation "
-                 "| approximated"
-                 % effect_counts.get("com.alightcreative.effects.brightcont2", 0))
-    lines.append("| `satvib` | %d | `hue_saturation` saturation = 1 + saturation = %s "
-                 "(display-space, no linear-HDR trigger); `vib` (vibrance) parsed but not "
-                 "applied | partially mapped (saturation mapped, vibrance approximated/omitted)"
-                 % (effect_counts.get("com.alightcreative.effects.satvib", 0),
-                    fmt_float(SATURATION_MULT)))
-    lines.append("| `sharpen` | %d | global `sharpen` amount 72%% (AM strength 0.72); "
-                 "AM radius 1.0 approximated by rastr's fixed 4-neighbor 1px Laplacian "
-                 "| mapped (radius approximated)"
-                 % effect_counts.get("com.alightcreative.effects.sharpen", 0))
-    lines.append("| `lift` | %d | fill = 0 -> identity | mapped no-op"
-                 % effect_counts.get("com.alightcreative.effects.lift", 0))
-    lines.append("| `spin` | %d | baked rotation keyframes integrating rpm over layer "
-                 "lifetime (`angle = integral 2*pi/60*rpm dt`) on the gradient circle "
-                 "layer | mapped (verified against reference gradient rotation)"
-                 % effect_counts.get("com.alightcreative.effects.spin", 0))
-    lines.append("| `swirl4` | %d | parsed (`radius`, `strength`); not emitted (no swirl "
-                 "warp in rastr Layer 0 / v2 2D ops) | unsupported approximation "
-                 "(omitted; affects the final 0.3 s gradient circle only)"
-                 % effect_counts.get("com.alightcreative.effects.swirl4", 0))
-    lines.append("| `colorbalance` (hidden) | %d | skipped | hidden effect skipped loudly |"
-                 % effect_counts.get("com.alightcreative.effects.colorbalance", 0))
-    lines.append("| `hueshift` (hidden) | %d | skipped | hidden effect skipped loudly |"
-                 % effect_counts.get("com.alightcreative.effects.hueshift", 0))
-    lines.append("| `gradientoverlay2` (hidden) | %d | skipped | hidden effect skipped loudly |"
-                 % effect_counts.get("com.alightcreative.gradientoverlay2", 0))
+    lines.append("| AM effect (short id) | Occurrences | Hidden | Mapping in rastr | Status |")
+    lines.append("| --- | --- | --- | --- | --- |")
+    known_order = list(EFFECT_MAPPING_NOTES.keys())
+    extra = sorted(k for k in effect_counts if k not in known_order and k not in DOCUMENTED_UNMAPPED_EFFECTS)
+    for short in known_order + extra:
+        count = effect_counts.get(short, 0)
+        if count == 0 and short not in MAPPED_VFX:
+            continue
+        hidden = hidden_counts.get(short, 0)
+        if short in EFFECT_MAPPING_NOTES:
+            mapping, status = EFFECT_MAPPING_NOTES[short]
+            lines.append("| `%s` | %d | %d | %s | %s |" % (short, count, hidden, mapping, status))
+        else:
+            lines.append("| `%s` | %d | %d | not mapped | unmapped (documented below) |"
+                         % (short, count, hidden))
+    for short in UNMAPPED_OPS:
+        count = effect_counts.get(short, 0)
+        hidden = hidden_counts.get(short, 0)
+        if short == "drawing":
+            count = len(project.drawings)
+        note = DOCUMENTED_UNMAPPED_EFFECTS.get(short, "no rastr equivalent")
+        lines.append("| `%s` | %d | %d | not mapped: %s | unmapped |"
+                     % (short, count, hidden, note))
+    for short in sorted(DOCUMENTED_UNMAPPED_EFFECTS):
+        if short in UNMAPPED_OPS or short in EFFECT_MAPPING_NOTES or short in CONTROL_ONLY_EFFECTS:
+            continue
+        count = effect_counts.get(short, 0)
+        if count == 0:
+            continue
+        lines.append("| `%s` | %d | %d | not mapped: %s | unmapped |"
+                     % (short, count, hidden_counts.get(short, 0), DOCUMENTED_UNMAPPED_EFFECTS[short]))
     lines.append("")
-    lines.append("### Hidden effects skipped")
+    lines.append("### Hidden effects skipped (`hidden=\"true\"`)")
     lines.append("")
-    for item in hidden_effects:
-        lines.append("- `%s` marked `hidden=\"true\"` in the AM XML; explicitly skipped."
-                     % item)
+    if hidden_effects:
+        for item in hidden_effects:
+            lines.append("- %s marked `hidden=\"true\"` in the AM XML; explicitly "
+                         "skipped (not emitted)." % item)
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("### Truly unmapped ops (explicit list)")
+    lines.append("")
+    lines.append("The following AM effects/elements have no exact rastr representation "
+                 "and are never silently applied; every occurrence is listed above:")
+    lines.append("")
+    for short in UNMAPPED_OPS:
+        count = effect_counts.get(short, 0)
+        if short == "drawing":
+            count = len(project.drawings)
+        note = DOCUMENTED_UNMAPPED_EFFECTS.get(short, "no rastr equivalent")
+        lines.append("- `%s` (%d occurrence(s)): %s." % (short, count, note))
+    extra_unmapped = sorted(
+        k for k, v in effect_counts.items()
+        if k in DOCUMENTED_UNMAPPED_EFFECTS and k not in UNMAPPED_OPS
+        and k not in EFFECT_MAPPING_NOTES and k not in CONTROL_ONLY_EFFECTS
+    )
+    for short in extra_unmapped:
+        lines.append("- `%s` (%d occurrence(s)): %s."
+                     % (short, effect_counts[short], DOCUMENTED_UNMAPPED_EFFECTS[short]))
     lines.append("")
     lines.append("## Element / layer mapping")
     lines.append("")
-    lines.append("- `nullobj` Nol 1 (`202424074`) and Nol 2 (`202424073`) become "
-                 "transform-only rastr elements (`dim: [0, 0]`, fill `#000000`) with "
-                 "parent hierarchy preserved; AM shape boxes use half-extents "
-                 "(`dim = 2 * size * canvas_scale`) and center anchors.")
-    lines.append("- AM shape transform keyframes are normalized to layer duration; "
-                 "they are evaluated at every output frame and emitted as per-frame "
-                 "linear keyframes (integer frame clock) after converting canvas "
-                 "coordinates by %s x %s." % (fmt_float(model.sx), fmt_float(model.sy)))
-    lines.append("- `easing`: `e` on a keyframe applies to the segment ending at that "
-                 "keyframe; `cubicBezier` solved with fixed 52-step bisection; `cyclic` "
-                 "evaluated as a raised cosine with the parsed period.")
-    lines.append("- Media shapes map to `shape: {type: image, path: ..., fit: cover}`.")
-    lines.append("- Gradient circle `202424134` maps to `gradient_ellipse` "
-                 "(black -> white, angle 43.72 deg) with opacity keyframes and spin "
-                 "rotation keyframes.")
-    lines.append("- Fade rect `202424135` maps to a black `rect` with opacity keyframes.")
-    lines.append("- Layer `202424154` (Cc screen gradient overlay) is **omitted**: its "
-                 "`fillImage` is an external `am:` texture (`am:9DDE82C0...jpeg`) "
-                 "missing from the XML export; reference measurements show it "
-                 "contributes ~0 (frame 0 stays black under the active layer).")
-    lines.append("- `Cc` adjustment shapes `202424152` / `202424153` are lowered to "
-                 "global `post_effects` (`hue_saturation`, `sharpen`).")
-    lines.append("- Single `scene.yaml` is used instead of `main.yaml` + groups: the "
-                 "project shares one parented null rig, one global adjustment chain "
-                 "and one 409-frame timeline, so a single scene keeps the parent "
-                 "hierarchy and global post effects direct and avoids duplicating the "
-                 "rig across group caches.")
+    lines.append("- **Nested `<embedScene>` pre-comps are flattened** (not lowered to "
+                 "Wave B `groups/`): each embedScene becomes a transform-only group "
+                 "element (`dim [0,0]`, `fill #000000`) and its nested `<scene>` "
+                 "children are emitted with namespaced ids (`<embed>__<child>`) and "
+                 "preserved parent chains. Rationale: the project shares one global "
+                 "timeline/background and per-layer VFX stacks; flattening keeps parent "
+                 "transforms, nested time remapping (`startTime`/`speed`), and "
+                 "per-element effects exact without duplicating group caches or applying "
+                 "global post effects to isolated groups. Nested scene dimensions are "
+                 "mapped into the outer canvas (`scale = canvas(nested)` relative to the "
+                 "group centre); group-level VFX effects are propagated to descendant "
+                 "leaves as an approximation.")
+    lines.append("- **Nested scene coordinates**: nested `<scene>` canvas dims are "
+                 "remapped to the root AM canvas dims around the nested centre so "
+                 "differently sized pre-comps (e.g. 8126x6772) fill the outer canvas "
+                 "before the group transform is applied.")
+    lines.append("- **`<text>` elements** lower to rastr `text` shapes with UTF-8 "
+                 "content, font size, fill color, alignment, and the full transform "
+                 "chain. AM imported fonts (`imported?name=...`) are not shipped with "
+                 "the XML, so the deterministic built-in bitmap font fallback is used "
+                 "(no system font probing). Text box width follows AM `wrapWidth`.")
+    lines.append("- **`<camera>` transforms** lower to a `camera3d` block calibrated so "
+                 "the AM camera position/fov fills the canvas: AM `(x, y, -z)` maps to "
+                 "rastr world `((x*sx - W/2), (H/2 - y*sy), z*sx)` looking at the canvas "
+                 "plane with `up [0,1,0]`, preserving `fov_deg`; AM focus-blur/fog and "
+                 "perspective nullobj z-channels are documented approximations.")
+    lines.append("- **Shapes**: `.rect`/`.circle` map to rect/circle/image/gradient "
+                 "shapes; `.triangle`, `.plus`, outlined `.circle`/`.rect` map to "
+                 "`svg_path` polygons (or ellipse polygons) preserving AM points and "
+                 "path-stroke color/width/join/cap. Keyframed `size` properties emit "
+                 "keyframed `dim`/`anchor`.")
+    lines.append("- **Blend modes**: `normal` -> normal, `screen` -> screen, `mul` -> "
+                 "multiply, `linear-dodge` -> add, `exclude` -> difference, `mask` -> "
+                 "normal (approximation; AM mask blending has no direct rastr blend "
+                 "mode here).")
+    lines.append("- **`<drawing>` elements** are omitted (listed above).")
+    lines.append("- **Media shapes**: mapped through the `--media-map` JSON when "
+                 "available; missing `am:` URIs generate deterministic placeholder PNGs "
+                 "seeded by the URI SHA-256 (listed below).")
+    lines.append("- AM shape transform keyframes are evaluated at every output frame "
+                 "and emitted as integer-frame linear keyframes after converting AM "
+                 "canvas units by %s x %s." % (fmt_float(model.sx), fmt_float(model.sy)))
     lines.append("")
-    lines.append("## Media assets (reference extracted stand-ins)")
+    lines.append("## Media assets")
     lines.append("")
+    placeholder_records = media_map.get("_placeholder_records", [])
     if extraction_lines:
         lines.extend(extraction_lines)
-    else:
-        lines.append("- No media extraction was requested in this run; media paths come "
-                     "from the `--media-map` JSON.")
-    lines.append("- Audio `content://media/external/video/media/1000252117` maps to "
-                 "`audio.wav` (48 kHz stereo PCM16, mixed via `wav_file`).")
+    if placeholder_records:
+        lines.extend(placeholder_records)
+    if not extraction_lines and not placeholder_records:
+        lines.append("- No media extraction or placeholder generation was needed.")
     lines.append("")
     lines.append("## Validation notes")
     lines.append("")
-    lines.append("- Geometry convention verified by affine registration of reference "
-                 "frames against the XML rig/shape transforms (relative scale matched "
-                 "to <0.2%, residual rigid motion modelled as swing2).")
+    lines.append("- Per-element VFX effects use the IR v0.2 display-space post-effect "
+                 "ops (`zoom_blur`, `swirl`, `circular_ripple`, `edge_glow`, "
+                 "`replace_color`, `pixelate`, `spectral_map`, `radial_rays`); animated "
+                 "AM effect parameters are sampled at the layer midpoint (`u = 0.5`).")
     lines.append("- The display-space tone approximation (gain %s, saturation %s) and "
-                 "sharpen are inverted when generating the media stand-in images so the "
-                 "declared forward pipeline reproduces the reference extraction frames up "
-                 "to H.264 compression noise." % (fmt_float(TONE_GAIN), fmt_float(SATURATION_MULT)))
-    lines.append("- `flip`/mirror/a1-a2 amplitude decay of swing2 and `oscillate3` "
-                 "pixel-space oscillation remain documented approximations.")
+                 "sharpen are only emitted when AM Cc adjustment layers are present."
+                 % (fmt_float(TONE_GAIN), fmt_float(SATURATION_MULT)))
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1210,6 +2457,8 @@ def main(argv: list[str] | None = None) -> int:
     media_map: dict[str, Any] = {"media": {}, "audio": {}}
     if args.media_map is not None:
         media_map = json.loads(args.media_map.read_text(encoding="utf-8"))
+        media_map.setdefault("media", {})
+        media_map.setdefault("audio", {})
     extraction_lines: list[str] = []
     if args.extract_media:
         if args.media_map is None:

@@ -2651,6 +2651,69 @@ pub fn post_effect_plan_lines(effects: &[EffectSpec]) -> String {
             } => out.push_str(&format!(
                 "  post_effect turbulent_displace display seed {seed} frequency {frequency} octaves {octaves} persistence {persistence} amplitude_px {amplitude_px} speed {speed} cycles=frame_index*speed*rate.den/rate.num noise_hash=(mix32(mix32(mix32(x^0x9e3779b9)^y)^seed)&0x00ffffff)/16777215 field_x=fbm(u,v+cycles,seed_x) field_y=fbm(u+cycles,v,seed_y) seed_x=seed.low32^(seed.high32*0x9e3779b9) seed_y=mix32(seed_x^0x68bc21eb) displacement=(n*2-1)*amplitude_px filter=bilinear_clamped identity_at_zero=true\n"
             )),
+            EffectSpec::ZoomBlur {
+                center,
+                strength,
+                samples,
+            } => out.push_str(&format!(
+                "  post_effect zoom_blur display center {center:?} strength {strength} samples {samples} scale=1+strength*(t-0.5) t=i/(samples-1) filter=bilinear_clamped identity_at_zero=true\n"
+            )),
+            EffectSpec::Swirl {
+                center,
+                radius,
+                strength,
+                angle_deg,
+            } => out.push_str(&format!(
+                "  post_effect swirl display center {center:?} radius {radius} strength {strength} angle_deg {angle_deg} falloff=1-(r/radius)^2 rotation=angle_deg*strength*falloff filter=bilinear_clamped identity_at_zero=true\n"
+            )),
+            EffectSpec::CircularRipple {
+                center,
+                frequency,
+                amplitude,
+                phase,
+                radius,
+                falloff,
+            } => out.push_str(&format!(
+                "  post_effect circular_ripple display center {center:?} frequency {frequency} amplitude {amplitude} phase {phase} radius {radius} falloff {falloff} wave=sin(2*pi*frequency*(r/radius)+radians(phase)) displacement=amplitude*weight*wave filter=bilinear_clamped identity_at_zero=true\n"
+            )),
+            EffectSpec::EdgeGlow {
+                color,
+                threshold,
+                intensity,
+                radius,
+            } => out.push_str(&format!(
+                "  post_effect edge_glow display color {} threshold {threshold} intensity {intensity} radius {radius} sobel=normalized_luma_gradient/4 edge=clamp((mag-threshold)/(1-threshold),0,1) blur=gaussian(sigma=radius/2) composite=over(color,edge*intensity) identity_at_zero=true\n",
+                format_rgb(Rgb(*color))
+            )),
+            EffectSpec::ReplaceColor {
+                target_color,
+                new_color,
+                tolerance,
+                softness,
+            } => out.push_str(&format!(
+                "  post_effect replace_color display target {} new {} tolerance {tolerance} softness {softness} distance=sqrt(((dr)^2+(dg)^2+(db)^2)/3) weight=clamp((tolerance+softness-d)/softness,0,1) identity_at_zero=true\n",
+                format_rgb(Rgb(*target_color)),
+                format_rgb(Rgb(*new_color))
+            )),
+            EffectSpec::Pixelate { block_size } => out.push_str(&format!(
+                "  post_effect pixelate display block_size {block_size} sample=block_center block=(floor(x/block_size)*block_size+block_size/2) identity_at_one=true\n"
+            )),
+            EffectSpec::SpectralMap {
+                phase,
+                spread,
+                mix,
+            } => out.push_str(&format!(
+                "  post_effect spectral_map display phase {phase} spread {spread} mix {mix} hue=fract(phase+luma*spread) spectral=wheel(hue)*luma out=lerp(src,spectral,mix) identity_at_zero=true\n"
+            )),
+            EffectSpec::RadialRays {
+                center,
+                intensity,
+                decay,
+                samples,
+                threshold,
+            } => out.push_str(&format!(
+                "  post_effect radial_rays display center {center:?} intensity {intensity} decay {decay} samples {samples} threshold {threshold} march=center_gather bright=clamp((luma-threshold)/(1-threshold),0,1) weight=decay^i out=src+accum*intensity/sum(weights) filter=bilinear_clamped identity_at_zero=true\n"
+            )),
             EffectSpec::CustomShader { stage, path, params } => out.push_str(&format!(
                 "  post_effect custom_shader stage {} path {path:?} params {params:?} linear_hdr=true inputs=t_color,t_depth,t_velocity,s_input uniforms=[resolution,frame_index,fps,cam_pos,fov_deg,near,far,params[4]] gpu_only=true\n",
                 stage.token()

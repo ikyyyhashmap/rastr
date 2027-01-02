@@ -778,6 +778,52 @@ pub(crate) fn scene_schema() -> Value {
                 "amplitude_px": { "type": "number", "minimum": 0 },
                 "speed": { "type": "number" }
             }), &["seed", "frequency", "octaves"]),
+            tagged_or_compact(&["zoom_blur", "zoomblur"], json!({
+                "center": { "$ref": "#/$defs/vec2" },
+                "strength": { "type": "number", "minimum": 0, "maximum": 2 },
+                "samples": { "type": "integer", "minimum": 2, "maximum": 64 }
+            }), &[]),
+            tagged_or_compact(&["swirl"], json!({
+                "center": { "$ref": "#/$defs/vec2" },
+                "radius": { "type": "number", "minimum": 0 },
+                "strength": { "type": "number", "minimum": -4, "maximum": 4 },
+                "angle_deg": { "type": "number", "minimum": -360, "maximum": 360 }
+            }), &[]),
+            tagged_or_compact(&["circular_ripple", "circularripple"], json!({
+                "center": { "$ref": "#/$defs/vec2" },
+                "frequency": { "type": "number", "exclusiveMinimum": 0, "maximum": 1024 },
+                "amplitude": { "type": "number", "minimum": 0 },
+                "phase": { "type": "number" },
+                "radius": { "type": "number", "minimum": 0 },
+                "falloff": { "type": "number", "minimum": 0, "maximum": 1 }
+            }), &[]),
+            tagged_or_compact(&["edge_glow", "edgeglow"], json!({
+                "color": { "$ref": "#/$defs/color" },
+                "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+                "intensity": { "type": "number", "minimum": 0, "maximum": 16 },
+                "radius": { "type": "number", "minimum": 0, "maximum": 64 }
+            }), &[]),
+            tagged_or_compact(&["replace_color", "replacecolor"], json!({
+                "target_color": { "$ref": "#/$defs/color" },
+                "new_color": { "$ref": "#/$defs/color" },
+                "tolerance": { "type": "number", "minimum": 0, "maximum": 1 },
+                "softness": { "type": "number", "minimum": 0, "maximum": 1 }
+            }), &[]),
+            tagged_or_compact(&["pixelate"], json!({
+                "block_size": { "type": "integer", "minimum": 1, "maximum": 1024 }
+            }), &["block_size"]),
+            tagged_or_compact(&["spectral_map", "spectralmap"], json!({
+                "phase": { "type": "number", "minimum": 0, "maximum": 1 },
+                "spread": { "type": "number", "minimum": 0, "maximum": 4 },
+                "mix": { "type": "number", "minimum": 0, "maximum": 1 }
+            }), &[]),
+            tagged_or_compact(&["radial_rays", "radialrays"], json!({
+                "center": { "$ref": "#/$defs/vec2" },
+                "intensity": { "type": "number", "minimum": 0, "maximum": 16 },
+                "decay": { "type": "number", "minimum": 0, "maximum": 1 },
+                "samples": { "type": "integer", "minimum": 2, "maximum": 64 },
+                "threshold": { "type": "number", "minimum": 0, "maximum": 1 }
+            }), &[]),
             tagged_or_compact(&["sharpen"], json!({
                 "amount": { "type": "number", "minimum": 0, "maximum": 100 }
             }), &[]),

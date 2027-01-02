@@ -1201,6 +1201,605 @@ fn apply_unsharp_mask(
     }
 }
 
+/// Maximum radial tap count for `zoom_blur` and `radial_rays`.
+pub const MAX_VFX_SAMPLES: u32 = 64;
+/// Minimum radial tap count for `zoom_blur` and `radial_rays`.
+pub const MIN_VFX_SAMPLES: u32 = 2;
+/// Maximum `zoom_blur` strength.
+pub const MAX_ZOOM_BLUR_STRENGTH: f64 = 2.0;
+/// Maximum magnitude of `swirl` strength.
+pub const MAX_SWIRL_STRENGTH: f64 = 4.0;
+/// Maximum magnitude of `swirl` angle in degrees.
+pub const MAX_SWIRL_ANGLE_DEG: f64 = 360.0;
+/// Maximum `circular_ripple` frequency in cycles across its radius.
+pub const MAX_CIRCULAR_RIPPLE_FREQUENCY: f64 = 1024.0;
+/// Maximum `edge_glow` intensity.
+pub const MAX_EDGE_GLOW_INTENSITY: f64 = 16.0;
+/// Maximum `edge_glow` Gaussian radius in pixels.
+pub const MAX_EDGE_GLOW_RADIUS: f64 = 64.0;
+/// Maximum `pixelate` block size in pixels.
+pub const MAX_PIXELATE_BLOCK_SIZE: u32 = 1024;
+/// Maximum `spectral_map` hue spread.
+pub const MAX_SPECTRAL_MAP_SPREAD: f64 = 4.0;
+/// Maximum `radial_rays` intensity.
+pub const MAX_RADIAL_RAYS_INTENSITY: f64 = 16.0;
+
+fn validate_normalized_center(center: [f64; 2], op: &str) -> Result<(), String> {
+    for (axis, value) in center.iter().enumerate() {
+        if !value.is_finite() || !(0.0..=1.0).contains(value) {
+            return Err(format!(
+                "{op} center[{axis}] must be finite and within [0, 1], found {value}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sample_count(samples: u32, op: &str) -> Result<(), String> {
+    if !(MIN_VFX_SAMPLES..=MAX_VFX_SAMPLES).contains(&samples) {
+        return Err(format!(
+            "{op} samples must be within [{MIN_VFX_SAMPLES}, {MAX_VFX_SAMPLES}], found {samples}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::ZoomBlur`] parameters.
+pub fn validate_zoom_blur_params(
+    center: [f64; 2],
+    strength: f64,
+    samples: u32,
+) -> Result<(), String> {
+    validate_normalized_center(center, "zoom_blur")?;
+    if !strength.is_finite() || !(0.0..=MAX_ZOOM_BLUR_STRENGTH).contains(&strength) {
+        return Err(format!(
+            "zoom_blur strength must be finite and within [0, {MAX_ZOOM_BLUR_STRENGTH}], found {strength}"
+        ));
+    }
+    validate_sample_count(samples, "zoom_blur")
+}
+
+/// Validates [`PostOpV2::Swirl`] parameters.
+pub fn validate_swirl_params(
+    center: [f64; 2],
+    radius: f64,
+    strength: f64,
+    angle_deg: f64,
+) -> Result<(), String> {
+    validate_normalized_center(center, "swirl")?;
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(format!(
+            "swirl radius must be finite and >= 0, found {radius}"
+        ));
+    }
+    if !strength.is_finite() || strength.abs() > MAX_SWIRL_STRENGTH {
+        return Err(format!(
+            "swirl strength must be finite and within [-{MAX_SWIRL_STRENGTH}, {MAX_SWIRL_STRENGTH}], found {strength}"
+        ));
+    }
+    if !angle_deg.is_finite() || angle_deg.abs() > MAX_SWIRL_ANGLE_DEG {
+        return Err(format!(
+            "swirl angle_deg must be finite and within [-{MAX_SWIRL_ANGLE_DEG}, {MAX_SWIRL_ANGLE_DEG}], found {angle_deg}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::CircularRipple`] parameters.
+pub fn validate_circular_ripple_params(
+    center: [f64; 2],
+    frequency: f64,
+    amplitude: f64,
+    phase: f64,
+    radius: f64,
+    falloff: f64,
+) -> Result<(), String> {
+    validate_normalized_center(center, "circular_ripple")?;
+    if !frequency.is_finite() || frequency <= 0.0 || frequency > MAX_CIRCULAR_RIPPLE_FREQUENCY {
+        return Err(format!(
+            "circular_ripple frequency must be finite and within (0, {MAX_CIRCULAR_RIPPLE_FREQUENCY}], found {frequency}"
+        ));
+    }
+    if !amplitude.is_finite() || amplitude < 0.0 {
+        return Err(format!(
+            "circular_ripple amplitude must be finite and >= 0, found {amplitude}"
+        ));
+    }
+    if !phase.is_finite() {
+        return Err(format!(
+            "circular_ripple phase must be finite, found {phase}"
+        ));
+    }
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(format!(
+            "circular_ripple radius must be finite and >= 0, found {radius}"
+        ));
+    }
+    if !falloff.is_finite() || !(0.0..=1.0).contains(&falloff) {
+        return Err(format!(
+            "circular_ripple falloff must be finite and within [0, 1], found {falloff}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::EdgeGlow`] parameters.
+pub fn validate_edge_glow_params(
+    threshold: f64,
+    intensity: f64,
+    radius: f64,
+) -> Result<(), String> {
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(format!(
+            "edge_glow threshold must be finite and within [0, 1], found {threshold}"
+        ));
+    }
+    if !intensity.is_finite() || !(0.0..=MAX_EDGE_GLOW_INTENSITY).contains(&intensity) {
+        return Err(format!(
+            "edge_glow intensity must be finite and within [0, {MAX_EDGE_GLOW_INTENSITY}], found {intensity}"
+        ));
+    }
+    if !radius.is_finite() || !(0.0..=MAX_EDGE_GLOW_RADIUS).contains(&radius) {
+        return Err(format!(
+            "edge_glow radius must be finite and within [0, {MAX_EDGE_GLOW_RADIUS}], found {radius}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::ReplaceColor`] parameters.
+pub fn validate_replace_color_params(tolerance: f64, softness: f64) -> Result<(), String> {
+    if !tolerance.is_finite() || !(0.0..=1.0).contains(&tolerance) {
+        return Err(format!(
+            "replace_color tolerance must be finite and within [0, 1], found {tolerance}"
+        ));
+    }
+    if !softness.is_finite() || !(0.0..=1.0).contains(&softness) {
+        return Err(format!(
+            "replace_color softness must be finite and within [0, 1], found {softness}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::Pixelate`] parameters.
+pub fn validate_pixelate_params(block_size: u32) -> Result<(), String> {
+    if block_size == 0 || block_size > MAX_PIXELATE_BLOCK_SIZE {
+        return Err(format!(
+            "pixelate block_size must be within [1, {MAX_PIXELATE_BLOCK_SIZE}], found {block_size}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::SpectralMap`] parameters.
+pub fn validate_spectral_map_params(phase: f64, spread: f64, mix: f64) -> Result<(), String> {
+    if !phase.is_finite() || !(0.0..=1.0).contains(&phase) {
+        return Err(format!(
+            "spectral_map phase must be finite and within [0, 1], found {phase}"
+        ));
+    }
+    if !spread.is_finite() || !(0.0..=MAX_SPECTRAL_MAP_SPREAD).contains(&spread) {
+        return Err(format!(
+            "spectral_map spread must be finite and within [0, {MAX_SPECTRAL_MAP_SPREAD}], found {spread}"
+        ));
+    }
+    if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+        return Err(format!(
+            "spectral_map mix must be finite and within [0, 1], found {mix}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`PostOpV2::RadialRays`] parameters.
+pub fn validate_radial_rays_params(
+    center: [f64; 2],
+    intensity: f64,
+    decay: f64,
+    samples: u32,
+    threshold: f64,
+) -> Result<(), String> {
+    validate_normalized_center(center, "radial_rays")?;
+    if !intensity.is_finite() || !(0.0..=MAX_RADIAL_RAYS_INTENSITY).contains(&intensity) {
+        return Err(format!(
+            "radial_rays intensity must be finite and within [0, {MAX_RADIAL_RAYS_INTENSITY}], found {intensity}"
+        ));
+    }
+    if !decay.is_finite() || !(0.0..=1.0).contains(&decay) {
+        return Err(format!(
+            "radial_rays decay must be finite and within [0, 1], found {decay}"
+        ));
+    }
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(format!(
+            "radial_rays threshold must be finite and within [0, 1], found {threshold}"
+        ));
+    }
+    validate_sample_count(samples, "radial_rays")
+}
+
+fn straight_color(pixel: [f64; 4]) -> [f64; 3] {
+    let alpha = pixel[3].clamp(0.0, 1.0);
+    if alpha <= 1.0e-12 {
+        [0.0; 3]
+    } else {
+        [
+            (pixel[0] / alpha).clamp(0.0, 1.0),
+            (pixel[1] / alpha).clamp(0.0, 1.0),
+            (pixel[2] / alpha).clamp(0.0, 1.0),
+        ]
+    }
+}
+
+/// Applies radial zoom/streaks blur in place to premultiplied RGBA pixels.
+pub fn apply_zoom_blur(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    center: [f64; 2],
+    strength: f64,
+    samples: u32,
+) {
+    if strength == 0.0 || samples < MIN_VFX_SAMPLES || width == 0 || height == 0 {
+        return;
+    }
+    let source = pixels.to_vec();
+    let cx = center[0] * width as f64;
+    let cy = center[1] * height as f64;
+    let count = samples as usize;
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let mut acc = [0.0_f64; 4];
+            for tap in 0..count {
+                let t = tap as f64 / (count - 1) as f64;
+                let scale = 1.0 + strength * (t - 0.5);
+                let sx = cx + (px - cx) * scale;
+                let sy = cy + (py - cy) * scale;
+                let sample = sample_premultiplied_bilinear(&source, width, height, sx, sy);
+                for channel in 0..4 {
+                    acc[channel] += sample[channel];
+                }
+            }
+            for channel in 0..4 {
+                pixels[y * width + x][channel] = acc[channel] / count as f64;
+            }
+        }
+    }
+}
+
+/// Applies radial UV swirl distortion in place to premultiplied RGBA pixels.
+pub fn apply_swirl(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    center: [f64; 2],
+    radius: f64,
+    strength: f64,
+    angle_deg: f64,
+) {
+    if radius <= 0.0 || strength == 0.0 || angle_deg == 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = pixels.to_vec();
+    let cx = center[0] * width as f64;
+    let cy = center[1] * height as f64;
+    let total_deg = angle_deg * strength;
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let dx = px - cx;
+            let dy = py - cy;
+            let r = sqrt_f64(dx * dx + dy * dy);
+            if r >= radius {
+                continue;
+            }
+            let t = r / radius;
+            let falloff = 1.0 - t * t;
+            let theta = deg_to_rad(total_deg * falloff);
+            let (sin_t, cos_t) = sin_cos_rad(theta);
+            let sx = cx + dx * cos_t - dy * sin_t;
+            let sy = cy + dx * sin_t + dy * cos_t;
+            pixels[y * width + x] = sample_premultiplied_bilinear(&source, width, height, sx, sy);
+        }
+    }
+}
+
+/// Applies concentric circular ripple displacement in place to premultiplied
+/// RGBA pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_circular_ripple(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    center: [f64; 2],
+    frequency: f64,
+    amplitude: f64,
+    phase: f64,
+    radius: f64,
+    falloff: f64,
+) {
+    if amplitude == 0.0 || radius <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = pixels.to_vec();
+    let cx = center[0] * width as f64;
+    let cy = center[1] * height as f64;
+    let phase_rad = deg_to_rad(phase);
+    let inner = radius * (1.0 - falloff.clamp(0.0, 1.0));
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let dx = px - cx;
+            let dy = py - cy;
+            let r = sqrt_f64(dx * dx + dy * dy);
+            if r <= 1.0e-12 || r > radius {
+                continue;
+            }
+            let weight = if falloff <= 0.0 || r <= inner {
+                1.0
+            } else {
+                let span = radius - inner;
+                if span <= 1.0e-12 {
+                    0.0
+                } else {
+                    ((radius - r) / span).clamp(0.0, 1.0)
+                }
+            };
+            if weight <= 0.0 {
+                continue;
+            }
+            let wave = sin_cos_rad(2.0 * PI * frequency * (r / radius) + phase_rad).0;
+            let offset = amplitude * weight * wave;
+            let scale = (r + offset) / r;
+            let sx = cx + dx * scale;
+            let sy = cy + dy * scale;
+            pixels[y * width + x] = sample_premultiplied_bilinear(&source, width, height, sx, sy);
+        }
+    }
+}
+
+/// Applies Sobel edge-detect glow in place to premultiplied RGBA pixels.
+pub fn apply_edge_glow(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    color: [u8; 3],
+    threshold: f64,
+    intensity: f64,
+    radius: f64,
+) {
+    if intensity <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let source = pixels.to_vec();
+    let max_x = width.saturating_sub(1) as i64;
+    let max_y = height.saturating_sub(1) as i64;
+    let mut luma = vec![0.0_f64; width * height];
+    for (index, pixel) in source.iter().enumerate() {
+        let straight = straight_color(*pixel);
+        luma[index] = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+    }
+    let fetch = |x: i64, y: i64| -> f64 {
+        let cx = x.clamp(0, max_x) as usize;
+        let cy = y.clamp(0, max_y) as usize;
+        luma[cy * width + cx]
+    };
+    let denom = (1.0 - threshold).max(1.0e-6);
+    let mut mask = vec![[0.0_f64; 4]; width * height];
+    for y in 0..height {
+        let yi = y as i64;
+        for x in 0..width {
+            let xi = x as i64;
+            let gx = (fetch(xi + 1, yi - 1) + 2.0 * fetch(xi + 1, yi) + fetch(xi + 1, yi + 1))
+                - (fetch(xi - 1, yi - 1) + 2.0 * fetch(xi - 1, yi) + fetch(xi - 1, yi + 1));
+            let gy = (fetch(xi - 1, yi + 1) + 2.0 * fetch(xi, yi + 1) + fetch(xi + 1, yi + 1))
+                - (fetch(xi - 1, yi - 1) + 2.0 * fetch(xi, yi - 1) + fetch(xi + 1, yi - 1));
+            let magnitude = sqrt_f64(gx * gx + gy * gy) / 4.0;
+            let edge = ((magnitude - threshold) / denom).clamp(0.0, 1.0);
+            mask[y * width + x] = [edge, 0.0, 0.0, 1.0];
+        }
+    }
+    if radius > 0.0 {
+        gaussian_blur_premultiplied(&mut mask, width, height, radius);
+    }
+    let color_rgb = [
+        f64::from(color[0]) / 255.0,
+        f64::from(color[1]) / 255.0,
+        f64::from(color[2]) / 255.0,
+    ];
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let coverage = (mask[index][0] * intensity).clamp(0.0, 1.0);
+        if coverage <= 0.0 {
+            continue;
+        }
+        let base = source[index];
+        let alpha = base[3].clamp(0.0, 1.0);
+        let mut out = [0.0_f64; 4];
+        for channel in 0..3 {
+            out[channel] =
+                (base[channel] * (1.0 - coverage) + color_rgb[channel] * coverage).clamp(0.0, 1.0);
+        }
+        out[3] = (alpha * (1.0 - coverage) + coverage).clamp(0.0, 1.0);
+        *pixel = out;
+    }
+}
+
+/// Applies smooth RGB color replacement in place to premultiplied RGBA pixels.
+pub fn apply_replace_color(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    target_color: [u8; 3],
+    new_color: [u8; 3],
+    tolerance: f64,
+    softness: f64,
+) {
+    let _ = (width, height);
+    let target = [
+        f64::from(target_color[0]) / 255.0,
+        f64::from(target_color[1]) / 255.0,
+        f64::from(target_color[2]) / 255.0,
+    ];
+    let replacement = [
+        f64::from(new_color[0]) / 255.0,
+        f64::from(new_color[1]) / 255.0,
+        f64::from(new_color[2]) / 255.0,
+    ];
+    for pixel in pixels.iter_mut() {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        if alpha <= 1.0e-12 {
+            continue;
+        }
+        let straight = straight_color(*pixel);
+        let dr = straight[0] - target[0];
+        let dg = straight[1] - target[1];
+        let db = straight[2] - target[2];
+        let distance = sqrt_f64((dr * dr + dg * dg + db * db) / 3.0);
+        let weight = if distance <= tolerance {
+            1.0
+        } else if softness <= 0.0 || distance >= tolerance + softness {
+            0.0
+        } else {
+            ((tolerance + softness - distance) / softness).clamp(0.0, 1.0)
+        };
+        if weight <= 0.0 {
+            continue;
+        }
+        for channel in 0..3 {
+            let value = straight[channel] + (replacement[channel] - straight[channel]) * weight;
+            pixel[channel] = value.clamp(0.0, 1.0) * alpha;
+        }
+    }
+}
+
+/// Applies crisp deterministic block quantization in place to premultiplied
+/// RGBA pixels.
+pub fn apply_pixelate(pixels: &mut [[f64; 4]], width: usize, height: usize, block_size: u32) {
+    if block_size <= 1 || width == 0 || height == 0 {
+        return;
+    }
+    let block = block_size as usize;
+    let source = pixels.to_vec();
+    for y in 0..height {
+        let by = (y / block) * block;
+        let sy = (by + block / 2).min(height - 1);
+        for x in 0..width {
+            let bx = (x / block) * block;
+            let sx = (bx + block / 2).min(width - 1);
+            pixels[y * width + x] = source[sy * width + sx];
+        }
+    }
+}
+
+fn spectral_wheel(hue: f64) -> [f64; 3] {
+    let wrapped = hue - hue.floor();
+    let scaled = wrapped * 6.0;
+    let sector = (scaled.floor() as i64).rem_euclid(6);
+    let frac = scaled - scaled.floor();
+    match sector {
+        0 => [1.0, frac, 0.0],
+        1 => [1.0 - frac, 1.0, 0.0],
+        2 => [0.0, 1.0, frac],
+        3 => [0.0, 1.0 - frac, 1.0],
+        4 => [frac, 0.0, 1.0],
+        _ => [1.0, 0.0, 1.0 - frac],
+    }
+}
+
+/// Applies chromatic spectral gradient mapping in place to premultiplied RGBA
+/// pixels.
+pub fn apply_spectral_map(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    phase: f64,
+    spread: f64,
+    mix: f64,
+) {
+    let _ = (width, height);
+    if mix <= 0.0 {
+        return;
+    }
+    for pixel in pixels.iter_mut() {
+        let alpha = pixel[3].clamp(0.0, 1.0);
+        if alpha <= 1.0e-12 {
+            continue;
+        }
+        let straight = straight_color(*pixel);
+        let luma = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+        let spectral = spectral_wheel(phase + luma * spread);
+        for channel in 0..3 {
+            let mapped = spectral[channel] * luma;
+            let value = straight[channel] * (1.0 - mix) + mapped * mix;
+            pixel[channel] = value.clamp(0.0, 1.0) * alpha;
+        }
+    }
+}
+
+/// Applies volumetric radial light rays in place to premultiplied RGBA pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_radial_rays(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    center: [f64; 2],
+    intensity: f64,
+    decay: f64,
+    samples: u32,
+    threshold: f64,
+) {
+    if intensity <= 0.0 || samples < MIN_VFX_SAMPLES || width == 0 || height == 0 {
+        return;
+    }
+    let source = pixels.to_vec();
+    let cx = center[0] * width as f64;
+    let cy = center[1] * height as f64;
+    let denom = (1.0 - threshold).max(1.0e-6);
+    let count = samples as usize;
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let mut acc_rgb = [0.0_f64; 3];
+            let mut acc_alpha = 0.0_f64;
+            let mut weight_sum = 0.0_f64;
+            let mut weight = 1.0_f64;
+            for tap in 0..count {
+                let t = tap as f64 / (count - 1) as f64;
+                let sx = px + (cx - px) * t;
+                let sy = py + (cy - py) * t;
+                let sample = sample_premultiplied_bilinear(&source, width, height, sx, sy);
+                let straight = straight_color(sample);
+                let luma = 0.2126 * straight[0] + 0.7152 * straight[1] + 0.0722 * straight[2];
+                let bright = ((luma - threshold) / denom).clamp(0.0, 1.0);
+                for channel in 0..3 {
+                    acc_rgb[channel] += sample[channel] * bright * weight;
+                }
+                acc_alpha += sample[3] * bright * weight;
+                weight_sum += weight;
+                weight *= decay;
+            }
+            if weight_sum <= 0.0 {
+                continue;
+            }
+            let index = y * width + x;
+            let base = source[index];
+            let alpha = base[3].clamp(0.0, 1.0);
+            let scale = intensity / weight_sum;
+            for channel in 0..3 {
+                pixels[index][channel] = (base[channel] + acc_rgb[channel] * scale).clamp(0.0, 1.0);
+            }
+            let added_alpha = (acc_alpha * scale).clamp(0.0, 1.0);
+            pixels[index][3] = (alpha + added_alpha * (1.0 - alpha)).clamp(0.0, 1.0);
+        }
+    }
+}
+
 /// Applies a display-space post operation in place to premultiplied RGBA pixels.
 ///
 /// `frame_index` feeds the stateless deterministic grain hash for
@@ -1275,6 +1874,64 @@ pub fn apply_display_post_op(
         PostOpV2::ChromaticAberration { strength } => {
             apply_chromatic_aberration(pixels, width, height, *strength);
         }
+        PostOpV2::ZoomBlur {
+            center,
+            strength,
+            samples,
+        } => apply_zoom_blur(pixels, width, height, *center, *strength, *samples),
+        PostOpV2::Swirl {
+            center,
+            radius,
+            strength,
+            angle_deg,
+        } => apply_swirl(
+            pixels, width, height, *center, *radius, *strength, *angle_deg,
+        ),
+        PostOpV2::CircularRipple {
+            center,
+            frequency,
+            amplitude,
+            phase,
+            radius,
+            falloff,
+        } => apply_circular_ripple(
+            pixels, width, height, *center, *frequency, *amplitude, *phase, *radius, *falloff,
+        ),
+        PostOpV2::EdgeGlow {
+            color,
+            threshold,
+            intensity,
+            radius,
+        } => apply_edge_glow(
+            pixels, width, height, *color, *threshold, *intensity, *radius,
+        ),
+        PostOpV2::ReplaceColor {
+            target_color,
+            new_color,
+            tolerance,
+            softness,
+        } => apply_replace_color(
+            pixels,
+            width,
+            height,
+            *target_color,
+            *new_color,
+            *tolerance,
+            *softness,
+        ),
+        PostOpV2::Pixelate { block_size } => apply_pixelate(pixels, width, height, *block_size),
+        PostOpV2::SpectralMap { phase, spread, mix } => {
+            apply_spectral_map(pixels, width, height, *phase, *spread, *mix)
+        }
+        PostOpV2::RadialRays {
+            center,
+            intensity,
+            decay,
+            samples,
+            threshold,
+        } => apply_radial_rays(
+            pixels, width, height, *center, *intensity, *decay, *samples, *threshold,
+        ),
         PostOpV2::TurbulentDisplace {
             seed,
             frequency,
@@ -1388,6 +2045,14 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::TurbulentDisplace { .. } => "turbulent_displace",
         PostOpV2::HdrBloom { .. } => "hdr_bloom",
         PostOpV2::CustomShader { .. } => "custom_shader",
+        PostOpV2::ZoomBlur { .. } => "zoom_blur",
+        PostOpV2::Swirl { .. } => "swirl",
+        PostOpV2::CircularRipple { .. } => "circular_ripple",
+        PostOpV2::EdgeGlow { .. } => "edge_glow",
+        PostOpV2::ReplaceColor { .. } => "replace_color",
+        PostOpV2::Pixelate { .. } => "pixelate",
+        PostOpV2::SpectralMap { .. } => "spectral_map",
+        PostOpV2::RadialRays { .. } => "radial_rays",
     }
 }
 

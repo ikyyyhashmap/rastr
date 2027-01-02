@@ -834,6 +834,130 @@ pub enum PostOpV2 {
         /// shader.
         params: [[f64; 4]; 4],
     },
+    /// Radial zoom/streaks blur.
+    ///
+    /// Each pixel gathers `samples` premultiplied RGBA taps along the radial
+    /// line to `center` at scales `1 + strength * (t - 0.5)` for
+    /// `t = i / (samples - 1)`, `i in 0..samples`, with clamped bilinear
+    /// filtering, and averages them. `strength == 0` is a bit-identical
+    /// identity. Binary post-op tag `23`.
+    ZoomBlur {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Radial blur strength within `[0, 2]`.
+        strength: f64,
+        /// Number of radial taps within `[2, 64]`.
+        samples: u32,
+    },
+    /// Radial UV swirl distortion around `center`.
+    ///
+    /// For a pixel at offset `(dx, dy)` from `center` with radius `r`:
+    /// `falloff = 1 - (r / radius)^2` for `r < radius` (zero outside), the
+    /// sample offset is rotated by `angle_deg * strength * falloff` degrees
+    /// and resampled with clamped bilinear filtering. Binary post-op tag `24`.
+    Swirl {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Influence radius in pixels (`>= 0`; `0` is identity).
+        radius: f64,
+        /// Signed strength multiplier within `[-4, 4]`.
+        strength: f64,
+        /// Rotation angle in degrees within `[-360, 360]`.
+        angle_deg: f64,
+    },
+    /// Concentric circular ripple displacement around `center`.
+    ///
+    /// For radius `r` in pixels from `center`, the radial displacement is
+    /// `amplitude * weight(r) * sin(2*pi*frequency*(r/radius) + radians(phase))`
+    /// where `weight` is `1` inside `radius * (1 - falloff)` and ramps
+    /// linearly to `0` at `radius`. Binary post-op tag `25`.
+    CircularRipple {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Wave frequency in cycles across `radius`, within `(0, 1024]`.
+        frequency: f64,
+        /// Peak radial displacement in pixels (`>= 0`).
+        amplitude: f64,
+        /// Phase offset in degrees (finite).
+        phase: f64,
+        /// Outer influence radius in pixels (`>= 0`; `0` is identity).
+        radius: f64,
+        /// Outer falloff fraction within `[0, 1]`.
+        falloff: f64,
+    },
+    /// Sobel edge-detect glow / outline.
+    ///
+    /// A normalized 3x3 Sobel gradient magnitude over straight-color Rec.709
+    /// luma is thresholded to `[0, 1]`, blurred by a separable Gaussian with
+    /// `sigma = radius / 2`, scaled by `intensity`, and composited over the
+    /// source as an opaque `color` overlay. Binary post-op tag `26`.
+    EdgeGlow {
+        /// Overlay glow color `[r, g, b]`.
+        color: [u8; 3],
+        /// Gradient threshold within `[0, 1]`.
+        threshold: f64,
+        /// Additive overlay strength within `[0, 16]`.
+        intensity: f64,
+        /// Gaussian blur radius in pixels within `[0, 64]`.
+        radius: f64,
+    },
+    /// Smooth RGB color replacement.
+    ///
+    /// The straight-color RGB distance
+    /// `d = sqrt(((r-tr)^2 + (g-tg)^2 + (b-tb)^2) / 3)` selects a linear blend
+    /// weight toward `new_color`: `1` for `d <= tolerance`, linearly fading to
+    /// `0` at `d = tolerance + softness`. Binary post-op tag `27`.
+    ReplaceColor {
+        /// Source color `[r, g, b]` to replace.
+        target_color: [u8; 3],
+        /// Replacement color `[r, g, b]`.
+        new_color: [u8; 3],
+        /// Full-replacement distance radius within `[0, 1]`.
+        tolerance: f64,
+        /// Soft-edge width within `[0, 1]`.
+        softness: f64,
+    },
+    /// Deterministic crisp block quantization.
+    ///
+    /// Each `block_size x block_size` block samples the pixel at its integer
+    /// center `(bx + block_size / 2, by + block_size / 2)` (clamped) and
+    /// replicates it. `block_size == 1` is a bit-identical identity. Binary
+    /// post-op tag `28`.
+    Pixelate {
+        /// Block size in pixels within `[1, 1024]`.
+        block_size: u32,
+    },
+    /// Chromatic / spectral gradient mapping.
+    ///
+    /// Straight-color Rec.709 luma `L` maps to hue
+    /// `h = fract(phase + L * spread)`; the pure spectral RGB at `h` is scaled
+    /// by `L` and blended with the source by `mix`. Binary post-op tag `29`.
+    SpectralMap {
+        /// Hue cycle offset within `[0, 1]`.
+        phase: f64,
+        /// Luminance-to-hue spread within `[0, 4]`.
+        spread: f64,
+        /// Blend mix within `[0, 1]` (`0` is identity).
+        mix: f64,
+    },
+    /// Volumetric radial light rays.
+    ///
+    /// Each pixel gathers `samples` premultiplied taps along the line from the
+    /// pixel toward `center`; each tap contributes its bright-pass residual
+    /// above `threshold` weighted by a geometric `decay` per sample, scaled by
+    /// `intensity` and added back to the source. Binary post-op tag `30`.
+    RadialRays {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Additive ray intensity within `[0, 16]`.
+        intensity: f64,
+        /// Per-sample decay multiplier within `[0, 1]`.
+        decay: f64,
+        /// Number of radial taps within `[2, 64]`.
+        samples: u32,
+        /// Bright-pass luminance threshold within `[0, 1]`.
+        threshold: f64,
+    },
 }
 
 /// A perspective-projected textured or solid quad in world space.
@@ -2463,6 +2587,81 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
             .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
             Vec::new()
         }
+        PostOpV2::ZoomBlur {
+            center,
+            strength,
+            samples,
+        } => {
+            crate::post::validate_zoom_blur_params(*center, *strength, *samples)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::Swirl {
+            center,
+            radius,
+            strength,
+            angle_deg,
+        } => {
+            crate::post::validate_swirl_params(*center, *radius, *strength, *angle_deg)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::CircularRipple {
+            center,
+            frequency,
+            amplitude,
+            phase,
+            radius,
+            falloff,
+        } => {
+            crate::post::validate_circular_ripple_params(
+                *center, *frequency, *amplitude, *phase, *radius, *falloff,
+            )
+            .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::EdgeGlow {
+            threshold,
+            intensity,
+            radius,
+            ..
+        } => {
+            crate::post::validate_edge_glow_params(*threshold, *intensity, *radius)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::ReplaceColor {
+            tolerance,
+            softness,
+            ..
+        } => {
+            crate::post::validate_replace_color_params(*tolerance, *softness)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::Pixelate { block_size } => {
+            crate::post::validate_pixelate_params(*block_size)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::SpectralMap { phase, spread, mix } => {
+            crate::post::validate_spectral_map_params(*phase, *spread, *mix)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::RadialRays {
+            center,
+            intensity,
+            decay,
+            samples,
+            threshold,
+        } => {
+            crate::post::validate_radial_rays_params(
+                *center, *intensity, *decay, *samples, *threshold,
+            )
+            .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
     };
     for value in values {
         if !value.is_finite() {
@@ -2713,6 +2912,96 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
             write_f64(out, *threshold);
             write_f64(out, *intensity);
             write_f64(out, *radius);
+        }
+        PostOpV2::ZoomBlur {
+            center,
+            strength,
+            samples,
+        } => {
+            out.push(23);
+            write_f64(out, center[0]);
+            write_f64(out, center[1]);
+            write_f64(out, *strength);
+            write_u32(out, *samples);
+        }
+        PostOpV2::Swirl {
+            center,
+            radius,
+            strength,
+            angle_deg,
+        } => {
+            out.push(24);
+            write_f64(out, center[0]);
+            write_f64(out, center[1]);
+            write_f64(out, *radius);
+            write_f64(out, *strength);
+            write_f64(out, *angle_deg);
+        }
+        PostOpV2::CircularRipple {
+            center,
+            frequency,
+            amplitude,
+            phase,
+            radius,
+            falloff,
+        } => {
+            out.push(25);
+            write_f64(out, center[0]);
+            write_f64(out, center[1]);
+            write_f64(out, *frequency);
+            write_f64(out, *amplitude);
+            write_f64(out, *phase);
+            write_f64(out, *radius);
+            write_f64(out, *falloff);
+        }
+        PostOpV2::EdgeGlow {
+            color,
+            threshold,
+            intensity,
+            radius,
+        } => {
+            out.push(26);
+            out.extend_from_slice(color);
+            write_f64(out, *threshold);
+            write_f64(out, *intensity);
+            write_f64(out, *radius);
+        }
+        PostOpV2::ReplaceColor {
+            target_color,
+            new_color,
+            tolerance,
+            softness,
+        } => {
+            out.push(27);
+            out.extend_from_slice(target_color);
+            out.extend_from_slice(new_color);
+            write_f64(out, *tolerance);
+            write_f64(out, *softness);
+        }
+        PostOpV2::Pixelate { block_size } => {
+            out.push(28);
+            write_u32(out, *block_size);
+        }
+        PostOpV2::SpectralMap { phase, spread, mix } => {
+            out.push(29);
+            write_f64(out, *phase);
+            write_f64(out, *spread);
+            write_f64(out, *mix);
+        }
+        PostOpV2::RadialRays {
+            center,
+            intensity,
+            decay,
+            samples,
+            threshold,
+        } => {
+            out.push(30);
+            write_f64(out, center[0]);
+            write_f64(out, center[1]);
+            write_f64(out, *intensity);
+            write_f64(out, *decay);
+            write_u32(out, *samples);
+            write_f64(out, *threshold);
         }
     }
 }
@@ -2971,6 +3260,95 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
                 threshold,
                 intensity,
                 radius,
+            })
+        }
+        23 => {
+            let cx = read_f(cursor, "zoom_blur center x")?;
+            let cy = read_f(cursor, "zoom_blur center y")?;
+            let strength = read_f(cursor, "zoom_blur strength")?;
+            let samples = cursor.read_u32("zoom_blur samples")?;
+            Ok(PostOpV2::ZoomBlur {
+                center: [cx, cy],
+                strength,
+                samples,
+            })
+        }
+        24 => {
+            let cx = read_f(cursor, "swirl center x")?;
+            let cy = read_f(cursor, "swirl center y")?;
+            let radius = read_f(cursor, "swirl radius")?;
+            let strength = read_f(cursor, "swirl strength")?;
+            let angle_deg = read_f(cursor, "swirl angle_deg")?;
+            Ok(PostOpV2::Swirl {
+                center: [cx, cy],
+                radius,
+                strength,
+                angle_deg,
+            })
+        }
+        25 => {
+            let cx = read_f(cursor, "circular_ripple center x")?;
+            let cy = read_f(cursor, "circular_ripple center y")?;
+            let frequency = read_f(cursor, "circular_ripple frequency")?;
+            let amplitude = read_f(cursor, "circular_ripple amplitude")?;
+            let phase = read_f(cursor, "circular_ripple phase")?;
+            let radius = read_f(cursor, "circular_ripple radius")?;
+            let falloff = read_f(cursor, "circular_ripple falloff")?;
+            Ok(PostOpV2::CircularRipple {
+                center: [cx, cy],
+                frequency,
+                amplitude,
+                phase,
+                radius,
+                falloff,
+            })
+        }
+        26 => {
+            let color = cursor.read_array::<3>("edge_glow color")?;
+            let threshold = read_f(cursor, "edge_glow threshold")?;
+            let intensity = read_f(cursor, "edge_glow intensity")?;
+            let radius = read_f(cursor, "edge_glow radius")?;
+            Ok(PostOpV2::EdgeGlow {
+                color,
+                threshold,
+                intensity,
+                radius,
+            })
+        }
+        27 => {
+            let target_color = cursor.read_array::<3>("replace_color target_color")?;
+            let new_color = cursor.read_array::<3>("replace_color new_color")?;
+            let tolerance = read_f(cursor, "replace_color tolerance")?;
+            let softness = read_f(cursor, "replace_color softness")?;
+            Ok(PostOpV2::ReplaceColor {
+                target_color,
+                new_color,
+                tolerance,
+                softness,
+            })
+        }
+        28 => Ok(PostOpV2::Pixelate {
+            block_size: cursor.read_u32("pixelate block_size")?,
+        }),
+        29 => {
+            let phase = read_f(cursor, "spectral_map phase")?;
+            let spread = read_f(cursor, "spectral_map spread")?;
+            let mix = read_f(cursor, "spectral_map mix")?;
+            Ok(PostOpV2::SpectralMap { phase, spread, mix })
+        }
+        30 => {
+            let cx = read_f(cursor, "radial_rays center x")?;
+            let cy = read_f(cursor, "radial_rays center y")?;
+            let intensity = read_f(cursor, "radial_rays intensity")?;
+            let decay = read_f(cursor, "radial_rays decay")?;
+            let samples = cursor.read_u32("radial_rays samples")?;
+            let threshold = read_f(cursor, "radial_rays threshold")?;
+            Ok(PostOpV2::RadialRays {
+                center: [cx, cy],
+                intensity,
+                decay,
+                samples,
+                threshold,
             })
         }
         other => Err(IrError::InvalidOpV2 {
@@ -5819,6 +6197,67 @@ fn format_post_op(post_op: &PostOpV2) -> String {
             intensity,
             radius,
         } => format!("postop hdr_bloom {threshold:?} {intensity:?} {radius:?}"),
+        PostOpV2::ZoomBlur {
+            center,
+            strength,
+            samples,
+        } => format!(
+            "postop zoom_blur {:?} {:?} {strength:?} {samples}",
+            center[0], center[1]
+        ),
+        PostOpV2::Swirl {
+            center,
+            radius,
+            strength,
+            angle_deg,
+        } => format!(
+            "postop swirl {:?} {:?} {radius:?} {strength:?} {angle_deg:?}",
+            center[0], center[1]
+        ),
+        PostOpV2::CircularRipple {
+            center,
+            frequency,
+            amplitude,
+            phase,
+            radius,
+            falloff,
+        } => format!(
+            "postop circular_ripple {:?} {:?} {frequency:?} {amplitude:?} {phase:?} {radius:?} {falloff:?}",
+            center[0], center[1]
+        ),
+        PostOpV2::EdgeGlow {
+            color,
+            threshold,
+            intensity,
+            radius,
+        } => format!(
+            "postop edge_glow {} {threshold:?} {intensity:?} {radius:?}",
+            format_rgb(*color)
+        ),
+        PostOpV2::ReplaceColor {
+            target_color,
+            new_color,
+            tolerance,
+            softness,
+        } => format!(
+            "postop replace_color {} {} {tolerance:?} {softness:?}",
+            format_rgb(*target_color),
+            format_rgb(*new_color)
+        ),
+        PostOpV2::Pixelate { block_size } => format!("postop pixelate {block_size}"),
+        PostOpV2::SpectralMap { phase, spread, mix } => {
+            format!("postop spectral_map {phase:?} {spread:?} {mix:?}")
+        }
+        PostOpV2::RadialRays {
+            center,
+            intensity,
+            decay,
+            samples,
+            threshold,
+        } => format!(
+            "postop radial_rays {:?} {:?} {intensity:?} {decay:?} {samples} {threshold:?}",
+            center[0], center[1]
+        ),
         PostOpV2::CustomShader { shader_id, params } => {
             let mut out = format!("postop custom_shader {shader_id}");
             for slot in params {
@@ -7067,6 +7506,123 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
                 threshold: parse_f64(tokens[2], line, "hdr_bloom threshold")?,
                 intensity: parse_f64(tokens[3], line, "hdr_bloom intensity")?,
                 radius: parse_f64(tokens[4], line, "hdr_bloom radius")?,
+            })
+        }
+        "zoom_blur" => {
+            expect_token_count(
+                tokens,
+                6,
+                line,
+                "postop zoom_blur <center_x> <center_y> <strength> <samples>",
+            )?;
+            Ok(PostOpV2::ZoomBlur {
+                center: [
+                    parse_f64(tokens[2], line, "zoom_blur center x")?,
+                    parse_f64(tokens[3], line, "zoom_blur center y")?,
+                ],
+                strength: parse_f64(tokens[4], line, "zoom_blur strength")?,
+                samples: parse_u32(tokens[5], line, "zoom_blur samples")?,
+            })
+        }
+        "swirl" => {
+            expect_token_count(
+                tokens,
+                7,
+                line,
+                "postop swirl <center_x> <center_y> <radius> <strength> <angle_deg>",
+            )?;
+            Ok(PostOpV2::Swirl {
+                center: [
+                    parse_f64(tokens[2], line, "swirl center x")?,
+                    parse_f64(tokens[3], line, "swirl center y")?,
+                ],
+                radius: parse_f64(tokens[4], line, "swirl radius")?,
+                strength: parse_f64(tokens[5], line, "swirl strength")?,
+                angle_deg: parse_f64(tokens[6], line, "swirl angle_deg")?,
+            })
+        }
+        "circular_ripple" => {
+            expect_token_count(
+                tokens,
+                9,
+                line,
+                "postop circular_ripple <center_x> <center_y> <frequency> <amplitude> <phase> <radius> <falloff>",
+            )?;
+            Ok(PostOpV2::CircularRipple {
+                center: [
+                    parse_f64(tokens[2], line, "circular_ripple center x")?,
+                    parse_f64(tokens[3], line, "circular_ripple center y")?,
+                ],
+                frequency: parse_f64(tokens[4], line, "circular_ripple frequency")?,
+                amplitude: parse_f64(tokens[5], line, "circular_ripple amplitude")?,
+                phase: parse_f64(tokens[6], line, "circular_ripple phase")?,
+                radius: parse_f64(tokens[7], line, "circular_ripple radius")?,
+                falloff: parse_f64(tokens[8], line, "circular_ripple falloff")?,
+            })
+        }
+        "edge_glow" => {
+            expect_token_count(
+                tokens,
+                6,
+                line,
+                "postop edge_glow <#rrggbb> <threshold> <intensity> <radius>",
+            )?;
+            Ok(PostOpV2::EdgeGlow {
+                color: parse_rgb(tokens[2], line)?,
+                threshold: parse_f64(tokens[3], line, "edge_glow threshold")?,
+                intensity: parse_f64(tokens[4], line, "edge_glow intensity")?,
+                radius: parse_f64(tokens[5], line, "edge_glow radius")?,
+            })
+        }
+        "replace_color" => {
+            expect_token_count(
+                tokens,
+                6,
+                line,
+                "postop replace_color <#rrggbb> <#rrggbb> <tolerance> <softness>",
+            )?;
+            Ok(PostOpV2::ReplaceColor {
+                target_color: parse_rgb(tokens[2], line)?,
+                new_color: parse_rgb(tokens[3], line)?,
+                tolerance: parse_f64(tokens[4], line, "replace_color tolerance")?,
+                softness: parse_f64(tokens[5], line, "replace_color softness")?,
+            })
+        }
+        "pixelate" => {
+            expect_token_count(tokens, 3, line, "postop pixelate <block_size>")?;
+            Ok(PostOpV2::Pixelate {
+                block_size: parse_u32(tokens[2], line, "pixelate block_size")?,
+            })
+        }
+        "spectral_map" => {
+            expect_token_count(
+                tokens,
+                5,
+                line,
+                "postop spectral_map <phase> <spread> <mix>",
+            )?;
+            Ok(PostOpV2::SpectralMap {
+                phase: parse_f64(tokens[2], line, "spectral_map phase")?,
+                spread: parse_f64(tokens[3], line, "spectral_map spread")?,
+                mix: parse_f64(tokens[4], line, "spectral_map mix")?,
+            })
+        }
+        "radial_rays" => {
+            expect_token_count(
+                tokens,
+                8,
+                line,
+                "postop radial_rays <center_x> <center_y> <intensity> <decay> <samples> <threshold>",
+            )?;
+            Ok(PostOpV2::RadialRays {
+                center: [
+                    parse_f64(tokens[2], line, "radial_rays center x")?,
+                    parse_f64(tokens[3], line, "radial_rays center y")?,
+                ],
+                intensity: parse_f64(tokens[4], line, "radial_rays intensity")?,
+                decay: parse_f64(tokens[5], line, "radial_rays decay")?,
+                samples: parse_u32(tokens[6], line, "radial_rays samples")?,
+                threshold: parse_f64(tokens[7], line, "radial_rays threshold")?,
             })
         }
         "exposure" => {

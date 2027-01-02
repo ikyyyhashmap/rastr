@@ -605,6 +605,14 @@ in per-element `effects` (alias `post_effects`). Each effect is a mapping with
 | `film_grain` | `amount?` | Display-space deterministic film grain seeded by `(frame_index, x, y)`; amount in `[0, 1]` (default `0.08`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
 | `chromatic_aberration` | `strength?` (alias `amount?`) | Display-space radial lateral chromatic aberration (red scaled out, blue scaled in, bilinear resample); strength in `[0, 1]` (default `0.012`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
 | `turbulent_displace` | `seed`, `frequency`, `octaves`, `persistence?`, `amplitude_px?`, `speed?` | Deterministic display-space procedural turbulent displacement: two decorrelated integer-hash value-noise FBM fields displace premultiplied RGBA with clamped bilinear filtering. `seed` is a `u64` (negative/non-integer rejected); `frequency` in `(0, 1024]`; `octaves` in `[1, 8]`; `persistence` in `[0, 1]` (default `0.5`); `amplitude_px >= 0` (default `12.0`, `0` = bit-identical identity); `speed` finite cycles/second (default `0.0`), animated from header `frame_index` and rational `fps`. Global `post_effects` only (`--emit-v2`). |
+| `zoom_blur` (alias `zoomblur`) | `center?`, `strength?`, `samples?` | Display-space radial zoom/streaks blur (post-op tag 23). `center` `[x, y]` in `[0, 1]^2` (default `[0.5, 0.5]`); `strength` in `[0, 2]` (default `0.25`, `0` = identity); `samples` in `[2, 64]` (default `16`). Per-element or global `post_effects` (`--emit-v2`). |
+| `swirl` | `center?`, `radius?`, `strength?`, `angle_deg?` | Display-space radial UV swirl (post-op tag 24). `center` default `[0.5, 0.5]`; `radius >= 0` in pixels (default `128`); `strength` in `[-4, 4]` (default `1.0`); `angle_deg` in `[-360, 360]` (default `90`). Zero radius/strength/angle is identity. |
+| `circular_ripple` (alias `circularripple`) | `center?`, `frequency?`, `amplitude?`, `phase?`, `radius?`, `falloff?` | Concentric circular ripple displacement (post-op tag 25). `center` default `[0.5, 0.5]`; `frequency` in `(0, 1024]` (default `4.0`); `amplitude >= 0` pixels (default `8.0`); `phase` degrees finite (default `0.0`); `radius >= 0` pixels (default `256`); `falloff` in `[0, 1]` (default `0.25`). |
+| `edge_glow` (alias `edgeglow`) | `color?`, `threshold?`, `intensity?`, `radius?` | Sobel edge-detect glow/outline (post-op tag 26). `color` default `#ffffff`; `threshold` in `[0, 1]` (default `0.05`); `intensity` in `[0, 16]` (default `1.0`); `radius` in `[0, 64]` Gaussian blur radius (default `4.0`). |
+| `replace_color` (alias `replacecolor`) | `target_color?`, `new_color?`, `tolerance?`, `softness?` | Smooth RGB color replacement (post-op tag 27). `target_color` default `#000000`, `new_color` default `#ffffff`; `tolerance` and `softness` in `[0, 1]` (defaults `0.15`, `0.1`). |
+| `pixelate` | `block_size: u32` required | Crisp deterministic block quantization (post-op tag 28). `block_size` in `[1, 1024]`; `1` is a no-op. |
+| `spectral_map` (alias `spectralmap`) | `phase?`, `spread?`, `mix?` | Chromatic/spectral gradient mapping (post-op tag 29). `phase` in `[0, 1]` (default `0.0`); `spread` in `[0, 4]` (default `1.0`); `mix` in `[0, 1]` (default `1.0`, `0` = identity). |
+| `radial_rays` (alias `radialrays`) | `center?`, `intensity?`, `decay?`, `samples?`, `threshold?` | Volumetric radial light rays (post-op tag 30). `center` default `[0.5, 0.5]`; `intensity` in `[0, 16]` (default `1.0`); `decay` in `[0, 1]` (default `0.9`); `samples` in `[2, 64]` (default `24`); `threshold` in `[0, 1]` (default `0.6`). |
 | `primary_grade` | `lift?`, `gamma?`, `gain?`, `offset?` | Linear-light Lift/Gamma/Gain/Offset color wheels (aliases `primary_color_grade`, `lift_gamma_gain`, `color_wheels`); global `post_effects` only (`--emit-v2`). |
 | `lut3d` | `path`, `strength?`, `interpolation?` | Linear-light `.cube` 3D LUT (`strength` in `[0, 1]`, default 1; `interpolation` = `trilinear` default or `tetrahedral`). Strict `.cube` parsing; global `post_effects` only (`--emit-v2`). |
 | `curves` | `rgb?`, `luma?`, `hue_vs_sat?`, `hue_vs_hue?` | Monotone cubic parametric curves baked into 1024-sample LUTs: `rgb`/`luma` map `[0,1]->[0,1]`; `hue_vs_sat` maps hue fraction to saturation multiplier in `[0,2]` (identity `1.0`); `hue_vs_hue` maps hue fraction to hue offset turns in `[-1,1]` (identity `0.0`). Global `post_effects` only (`--emit-v2`). |
@@ -636,6 +644,43 @@ camera3d:
     focus_distance: 6.0
     lens_distortion: {k1: 0.06, k2: -0.01}  # each in [-1, 1]
     cos4_vignette: 0.5                      # bool (true=1.0/false=0.0) or [0,1]
+```
+
+VFX post-effect example (display-space, per-element or global):
+
+```yaml
+post_effects:
+  - type: zoom_blur
+    center: [0.5, 0.5]
+    strength: 0.35
+    samples: 16
+  - type: swirl
+    center: [0.5, 0.5]
+    radius: 160
+    strength: 0.8
+    angle_deg: 180
+  - type: edge_glow
+    color: "#ff8020"
+    threshold: 0.05
+    intensity: 1.5
+    radius: 2.0
+  - type: replace_color
+    target_color: "#665a00"
+    new_color: "#f4b446"
+    tolerance: 0.7
+    softness: 0.3
+  - type: pixelate
+    block_size: 12
+  - type: spectral_map
+    phase: 0.2
+    spread: 1.5
+    mix: 0.6
+  - type: radial_rays
+    center: [0.5, 0.5]
+    intensity: 1.2
+    decay: 0.85
+    samples: 24
+    threshold: 0.3
 ```
 
 Deterministic procedural displacement example:

@@ -2630,3 +2630,167 @@ fn gpu_v2_turbulent_displace_matches_cpu() -> Result<(), Box<dyn std::error::Err
     }
     Ok(())
 }
+
+#[test]
+fn gpu_v2_wave_d_vfx_post_effects_match_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let rate = Rational { num: 24, den: 1 };
+    let cases: Vec<(&str, PostOpV2)> = vec![
+        (
+            "zoom_blur",
+            PostOpV2::ZoomBlur {
+                center: [0.5, 0.5],
+                strength: 0.35,
+                samples: 16,
+            },
+        ),
+        (
+            "zoom_blur off-center",
+            PostOpV2::ZoomBlur {
+                center: [0.35, 0.62],
+                strength: 0.8,
+                samples: 24,
+            },
+        ),
+        (
+            "swirl",
+            PostOpV2::Swirl {
+                center: [0.5, 0.5],
+                radius: 22.0,
+                strength: 0.8,
+                angle_deg: 180.0,
+            },
+        ),
+        (
+            "circular_ripple",
+            PostOpV2::CircularRipple {
+                center: [0.5, 0.5],
+                frequency: 3.0,
+                amplitude: 4.0,
+                phase: 35.0,
+                radius: 24.0,
+                falloff: 0.4,
+            },
+        ),
+        (
+            "edge_glow",
+            PostOpV2::EdgeGlow {
+                color: [255, 128, 32],
+                threshold: 0.08,
+                intensity: 1.6,
+                radius: 2.5,
+            },
+        ),
+        (
+            "edge_glow hard",
+            PostOpV2::EdgeGlow {
+                color: [32, 200, 255],
+                threshold: 0.2,
+                intensity: 2.4,
+                radius: 0.0,
+            },
+        ),
+        (
+            "replace_color",
+            PostOpV2::ReplaceColor {
+                target_color: [230, 40, 60],
+                new_color: [240, 40, 200],
+                tolerance: 0.15,
+                softness: 0.2,
+            },
+        ),
+        ("pixelate", PostOpV2::Pixelate { block_size: 5 }),
+        (
+            "spectral_map",
+            PostOpV2::SpectralMap {
+                phase: 0.15,
+                spread: 2.0,
+                mix: 0.85,
+            },
+        ),
+        (
+            "radial_rays",
+            PostOpV2::RadialRays {
+                center: [0.5, 0.5],
+                intensity: 1.5,
+                decay: 0.85,
+                samples: 24,
+                threshold: 0.25,
+            },
+        ),
+        (
+            "radial_rays off-center",
+            PostOpV2::RadialRays {
+                center: [0.2, 0.25],
+                intensity: 2.0,
+                decay: 0.6,
+                samples: 32,
+                threshold: 0.1,
+            },
+        ),
+    ];
+    let checker = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..64)
+            .flat_map(|i| {
+                let x = (i % 8) as u8;
+                let y = (i / 8) as u8;
+                if ((x / 2) + (y / 2)) % 2 == 0 {
+                    [230, 40, 60, 255]
+                } else {
+                    [30, 200, 240, 255]
+                }
+            })
+            .collect(),
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![checker],
+        ..ResourcePoolV2::default()
+    };
+    for (label, post) in cases {
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 48,
+                height: 48,
+                frame_index: 0,
+                rate,
+            },
+            ops: vec![
+                OpV2::Clear { rgb: [20, 30, 40] },
+                OpV2::SetCamera(CameraV2 {
+                    pos: [0.0, 0.0, 10.0],
+                    target: [0.0, 0.0, 0.0],
+                    up: [0.0, 1.0, 0.0],
+                    fov_deg: 60.0,
+                    near: 0.1,
+                    far: 100.0,
+                }),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-5.0, 5.0, 0.0],
+                        [5.0, 5.0, 0.0],
+                        [5.0, -5.0, 0.0],
+                        [-5.0, -5.0, 0.0],
+                    ],
+                    texture: Some(0),
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+                OpV2::PostOp(post),
+            ],
+        };
+        assert_gpu_parity(label, &program, &pool)?;
+    }
+    Ok(())
+}

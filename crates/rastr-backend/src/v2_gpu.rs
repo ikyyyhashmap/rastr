@@ -5303,6 +5303,14 @@ impl GpuExecutorV2 {
         *vertex_count = 0;
     }
 
+    fn pack_f32_params(values: &[f32]) -> Vec<u8> {
+        let mut params = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            params.extend_from_slice(&value.to_le_bytes());
+        }
+        params
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gpu_display_post_op(
         &mut self,
@@ -5413,6 +5421,245 @@ impl GpuExecutorV2 {
                     encoder,
                     "turbulent_displace",
                     wgsl::TURBULENT_DISPLACE_SHADER,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::ZoomBlur {
+                center,
+                strength,
+                samples,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = Self::pack_f32_params(&[
+                    center[0] as f32,
+                    center[1] as f32,
+                    *strength as f32,
+                    *samples as f32,
+                ]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::ZOOM_BLUR_SHADER);
+                self.run_fs(
+                    encoder,
+                    "zoom_blur",
+                    &shader,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::Swirl {
+                center,
+                radius,
+                strength,
+                angle_deg,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = Self::pack_f32_params(&[
+                    center[0] as f32,
+                    center[1] as f32,
+                    *radius as f32,
+                    *strength as f32,
+                    *angle_deg as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::SWIRL_SHADER);
+                self.run_fs(
+                    encoder,
+                    "swirl",
+                    &shader,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::CircularRipple {
+                center,
+                frequency,
+                amplitude,
+                phase,
+                radius,
+                falloff,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = Self::pack_f32_params(&[
+                    center[0] as f32,
+                    center[1] as f32,
+                    *frequency as f32,
+                    *amplitude as f32,
+                    *phase as f32,
+                    *radius as f32,
+                    *falloff as f32,
+                    0.0,
+                ]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::CIRCULAR_RIPPLE_SHADER);
+                self.run_fs(
+                    encoder,
+                    "circular_ripple",
+                    &shader,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::EdgeGlow {
+                color,
+                threshold,
+                intensity,
+                radius,
+            } => {
+                let mask = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let blurred_h = self.scratch_tex(w, h, f16, scratch_base + 2);
+                let blurred = self.scratch_tex(w, h, f16, scratch_base + 3);
+                let out = self.scratch_tex(w, h, f16, scratch_base + 4);
+                let mask_params = Self::pack_f32_params(&[*threshold as f32, 0.0, 0.0, 0.0]);
+                let mask_shader =
+                    format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::EDGE_GLOW_MASK_SHADER);
+                self.run_fs(
+                    encoder,
+                    "edge_glow_mask",
+                    &mask_shader,
+                    1,
+                    &mask_params,
+                    &[&a.view],
+                    &mask.view,
+                    f16,
+                    false,
+                )?;
+                self.gpu_gaussian_1d(encoder, &mask.view, &blurred_h.view, *radius as f32, true)?;
+                self.gpu_gaussian_1d(
+                    encoder,
+                    &blurred_h.view,
+                    &blurred.view,
+                    *radius as f32,
+                    false,
+                )?;
+                let combine_params = Self::pack_f32_params(&[
+                    f32::from(color[0]) / 255.0,
+                    f32::from(color[1]) / 255.0,
+                    f32::from(color[2]) / 255.0,
+                    *intensity as f32,
+                ]);
+                self.run_fs(
+                    encoder,
+                    "edge_glow_combine",
+                    wgsl::EDGE_GLOW_COMBINE_SHADER,
+                    2,
+                    &combine_params,
+                    &[&a.view, &blurred.view],
+                    &out.view,
+                    f16,
+                    false,
+                )?;
+                out
+            }
+            PostOpV2::ReplaceColor {
+                target_color,
+                new_color,
+                tolerance,
+                softness,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = Self::pack_f32_params(&[
+                    f32::from(target_color[0]) / 255.0,
+                    f32::from(target_color[1]) / 255.0,
+                    f32::from(target_color[2]) / 255.0,
+                    *tolerance as f32,
+                    f32::from(new_color[0]) / 255.0,
+                    f32::from(new_color[1]) / 255.0,
+                    f32::from(new_color[2]) / 255.0,
+                    *softness as f32,
+                ]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::REPLACE_COLOR_SHADER);
+                self.run_fs(
+                    encoder,
+                    "replace_color",
+                    &shader,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::Pixelate { block_size } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = Self::pack_f32_params(&[*block_size as f32, 0.0, 0.0, 0.0]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::PIXELATE_SHADER);
+                self.run_fs(
+                    encoder,
+                    "pixelate",
+                    &shader,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::SpectralMap { phase, spread, mix } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params =
+                    Self::pack_f32_params(&[*phase as f32, *spread as f32, *mix as f32, 0.0]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::SPECTRAL_MAP_SHADER);
+                self.run_fs(
+                    encoder,
+                    "spectral_map",
+                    &shader,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::RadialRays {
+                center,
+                intensity,
+                decay,
+                samples,
+                threshold,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let params = Self::pack_f32_params(&[
+                    center[0] as f32,
+                    center[1] as f32,
+                    *intensity as f32,
+                    *decay as f32,
+                    *samples as f32,
+                    *threshold as f32,
+                    0.0,
+                    0.0,
+                ]);
+                let shader = format!("{}{}", wgsl::VFX_BILINEAR_FN, wgsl::RADIAL_RAYS_SHADER);
+                self.run_fs(
+                    encoder,
+                    "radial_rays",
+                    &shader,
                     1,
                     &params,
                     &[&a.view],

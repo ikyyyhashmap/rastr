@@ -234,6 +234,93 @@ pub enum EffectSpec {
         /// Evolution speed in noise cycles per second (finite).
         speed: f64,
     },
+    /// Deterministic display-space radial zoom/streaks blur (IR v0.2
+    /// `PostOpV2::ZoomBlur`).
+    ZoomBlur {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Radial blur strength within `[0, 2]`.
+        strength: f64,
+        /// Number of radial taps within `[2, 64]`.
+        samples: u32,
+    },
+    /// Deterministic display-space radial swirl distortion (IR v0.2
+    /// `PostOpV2::Swirl`).
+    Swirl {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Influence radius in pixels (`>= 0`).
+        radius: f64,
+        /// Signed strength multiplier within `[-4, 4]`.
+        strength: f64,
+        /// Rotation angle in degrees within `[-360, 360]`.
+        angle_deg: f64,
+    },
+    /// Concentric circular ripple displacement (IR v0.2
+    /// `PostOpV2::CircularRipple`).
+    CircularRipple {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Wave frequency in cycles across `radius`, within `(0, 1024]`.
+        frequency: f64,
+        /// Peak radial displacement in pixels (`>= 0`).
+        amplitude: f64,
+        /// Phase offset in degrees (finite).
+        phase: f64,
+        /// Outer influence radius in pixels (`>= 0`).
+        radius: f64,
+        /// Outer falloff fraction within `[0, 1]`.
+        falloff: f64,
+    },
+    /// Sobel edge-detect glow / outline (IR v0.2 `PostOpV2::EdgeGlow`).
+    EdgeGlow {
+        /// Overlay glow color `[r, g, b]`.
+        color: [u8; 3],
+        /// Gradient threshold within `[0, 1]`.
+        threshold: f64,
+        /// Overlay strength within `[0, 16]`.
+        intensity: f64,
+        /// Gaussian blur radius in pixels within `[0, 64]`.
+        radius: f64,
+    },
+    /// Smooth RGB color replacement (IR v0.2 `PostOpV2::ReplaceColor`).
+    ReplaceColor {
+        /// Source color `[r, g, b]` to replace.
+        target_color: [u8; 3],
+        /// Replacement color `[r, g, b]`.
+        new_color: [u8; 3],
+        /// Full-replacement distance radius within `[0, 1]`.
+        tolerance: f64,
+        /// Soft-edge width within `[0, 1]`.
+        softness: f64,
+    },
+    /// Crisp deterministic block quantization (IR v0.2 `PostOpV2::Pixelate`).
+    Pixelate {
+        /// Block size in pixels within `[1, 1024]`.
+        block_size: u32,
+    },
+    /// Chromatic / spectral gradient mapping (IR v0.2 `PostOpV2::SpectralMap`).
+    SpectralMap {
+        /// Hue cycle offset within `[0, 1]`.
+        phase: f64,
+        /// Luminance-to-hue spread within `[0, 4]`.
+        spread: f64,
+        /// Blend mix within `[0, 1]`.
+        mix: f64,
+    },
+    /// Volumetric radial light rays (IR v0.2 `PostOpV2::RadialRays`).
+    RadialRays {
+        /// Normalized center `[x, y]` within `[0, 1]^2`.
+        center: [f64; 2],
+        /// Additive ray intensity within `[0, 16]`.
+        intensity: f64,
+        /// Per-sample decay multiplier within `[0, 1]`.
+        decay: f64,
+        /// Number of radial taps within `[2, 64]`.
+        samples: u32,
+        /// Bright-pass luminance threshold within `[0, 1]`.
+        threshold: f64,
+    },
     /// User WGSL shader (`stage: camera` in `post_effects`; `stage: scene_3d`
     /// is declared on a `custom_shader_3d` element shape instead).
     CustomShader {
@@ -622,6 +709,58 @@ impl EffectSpec {
                 speed,
             )
             .map_err(err),
+            Self::ZoomBlur {
+                center,
+                strength,
+                samples,
+            } => rastr_ir::post::validate_zoom_blur_params(center, strength, samples).map_err(err),
+            Self::Swirl {
+                center,
+                radius,
+                strength,
+                angle_deg,
+            } => rastr_ir::post::validate_swirl_params(center, radius, strength, angle_deg)
+                .map_err(err),
+            Self::CircularRipple {
+                center,
+                frequency,
+                amplitude,
+                phase,
+                radius,
+                falloff,
+            } => rastr_ir::post::validate_circular_ripple_params(
+                center, frequency, amplitude, phase, radius, falloff,
+            )
+            .map_err(err),
+            Self::EdgeGlow {
+                threshold,
+                intensity,
+                radius,
+                ..
+            } => {
+                rastr_ir::post::validate_edge_glow_params(threshold, intensity, radius).map_err(err)
+            }
+            Self::ReplaceColor {
+                tolerance,
+                softness,
+                ..
+            } => rastr_ir::post::validate_replace_color_params(tolerance, softness).map_err(err),
+            Self::Pixelate { block_size } => {
+                rastr_ir::post::validate_pixelate_params(block_size).map_err(err)
+            }
+            Self::SpectralMap { phase, spread, mix } => {
+                rastr_ir::post::validate_spectral_map_params(phase, spread, mix).map_err(err)
+            }
+            Self::RadialRays {
+                center,
+                intensity,
+                decay,
+                samples,
+                threshold,
+            } => rastr_ir::post::validate_radial_rays_params(
+                center, intensity, decay, samples, threshold,
+            )
+            .map_err(err),
             Self::CustomShader {
                 stage,
                 ref path,
@@ -677,6 +816,14 @@ impl EffectSpec {
             | Self::FilmGrain { .. }
             | Self::ChromaticAberration { .. }
             | Self::TurbulentDisplace { .. }
+            | Self::ZoomBlur { .. }
+            | Self::Swirl { .. }
+            | Self::CircularRipple { .. }
+            | Self::EdgeGlow { .. }
+            | Self::ReplaceColor { .. }
+            | Self::Pixelate { .. }
+            | Self::SpectralMap { .. }
+            | Self::RadialRays { .. }
             | Self::CustomShader { .. } => true,
         }
     }
@@ -1059,6 +1206,120 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
                 speed,
             })
         }
+        "zoom_blur" | "zoomblur" => {
+            reject_unknown(map, &["center", "strength", "samples"])?;
+            let center = optional_unit_vec2(map, "center", [0.5, 0.5])?;
+            let strength = optional_f64(map, "strength")?.unwrap_or(0.25);
+            let samples = match get(map, "samples") {
+                None | Some(serde_yaml_ng::Value::Null) => 16,
+                Some(_) => required_u32_strict(map, "samples")?,
+            };
+            Ok(EffectSpec::ZoomBlur {
+                center,
+                strength,
+                samples,
+            })
+        }
+        "swirl" => {
+            reject_unknown(map, &["center", "radius", "strength", "angle_deg"])?;
+            let center = optional_unit_vec2(map, "center", [0.5, 0.5])?;
+            let radius = optional_f64(map, "radius")?.unwrap_or(128.0);
+            let strength = optional_f64(map, "strength")?.unwrap_or(1.0);
+            let angle_deg = optional_f64(map, "angle_deg")?.unwrap_or(90.0);
+            Ok(EffectSpec::Swirl {
+                center,
+                radius,
+                strength,
+                angle_deg,
+            })
+        }
+        "circular_ripple" | "circularripple" => {
+            reject_unknown(
+                map,
+                &[
+                    "center",
+                    "frequency",
+                    "amplitude",
+                    "phase",
+                    "radius",
+                    "falloff",
+                ],
+            )?;
+            let center = optional_unit_vec2(map, "center", [0.5, 0.5])?;
+            let frequency = optional_f64(map, "frequency")?.unwrap_or(4.0);
+            let amplitude = optional_f64(map, "amplitude")?.unwrap_or(8.0);
+            let phase = optional_f64(map, "phase")?.unwrap_or(0.0);
+            let radius = optional_f64(map, "radius")?.unwrap_or(256.0);
+            let falloff = optional_f64(map, "falloff")?.unwrap_or(0.25);
+            Ok(EffectSpec::CircularRipple {
+                center,
+                frequency,
+                amplitude,
+                phase,
+                radius,
+                falloff,
+            })
+        }
+        "edge_glow" | "edgeglow" => {
+            reject_unknown(map, &["color", "threshold", "intensity", "radius"])?;
+            let color = optional_color_rgb(map, "color", [255, 255, 255])?;
+            let threshold = optional_f64(map, "threshold")?.unwrap_or(0.05);
+            let intensity = optional_f64(map, "intensity")?.unwrap_or(1.0);
+            let radius = optional_f64(map, "radius")?.unwrap_or(4.0);
+            Ok(EffectSpec::EdgeGlow {
+                color,
+                threshold,
+                intensity,
+                radius,
+            })
+        }
+        "replace_color" | "replacecolor" => {
+            reject_unknown(map, &["target_color", "new_color", "tolerance", "softness"])?;
+            let target_color = optional_color_rgb(map, "target_color", [0, 0, 0])?;
+            let new_color = optional_color_rgb(map, "new_color", [255, 255, 255])?;
+            let tolerance = optional_f64(map, "tolerance")?.unwrap_or(0.15);
+            let softness = optional_f64(map, "softness")?.unwrap_or(0.1);
+            Ok(EffectSpec::ReplaceColor {
+                target_color,
+                new_color,
+                tolerance,
+                softness,
+            })
+        }
+        "pixelate" => {
+            reject_unknown(map, &["block_size"])?;
+            Ok(EffectSpec::Pixelate {
+                block_size: required_u32_strict(map, "block_size")?,
+            })
+        }
+        "spectral_map" | "spectralmap" => {
+            reject_unknown(map, &["phase", "spread", "mix"])?;
+            let phase = optional_f64(map, "phase")?.unwrap_or(0.0);
+            let spread = optional_f64(map, "spread")?.unwrap_or(1.0);
+            let mix = optional_f64(map, "mix")?.unwrap_or(1.0);
+            Ok(EffectSpec::SpectralMap { phase, spread, mix })
+        }
+        "radial_rays" | "radialrays" => {
+            reject_unknown(
+                map,
+                &["center", "intensity", "decay", "samples", "threshold"],
+            )?;
+            let center = optional_unit_vec2(map, "center", [0.5, 0.5])?;
+            let intensity = optional_f64(map, "intensity")?.unwrap_or(1.0);
+            let decay = optional_f64(map, "decay")?.unwrap_or(0.9);
+            let samples = match get(map, "samples") {
+                None | Some(serde_yaml_ng::Value::Null) => 24,
+                Some(_) => required_u32_strict(map, "samples")?,
+            };
+            let threshold = optional_f64(map, "threshold")?.unwrap_or(0.6);
+            Ok(EffectSpec::RadialRays {
+                center,
+                intensity,
+                decay,
+                samples,
+                threshold,
+            })
+        }
         "sharpen" => {
             reject_unknown(map, &["amount"])?;
             Ok(EffectSpec::Sharpen {
@@ -1134,7 +1395,7 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             })
         }
         other => Err(format!(
-            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hsl_qualifier, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, chromatic_aberration, or turbulent_displace"
+            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hsl_qualifier, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, chromatic_aberration, turbulent_displace, zoom_blur, swirl, circular_ripple, edge_glow, replace_color, pixelate, spectral_map, or radial_rays"
         )),
     }
 }
@@ -1233,6 +1494,50 @@ fn optional_f64(map: &serde_yaml_ng::Mapping, key: &str) -> Result<Option<f64>, 
             Ok(Some(value.as_f64().ok_or_else(|| {
                 format!("field `{key}` must be a number")
             })?))
+        }
+    }
+}
+
+fn optional_unit_vec2(
+    map: &serde_yaml_ng::Mapping,
+    key: &str,
+    default: [f64; 2],
+) -> Result<[f64; 2], String> {
+    let Some(value) = get(map, key) else {
+        return Ok(default);
+    };
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("field `{key}` must be a [x, y] list"))?;
+    if items.len() != 2 {
+        return Err(format!(
+            "field `{key}` must be a 2-element [x, y] list, found {} elements",
+            items.len()
+        ));
+    }
+    let x = items[0]
+        .as_f64()
+        .ok_or_else(|| format!("field `{key}[0]` must be a number"))?;
+    let y = items[1]
+        .as_f64()
+        .ok_or_else(|| format!("field `{key}[1]` must be a number"))?;
+    Ok([x, y])
+}
+
+fn optional_color_rgb(
+    map: &serde_yaml_ng::Mapping,
+    key: &str,
+    default: [u8; 3],
+) -> Result<[u8; 3], String> {
+    match get(map, key) {
+        None | Some(serde_yaml_ng::Value::Null) => Ok(default),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("`{key}` must be a `#rrggbb` string"))?;
+            crate::spec::parse_color(&format!("effect.{key}"), text)
+                .map(|rgb| rgb.0)
+                .map_err(|error| error.to_string())
         }
     }
 }
@@ -1406,6 +1711,25 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
         EffectSpec::FilmGrain { amount } => *amount <= 0.0,
         EffectSpec::ChromaticAberration { strength } => *strength <= 0.0,
         EffectSpec::TurbulentDisplace { amplitude_px, .. } => *amplitude_px <= 0.0,
+        EffectSpec::ZoomBlur { strength, .. } => *strength <= 0.0,
+        EffectSpec::Swirl {
+            radius,
+            strength,
+            angle_deg,
+            ..
+        } => *radius <= 0.0 || *strength == 0.0 || *angle_deg == 0.0,
+        EffectSpec::CircularRipple {
+            amplitude, radius, ..
+        } => *amplitude <= 0.0 || *radius <= 0.0,
+        EffectSpec::EdgeGlow { intensity, .. } => *intensity <= 0.0,
+        EffectSpec::ReplaceColor {
+            tolerance,
+            softness,
+            ..
+        } => *tolerance <= 0.0 && *softness <= 0.0,
+        EffectSpec::Pixelate { block_size } => *block_size <= 1,
+        EffectSpec::SpectralMap { mix, .. } => *mix <= 0.0,
+        EffectSpec::RadialRays { intensity, .. } => *intensity <= 0.0,
         EffectSpec::CustomShader { .. } => false,
     })
 }
@@ -1835,6 +2159,98 @@ pub fn apply_rgba_effect(
             id: "<buffer>".to_string(),
             message: "turbulent_displace requires the IR v0.2 display post pipeline; use `--emit-v2` and place it in global `post_effects`".to_string(),
         }),
+        EffectSpec::ZoomBlur {
+            center,
+            strength,
+            samples,
+        } => {
+            rastr_ir::post::apply_zoom_blur(pixels, width, height, *center, *strength, *samples);
+            Ok(())
+        }
+        EffectSpec::Swirl {
+            center,
+            radius,
+            strength,
+            angle_deg,
+        } => {
+            rastr_ir::post::apply_swirl(
+                pixels, width, height, *center, *radius, *strength, *angle_deg,
+            );
+            Ok(())
+        }
+        EffectSpec::CircularRipple {
+            center,
+            frequency,
+            amplitude,
+            phase,
+            radius,
+            falloff,
+        } => {
+            rastr_ir::post::apply_circular_ripple(
+                pixels,
+                width,
+                height,
+                *center,
+                *frequency,
+                *amplitude,
+                *phase,
+                *radius,
+                *falloff,
+            );
+            Ok(())
+        }
+        EffectSpec::EdgeGlow {
+            color,
+            threshold,
+            intensity,
+            radius,
+        } => {
+            rastr_ir::post::apply_edge_glow(
+                pixels, width, height, *color, *threshold, *intensity, *radius,
+            );
+            Ok(())
+        }
+        EffectSpec::ReplaceColor {
+            target_color,
+            new_color,
+            tolerance,
+            softness,
+        } => {
+            rastr_ir::post::apply_replace_color(
+                pixels,
+                width,
+                height,
+                *target_color,
+                *new_color,
+                *tolerance,
+                *softness,
+            );
+            Ok(())
+        }
+        EffectSpec::Pixelate { block_size } => {
+            rastr_ir::post::apply_pixelate(pixels, width, height, *block_size);
+            Ok(())
+        }
+        EffectSpec::SpectralMap {
+            phase,
+            spread,
+            mix,
+        } => {
+            rastr_ir::post::apply_spectral_map(pixels, width, height, *phase, *spread, *mix);
+            Ok(())
+        }
+        EffectSpec::RadialRays {
+            center,
+            intensity,
+            decay,
+            samples,
+            threshold,
+        } => {
+            rastr_ir::post::apply_radial_rays(
+                pixels, width, height, *center, *intensity, *decay, *samples, *threshold,
+            );
+            Ok(())
+        }
         EffectSpec::CustomShader { .. } => Err(CompileError::InvalidEffect {
             id: "<buffer>".to_string(),
             message: "custom_shader requires the IR v0.2 GPU linear-HDR pipeline; use `--emit-v2 --gpu` and place it in global `post_effects`".to_string(),

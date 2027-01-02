@@ -2044,3 +2044,306 @@ fn turbulent_displace_cpu_golden() -> Result<(), Box<dyn std::error::Error>> {
     assert!(execute_frame_v2(&zero_fps, &pool).is_err());
     Ok(())
 }
+
+#[test]
+fn wave_d_vfx_display_post_ops_cpu_golden() -> Result<(), Box<dyn std::error::Error>> {
+    let texture = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..64)
+            .flat_map(|i| {
+                let x = (i % 8) as u8;
+                let y = (i / 8) as u8;
+                if ((x / 2) + (y / 2)) % 2 == 0 {
+                    [230, 40, 60, 255]
+                } else {
+                    [30, 200, 240, 255]
+                }
+            })
+            .collect(),
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 10.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let build = |post: Option<PostOpV2>| ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index: 0,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::Clear { rgb: [20, 30, 40] },
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-5.0, 5.0, 0.0],
+                        [5.0, 5.0, 0.0],
+                        [5.0, -5.0, 0.0],
+                        [-5.0, -5.0, 0.0],
+                    ],
+                    texture: Some(0),
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+            ];
+            if let Some(post) = post {
+                ops.push(OpV2::PostOp(post));
+            }
+            ops
+        },
+    };
+    let base = execute_frame_v2(&build(None), &pool)?;
+
+    let cases: Vec<(&str, PostOpV2, PostOpV2)> = vec![
+        (
+            "zoom_blur",
+            PostOpV2::ZoomBlur {
+                center: [0.5, 0.5],
+                strength: 0.35,
+                samples: 16,
+            },
+            PostOpV2::ZoomBlur {
+                center: [0.5, 0.5],
+                strength: 0.0,
+                samples: 16,
+            },
+        ),
+        (
+            "swirl",
+            PostOpV2::Swirl {
+                center: [0.5, 0.5],
+                radius: 22.0,
+                strength: 0.8,
+                angle_deg: 180.0,
+            },
+            PostOpV2::Swirl {
+                center: [0.5, 0.5],
+                radius: 22.0,
+                strength: 0.0,
+                angle_deg: 180.0,
+            },
+        ),
+        (
+            "circular_ripple",
+            PostOpV2::CircularRipple {
+                center: [0.5, 0.5],
+                frequency: 3.0,
+                amplitude: 4.0,
+                phase: 35.0,
+                radius: 24.0,
+                falloff: 0.4,
+            },
+            PostOpV2::CircularRipple {
+                center: [0.5, 0.5],
+                frequency: 3.0,
+                amplitude: 0.0,
+                phase: 35.0,
+                radius: 24.0,
+                falloff: 0.4,
+            },
+        ),
+        (
+            "edge_glow",
+            PostOpV2::EdgeGlow {
+                color: [255, 128, 32],
+                threshold: 0.08,
+                intensity: 1.6,
+                radius: 2.5,
+            },
+            PostOpV2::EdgeGlow {
+                color: [255, 128, 32],
+                threshold: 0.08,
+                intensity: 0.0,
+                radius: 2.5,
+            },
+        ),
+        (
+            "replace_color",
+            PostOpV2::ReplaceColor {
+                target_color: [230, 40, 60],
+                new_color: [240, 40, 200],
+                tolerance: 0.15,
+                softness: 0.2,
+            },
+            PostOpV2::ReplaceColor {
+                target_color: [0, 0, 0],
+                new_color: [240, 40, 200],
+                tolerance: 0.0,
+                softness: 0.0,
+            },
+        ),
+        (
+            "pixelate",
+            PostOpV2::Pixelate { block_size: 5 },
+            PostOpV2::Pixelate { block_size: 1 },
+        ),
+        (
+            "spectral_map",
+            PostOpV2::SpectralMap {
+                phase: 0.15,
+                spread: 2.0,
+                mix: 0.85,
+            },
+            PostOpV2::SpectralMap {
+                phase: 0.15,
+                spread: 2.0,
+                mix: 0.0,
+            },
+        ),
+        (
+            "radial_rays",
+            PostOpV2::RadialRays {
+                center: [0.5, 0.5],
+                intensity: 1.5,
+                decay: 0.85,
+                samples: 24,
+                threshold: 0.25,
+            },
+            PostOpV2::RadialRays {
+                center: [0.5, 0.5],
+                intensity: 0.0,
+                decay: 0.85,
+                samples: 24,
+                threshold: 0.25,
+            },
+        ),
+    ];
+    for (label, active, identity) in cases {
+        let frame = execute_frame_v2(&build(Some(active.clone())), &pool)?;
+        let frame_again = execute_frame_v2(&build(Some(active)), &pool)?;
+        assert_eq!(frame, frame_again, "{label} must be deterministic");
+        assert_ne!(frame, base, "{label} must alter the frame");
+        let neutral = execute_frame_v2(&build(Some(identity)), &pool)?;
+        assert_eq!(
+            neutral, base,
+            "{label} identity parameters must be bit-identical to no op"
+        );
+    }
+
+    // Invalid parameters fail loudly at program validation.
+    for bad in [
+        PostOpV2::ZoomBlur {
+            center: [0.5, 0.5],
+            strength: -0.1,
+            samples: 8,
+        },
+        PostOpV2::ZoomBlur {
+            center: [0.5, 0.5],
+            strength: 0.5,
+            samples: 1,
+        },
+        PostOpV2::ZoomBlur {
+            center: [0.5, 0.5],
+            strength: 0.5,
+            samples: 65,
+        },
+        PostOpV2::ZoomBlur {
+            center: [1.5, 0.5],
+            strength: 0.5,
+            samples: 8,
+        },
+        PostOpV2::Swirl {
+            center: [0.5, 0.5],
+            radius: -1.0,
+            strength: 1.0,
+            angle_deg: 90.0,
+        },
+        PostOpV2::Swirl {
+            center: [0.5, 0.5],
+            radius: 10.0,
+            strength: 5.0,
+            angle_deg: 90.0,
+        },
+        PostOpV2::CircularRipple {
+            center: [0.5, 0.5],
+            frequency: -1.0,
+            amplitude: 4.0,
+            phase: 0.0,
+            radius: 20.0,
+            falloff: 0.2,
+        },
+        PostOpV2::CircularRipple {
+            center: [0.5, 0.5],
+            frequency: 2.0,
+            amplitude: 4.0,
+            phase: 0.0,
+            radius: 20.0,
+            falloff: 1.5,
+        },
+        PostOpV2::EdgeGlow {
+            color: [255, 255, 255],
+            threshold: 1.5,
+            intensity: 1.0,
+            radius: 2.0,
+        },
+        PostOpV2::EdgeGlow {
+            color: [255, 255, 255],
+            threshold: 0.1,
+            intensity: 1.0,
+            radius: 100.0,
+        },
+        PostOpV2::ReplaceColor {
+            target_color: [0, 0, 0],
+            new_color: [255, 255, 255],
+            tolerance: 1.5,
+            softness: 0.1,
+        },
+        PostOpV2::Pixelate { block_size: 0 },
+        PostOpV2::Pixelate { block_size: 4096 },
+        PostOpV2::SpectralMap {
+            phase: 0.0,
+            spread: 8.0,
+            mix: 1.0,
+        },
+        PostOpV2::SpectralMap {
+            phase: 0.0,
+            spread: 1.0,
+            mix: f64::NAN,
+        },
+        PostOpV2::RadialRays {
+            center: [0.5, 0.5],
+            intensity: 1.0,
+            decay: 1.5,
+            samples: 8,
+            threshold: 0.5,
+        },
+        PostOpV2::RadialRays {
+            center: [0.5, 0.5],
+            intensity: 1.0,
+            decay: 0.5,
+            samples: 0,
+            threshold: 0.5,
+        },
+        PostOpV2::RadialRays {
+            center: [0.5, 0.5],
+            intensity: 1.0,
+            decay: 0.5,
+            samples: 8,
+            threshold: -0.1,
+        },
+    ] {
+        assert!(
+            execute_frame_v2(&build(Some(bad)), &pool).is_err(),
+            "invalid wave D post-op parameters must be rejected"
+        );
+    }
+    Ok(())
+}
