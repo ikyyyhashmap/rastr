@@ -1179,3 +1179,135 @@ fn film_grain_and_chromatic_aberration_display_post_ops() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
+#[test]
+fn custom_shader_and_scene3d_ops_fail_loudly_on_cpu_only_executor()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::shader::{ShaderStageV2, ShaderV2};
+    use rastr_ir::v2::{AmbientLightV2, DrawCustom3DV2, LightingV2};
+
+    let camera_source = r#"
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_velocity: texture_2d<f32>;
+@group(0) @binding(4) var s_input: sampler;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = clamp(vec2<i32>(floor(pos.xy)), vec2<i32>(0), vec2<i32>(uniforms.resolution) - vec2<i32>(1));
+    return textureLoad(t_color, px, 0);
+}
+"#;
+    let scene_source = r#"
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    resolution: vec4<f32>,
+    planes: vec4<f32>,
+    bounds_min: vec4<f32>,
+    bounds_max: vec4<f32>,
+    seed: vec4<u32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    shadow_bounds: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Scene3DUniforms;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var s_shadow: sampler_comparison;
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) seed: f32,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(uniforms.params[0].rgb, length(uv) + view_z * 0.0 + seed * 0.0 + world_pos.x * 0.0);
+}
+"#;
+    let camera_shader = ShaderV2::new(0, ShaderStageV2::Camera, camera_source.to_string())?;
+    let scene_shader = ShaderV2::new(1, ShaderStageV2::Scene3D, scene_source.to_string())?;
+    let pool = ResourcePoolV2 {
+        shaders: vec![camera_shader, scene_shader],
+        ..ResourcePoolV2::default()
+    };
+    let lighting = LightingV2 {
+        directional: None,
+        ambient: AmbientLightV2 {
+            color: [0.1, 0.1, 0.1],
+            intensity: 1.0,
+        },
+        shadow_map_size: 64,
+    };
+    let camera_post = ProgramV2 {
+        header: header(8, 8),
+        ops: vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [0, 0, 0],
+            },
+            OpV2::SetCamera(camera(5.0, 45.0)),
+            OpV2::EndShutterSample,
+            OpV2::PostOp(PostOpV2::CustomShader {
+                shader_id: 0,
+                params: [[0.0; 4]; 4],
+            }),
+        ],
+    };
+    let err = match execute_frame_v2(&camera_post, &pool) {
+        Ok(_) => return Err("CPU executor must reject camera custom_shader".into()),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(err, BackendError::UnsupportedV2Op { op_index: 3, op } if op.contains("custom_shader")),
+        "unexpected error: {err}"
+    );
+    let scene3d = ProgramV2 {
+        header: header(8, 8),
+        ops: vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [0, 0, 0],
+            },
+            OpV2::SetCamera(camera(5.0, 45.0)),
+            OpV2::SetLighting(lighting),
+            OpV2::DrawCustom3D(DrawCustom3DV2 {
+                shader: 1,
+                instances: 4,
+                seed: 7,
+                bounds_min: [-1.0, -1.0, -1.0],
+                bounds_max: [1.0, 1.0, 1.0],
+                size_world: 0.1,
+                speed: 0.1,
+                params: [[0.0; 4]; 4],
+                depth_test: true,
+            }),
+            OpV2::EndShutterSample,
+        ],
+    };
+    let err = match execute_frame_v2(&scene3d, &pool) {
+        Ok(_) => return Err("CPU executor must reject scene_3d draw_custom3d".into()),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(err, BackendError::UnsupportedV2Op { op_index: 3, op } if op.contains("draw_custom3d")),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}

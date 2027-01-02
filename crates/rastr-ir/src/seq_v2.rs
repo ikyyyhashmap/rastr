@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! 0      4   magic = b"RSV2"
-//! 4      2   version = 4
+//! 4      2   version = 5
 //! 6      4   width
 //! 10     4   height
 //! 14     4   fps numerator
@@ -20,10 +20,14 @@
 //! ...    4   curve_lut_count
 //! ...        curves: id u32, size u32, raw_len u64, stored_len u64,
 //!            stored f64 RGBA curve sample bytes (Zstd if smaller)
+//! ...    4   shader_count
+//! ...        shaders: id u32, stage u8, raw_len u64, stored_len u64,
+//!            stored UTF-8 WGSL source bytes (Zstd if smaller)
 //! ...        frames: raw_len u64, stored_len u64, stored canonical `.rbc` v2 bytes
 //! ...        audio_len u64, raw WAV bytes
 //! ```
 
+use crate::shader::{ShaderStageV2, ShaderV2};
 use crate::v2::{
     ColorSpace, CurveLutV2, Lut3DV2, MeshV2, PixelFormat, ProgramV2, ResourcePoolV2, TextureV2,
     decode_rbc_v2, encode_rbc_v2,
@@ -34,7 +38,7 @@ use zstd_rs::{CompressionConfig, Compressor, Decompressor};
 /// Magic prefix of every `.rseq` v2 container.
 pub const RSEQ_V2_MAGIC: [u8; 4] = *b"RSV2";
 /// Current `.rseq` v2 format version.
-pub const RSEQ_V2_VERSION: u16 = 4;
+pub const RSEQ_V2_VERSION: u16 = 5;
 
 /// Decoded `.rseq` v2 container.
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +280,33 @@ pub fn encode_rseq_v2(
         out.extend_from_slice(&stored_len.to_le_bytes());
         out.extend_from_slice(stored);
     }
+    let shader_count =
+        u32::try_from(pool.shaders.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "shader_count",
+        })?;
+    out.extend_from_slice(&shader_count.to_le_bytes());
+    for shader in &pool.shaders {
+        shader.validate()?;
+        out.extend_from_slice(&shader.id.to_le_bytes());
+        out.push(shader.stage.to_u8());
+        let raw = shader.source.as_bytes();
+        let compressed = compress_bytes(raw)?;
+        let stored: &[u8] = if compressed.len() < raw.len() {
+            compressed.as_slice()
+        } else {
+            raw
+        };
+        let raw_len = u64::try_from(raw.len()).map_err(|_| IrError::SequenceSizeOverflow {
+            context: "shader raw_len",
+        })?;
+        let stored_len =
+            u64::try_from(stored.len()).map_err(|_| IrError::SequenceSizeOverflow {
+                context: "shader stored_len",
+            })?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(stored);
+    }
     let mut encoded_frames = Vec::with_capacity(programs.len());
     for program in programs {
         encoded_frames.push(encode_rbc_v2(program)?);
@@ -491,11 +522,41 @@ pub fn decode_rseq_v2(bytes: &[u8]) -> Result<SequenceContainerV2, IrError> {
         let mesh = decode_mesh_bytes(id, &raw)?;
         meshes.push(mesh);
     }
+    let shader_count = cursor.read_u32("shader_count")?;
+    let mut shaders = Vec::with_capacity(shader_count as usize);
+    for slot in 0..shader_count {
+        let id = cursor.read_u32("shader id")?;
+        let stage = ShaderStageV2::from_u8(cursor.read_u8("shader stage")?).ok_or_else(|| {
+            IrError::SequenceFormat {
+                message: format!("shader slot {slot} has unknown stage byte"),
+            }
+        })?;
+        let raw_len = cursor.read_u64("shader raw_len")? as usize;
+        let stored_len = cursor.read_u64("shader stored_len")? as usize;
+        if stored_len == 0 || stored_len > raw_len {
+            return Err(IrError::SequenceFormat {
+                message: format!(
+                    "shader slot {slot}: stored_len {stored_len} outside 1..={raw_len}"
+                ),
+            });
+        }
+        let stored = cursor.read_bytes(stored_len, "shader payload")?;
+        let raw = if stored_len == raw_len {
+            stored.to_vec()
+        } else {
+            decompress_bytes(stored, raw_len, slot)?
+        };
+        let source = String::from_utf8(raw).map_err(|_| IrError::SequenceFormat {
+            message: format!("shader slot {slot} source is not valid UTF-8"),
+        })?;
+        shaders.push(ShaderV2::new(id, stage, source)?);
+    }
     let pool = ResourcePoolV2 {
         textures,
         meshes,
         luts,
         curves,
+        shaders,
         ..ResourcePoolV2::default()
     };
     pool.validate()?;
@@ -899,6 +960,114 @@ mod tests {
                     },
                     opacity: 255,
                     depth_test: true,
+                }),
+            ],
+        };
+        let bytes = encode_rseq_v2(std::slice::from_ref(&program), &pool, None)?;
+        let decoded = decode_rseq_v2(&bytes)?;
+        assert_eq!(decoded.pool, pool);
+        assert_eq!(decoded.frames, vec![program]);
+        Ok(())
+    }
+    #[test]
+    fn rseq_v2_round_trips_shader_pool_and_custom_shader_ops() -> Result<(), IrError> {
+        use crate::shader::{ShaderStageV2, ShaderV2};
+        let camera_source = r#"
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_velocity: texture_2d<f32>;
+@group(0) @binding(4) var s_input: sampler;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = clamp(vec2<i32>(floor(pos.xy)), vec2<i32>(0), vec2<i32>(uniforms.resolution) - vec2<i32>(1));
+    return textureLoad(t_color, px, 0);
+}
+"#;
+        let scene_source = r#"
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    resolution: vec4<f32>,
+    planes: vec4<f32>,
+    bounds_min: vec4<f32>,
+    bounds_max: vec4<f32>,
+    seed: vec4<u32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    shadow_bounds: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Scene3DUniforms;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var s_shadow: sampler_comparison;
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) seed: f32,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(uniforms.params[0].rgb, length(uv) + world_pos.x * 0.0 + view_z * 0.0 + seed * 0.0);
+}
+"#;
+        let camera = ShaderV2::new(0, ShaderStageV2::Camera, camera_source.to_string())?;
+        let scene = ShaderV2::new(1, ShaderStageV2::Scene3D, scene_source.to_string())?;
+        let pool = ResourcePoolV2 {
+            shaders: vec![camera, scene],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: FrameHeader {
+                width: 4,
+                height: 4,
+                frame_index: 0,
+                rate: Rational { num: 30, den: 1 },
+            },
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [0, 0, 0],
+                },
+                OpV2::SetLighting(crate::v2::LightingV2 {
+                    directional: None,
+                    ambient: crate::v2::AmbientLightV2 {
+                        color: [0.5, 0.5, 0.5],
+                        intensity: 1.0,
+                    },
+                    shadow_map_size: 64,
+                }),
+                OpV2::DrawCustom3D(crate::v2::DrawCustom3DV2 {
+                    shader: 1,
+                    instances: 16,
+                    seed: 42,
+                    bounds_min: [-1.0, -1.0, -1.0],
+                    bounds_max: [1.0, 1.0, 1.0],
+                    size_world: 0.2,
+                    speed: 0.3,
+                    params: [[0.5, 0.25, 0.75, 1.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+                    depth_test: true,
+                }),
+                OpV2::EndShutterSample,
+                OpV2::PostOp(crate::v2::PostOpV2::CustomShader {
+                    shader_id: 0,
+                    params: [[1.0; 4]; 4],
                 }),
             ],
         };

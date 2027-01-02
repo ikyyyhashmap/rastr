@@ -15,7 +15,7 @@ mod schema;
 mod validate;
 
 pub use error::CompileError;
-pub(crate) use parse::parse_color;
+pub(crate) use parse::{parse_anim_scalar, parse_color};
 pub use schema::{
     AnimScalar, AnimVec2, CanvasSpec, CompInstance, CompSpec, Ease, ElementSpec, ElementTrackSpec,
     NormalizedComp, NormalizedElement, NormalizedOverrides, NormalizedParamOverrides,

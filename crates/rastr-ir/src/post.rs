@@ -947,7 +947,8 @@ pub fn apply_display_post_op(
         | PostOpV2::ToneMap { .. }
         | PostOpV2::ColorGrade { .. }
         | PostOpV2::Lut3D { .. }
-        | PostOpV2::Curves { .. } => {
+        | PostOpV2::Curves { .. }
+        | PostOpV2::CustomShader { .. } => {
             return Err(format!(
                 "post operation `{}` requires the linear-HDR accumulation buffer",
                 display_post_name(post)
@@ -976,6 +977,7 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::Curves { .. } => "curves",
         PostOpV2::FilmGrain { .. } => "film_grain",
         PostOpV2::ChromaticAberration { .. } => "chromatic_aberration",
+        PostOpV2::CustomShader { .. } => "custom_shader",
     }
 }
 

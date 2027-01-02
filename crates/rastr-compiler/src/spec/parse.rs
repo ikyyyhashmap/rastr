@@ -386,7 +386,7 @@ pub(super) fn parse_anim_vec2(value: &serde_yaml_ng::Value) -> Result<AnimVec2, 
     }
 }
 
-pub(super) fn parse_anim_scalar(value: &serde_yaml_ng::Value) -> Result<AnimScalar, String> {
+pub(crate) fn parse_anim_scalar(value: &serde_yaml_ng::Value) -> Result<AnimScalar, String> {
     if let Some(number) = value.as_f64() {
         return Ok(AnimScalar::Static(number));
     }

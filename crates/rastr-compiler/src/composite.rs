@@ -7,9 +7,11 @@
 //! only when final u8 bytes are produced.
 
 pub use crate::effects::BlendMode;
-use crate::effects::{EffectSpec, box_blur_premultiplied, grade_rgb_f64};
+use crate::effects::{
+    EffectSpec, box_blur_premultiplied, grade_rgb_f64, parse_custom_shader_params,
+};
 use crate::keyframes::Track;
-use crate::spec::{AnimScalar, CompileError, parse_color};
+use crate::spec::{AnimScalar, CompileError, parse_anim_scalar, parse_color};
 use crate::transform::Affine2D;
 use rastr_ir::{Rational, Rgb};
 use serde::Deserialize;
@@ -160,7 +162,7 @@ pub enum ShapeSpec {
         /// How the image is fitted into `dim`.
         fit: FitMode,
     },
-    /// SVG path vector data with optional fill/stroke.
+    /// SVG path vector data with optional fill/stroke and trim-path window.
     SvgPath {
         /// SVG path command string (`M/L/H/V/C/Q/Z`, absolute/relative).
         data: String,
@@ -168,6 +170,34 @@ pub enum ShapeSpec {
         fill: Option<Rgb>,
         /// Optional stroke color/width in element pixels.
         stroke: Option<SvgStroke>,
+        /// Animatable trim-path start fraction in `[0, 1]` (default 0).
+        trim_start: Option<AnimScalar>,
+        /// Animatable trim-path end fraction in `[0, 1]` (default 1).
+        trim_end: Option<AnimScalar>,
+        /// Animatable circular trim-path offset in `[0, 1]` (default 0).
+        trim_offset: Option<AnimScalar>,
+    },
+    /// Depth-tested instanced 3D custom WGSL shader pass (`stage: scene_3d`),
+    /// sharing the 3D camera, `Depth32Float` Z-buffer, lights, and shadow map.
+    CustomShader3d {
+        /// Path to the WGSL shader source (relative to the scene base dir).
+        path: String,
+        /// Number of instanced billboards (`1..=4096`).
+        instances: u32,
+        /// Deterministic hashing seed.
+        seed: u64,
+        /// World-space particle bounds minimum.
+        bounds_min: [f64; 3],
+        /// World-space particle bounds maximum.
+        bounds_max: [f64; 3],
+        /// Billboard half-size in world units.
+        size_world: f64,
+        /// Closed-form drift speed in world units per second.
+        speed: f64,
+        /// Four `vec4<f32>` uniform parameter slots.
+        params: [[f64; 4]; 4],
+        /// When true, depth-test against the shared `Depth32Float` Z-buffer.
+        depth_test: bool,
     },
     /// Declarative 3D `.obj` model rendered through the software 3D pipeline.
     Model3d {
@@ -410,7 +440,14 @@ impl ShapeSpec {
                 }
                 Ok(())
             }
-            Self::SvgPath { data, fill, stroke } => {
+            Self::SvgPath {
+                data,
+                fill,
+                stroke,
+                trim_start,
+                trim_end,
+                trim_offset,
+            } => {
                 if data.trim().is_empty() {
                     return Err(err("svg_path data must not be empty".to_string()));
                 }
@@ -427,8 +464,74 @@ impl ShapeSpec {
                         )));
                     }
                 }
+                for (name, channel) in [
+                    ("trim_start", trim_start),
+                    ("trim_end", trim_end),
+                    ("trim_offset", trim_offset),
+                ] {
+                    if let Some(channel) = channel {
+                        validate_trim_channel(name, channel)
+                            .map_err(|message| err(format!("svg_path {message}")))?;
+                    }
+                }
                 crate::assets::parse_svg_path(data)
                     .map_err(|message| err(format!("invalid SVG path: {message}")))?;
+                Ok(())
+            }
+            Self::CustomShader3d {
+                path,
+                instances,
+                seed: _,
+                bounds_min,
+                bounds_max,
+                size_world,
+                speed,
+                params,
+                depth_test: _,
+            } => {
+                if path.trim().is_empty() || path.contains('\0') {
+                    return Err(err(
+                        "custom_shader_3d path must be a non-empty path without NUL bytes"
+                            .to_string(),
+                    ));
+                }
+                if *instances == 0 || *instances > 4096 {
+                    return Err(err(format!(
+                        "custom_shader_3d instances must be within 1..=4096, found {instances}"
+                    )));
+                }
+                for axis in 0..3 {
+                    if !bounds_min[axis].is_finite() || !bounds_max[axis].is_finite() {
+                        return Err(err(format!(
+                            "custom_shader_3d bounds axis {axis} must be finite"
+                        )));
+                    }
+                    if bounds_min[axis] >= bounds_max[axis] {
+                        return Err(err(format!(
+                            "custom_shader_3d bounds_min[{axis}]={} must be < bounds_max[{axis}]={}",
+                            bounds_min[axis], bounds_max[axis]
+                        )));
+                    }
+                }
+                if !size_world.is_finite() || *size_world <= 0.0 {
+                    return Err(err(format!(
+                        "custom_shader_3d size_world must be finite and > 0, found {size_world}"
+                    )));
+                }
+                if !speed.is_finite() || *speed < 0.0 {
+                    return Err(err(format!(
+                        "custom_shader_3d speed must be finite and >= 0, found {speed}"
+                    )));
+                }
+                for (group, slot) in params.iter().enumerate() {
+                    for (channel, value) in slot.iter().enumerate() {
+                        if !value.is_finite() {
+                            return Err(err(format!(
+                                "custom_shader_3d params[{group}][{channel}] must be finite, found {value}"
+                            )));
+                        }
+                    }
+                }
                 Ok(())
             }
             Self::Model3d { path, material } => {
@@ -460,6 +563,35 @@ impl ShapeSpec {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Samples the `svg_path` trim window at `time` (identity for non-SVG
+    /// shapes or when no trim channels are declared).
+    #[must_use]
+    pub(crate) fn svg_trim_at(&self, time: f64, range: [u64; 2]) -> crate::assets::SvgTrim {
+        match self {
+            Self::SvgPath {
+                trim_start,
+                trim_end,
+                trim_offset,
+                ..
+            } => {
+                let sample = |channel: &Option<AnimScalar>, default: f64| -> f64 {
+                    match channel {
+                        Some(anim) => {
+                            crate::scene3d::sample_scalar(anim, time, range).clamp(0.0, 1.0)
+                        }
+                        None => default,
+                    }
+                };
+                crate::assets::SvgTrim::new(
+                    sample(trim_start, 0.0),
+                    sample(trim_end, 1.0),
+                    sample(trim_offset, 0.0),
+                )
+            }
+            _ => crate::assets::SvgTrim::IDENTITY,
         }
     }
 
@@ -537,8 +669,11 @@ fn parse_shape(value: &serde_yaml_ng::Value) -> Result<ShapeSpec, String> {
             "svg_path" => parse_svg_path_shape(map),
             "video" => parse_video_shape(map),
             "model3d" => parse_model3d_shape(map),
+            "custom_shader_3d" | "custom_shader3d" | "particles3d" => {
+                parse_custom_shader_3d_shape(map)
+            }
             other => Err(format!(
-                "unknown shape type `{other}`; expected rect, ellipse, circle, polygon, text, image, svg_path, video, or model3d"
+                "unknown shape type `{other}`; expected rect, ellipse, circle, polygon, text, image, svg_path, video, model3d, or custom_shader_3d"
             )),
         }
     } else {
@@ -795,8 +930,50 @@ fn parse_image_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> 
     Ok(ShapeSpec::Image { path, fit })
 }
 
+fn validate_trim_channel(name: &str, channel: &AnimScalar) -> Result<(), String> {
+    let check = |value: f64| -> Result<(), String> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(format!(
+                "{name} must be finite and within [0, 1], found {value}"
+            ));
+        }
+        Ok(())
+    };
+    match channel {
+        AnimScalar::Static(value) => check(*value),
+        AnimScalar::Tween { from, to, curve } => {
+            check(*from)?;
+            check(*to)?;
+            curve
+                .validate()
+                .map_err(|message| format!("{name} curve: {message}"))?;
+            Ok(())
+        }
+        AnimScalar::Track(track) => {
+            for key in &track.keyframes {
+                check(key.value)?;
+                key.ease_out
+                    .validate()
+                    .map_err(|message| format!("{name} keyframe curve: {message}"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
-    reject_unknown_keys(map, &["type", "data", "fill", "stroke"])?;
+    reject_unknown_keys(
+        map,
+        &[
+            "type",
+            "data",
+            "fill",
+            "stroke",
+            "trim_start",
+            "trim_end",
+            "trim_offset",
+        ],
+    )?;
     let data = map
         .get(serde_yaml_ng::Value::String("data".to_string()))
         .ok_or_else(|| "svg_path shape requires `data`".to_string())?
@@ -834,7 +1011,147 @@ fn parse_svg_path_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, Strin
             Some(SvgStroke { color, width })
         }
     };
-    Ok(ShapeSpec::SvgPath { data, fill, stroke })
+    let trim_start = match map.get(serde_yaml_ng::Value::String("trim_start".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(parse_anim_scalar(value).map_err(|error| {
+            format!(
+                "svg_path `trim_start` must be a [0, 1] number, tween, or keyframe track: {error}"
+            )
+        })?),
+    };
+    let trim_end = match map.get(serde_yaml_ng::Value::String("trim_end".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(parse_anim_scalar(value).map_err(|error| {
+            format!(
+                "svg_path `trim_end` must be a [0, 1] number, tween, or keyframe track: {error}"
+            )
+        })?),
+    };
+    let trim_offset = match map.get(serde_yaml_ng::Value::String("trim_offset".to_string())) {
+        None | Some(serde_yaml_ng::Value::Null) => None,
+        Some(value) => Some(parse_anim_scalar(value).map_err(|error| {
+            format!(
+                "svg_path `trim_offset` must be a [0, 1] number, tween, or keyframe track: {error}"
+            )
+        })?),
+    };
+    Ok(ShapeSpec::SvgPath {
+        data,
+        fill,
+        stroke,
+        trim_start,
+        trim_end,
+        trim_offset,
+    })
+}
+
+fn parse_vec3_of(
+    map: &serde_yaml_ng::Mapping,
+    key: &str,
+    default: [f64; 3],
+) -> Result<[f64; 3], String> {
+    let Some(value) = map.get(serde_yaml_ng::Value::String(key.to_string())) else {
+        return Ok(default);
+    };
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("custom_shader_3d `{key}` must be a 3-number list"))?;
+    if items.len() != 3 {
+        return Err(format!(
+            "custom_shader_3d `{key}` must have exactly 3 numbers, found {}",
+            items.len()
+        ));
+    }
+    let mut out = [0.0_f64; 3];
+    for (index, item) in items.iter().enumerate() {
+        out[index] = item
+            .as_f64()
+            .ok_or_else(|| format!("custom_shader_3d `{key}[{index}]` must be a number"))?;
+    }
+    Ok(out)
+}
+
+fn parse_custom_shader_3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "type",
+            "stage",
+            "path",
+            "instances",
+            "seed",
+            "bounds_min",
+            "bounds_max",
+            "size_world",
+            "speed",
+            "params",
+            "depth_test",
+        ],
+    )?;
+    let stage = map
+        .get(serde_yaml_ng::Value::String("stage".to_string()))
+        .ok_or_else(|| "custom_shader_3d requires `stage: scene_3d`".to_string())?
+        .as_str()
+        .ok_or_else(|| "custom_shader_3d `stage` must be a string".to_string())?;
+    if stage != "scene_3d" {
+        return Err(format!(
+            "custom_shader_3d requires `stage: scene_3d`, found `{stage}`"
+        ));
+    }
+    let path = map
+        .get(serde_yaml_ng::Value::String("path".to_string()))
+        .ok_or_else(|| "custom_shader_3d requires a `path` field".to_string())?
+        .as_str()
+        .ok_or_else(|| "custom_shader_3d `path` must be a string".to_string())?
+        .to_string();
+    let instances = match map.get(serde_yaml_ng::Value::String("instances".to_string())) {
+        None => 64_u32,
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                "custom_shader_3d `instances` must be a positive integer".to_string()
+            })?;
+            u32::try_from(raw)
+                .map_err(|_| "custom_shader_3d `instances` exceeds u32 capacity".to_string())?
+        }
+    };
+    let seed = match map.get(serde_yaml_ng::Value::String("seed".to_string())) {
+        None => 0_u64,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "custom_shader_3d `seed` must be an unsigned integer".to_string())?,
+    };
+    let bounds_min = parse_vec3_of(map, "bounds_min", [-1.0, -1.0, -1.0])?;
+    let bounds_max = parse_vec3_of(map, "bounds_max", [1.0, 1.0, 1.0])?;
+    let size_world = match map.get(serde_yaml_ng::Value::String("size_world".to_string())) {
+        None => 0.1,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "custom_shader_3d `size_world` must be a number".to_string())?,
+    };
+    let speed = match map.get(serde_yaml_ng::Value::String("speed".to_string())) {
+        None => 0.25,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "custom_shader_3d `speed` must be a number".to_string())?,
+    };
+    let depth_test = match map.get(serde_yaml_ng::Value::String("depth_test".to_string())) {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "custom_shader_3d `depth_test` must be a boolean".to_string())?,
+    };
+    let params = parse_custom_shader_params(map)?;
+    Ok(ShapeSpec::CustomShader3d {
+        path,
+        instances,
+        seed,
+        bounds_min,
+        bounds_max,
+        size_world,
+        speed,
+        params,
+        depth_test,
+    })
 }
 
 fn parse_model3d_shape(map: &serde_yaml_ng::Mapping) -> Result<ShapeSpec, String> {
@@ -1644,6 +1961,7 @@ pub fn shape_local_bounds(shape: &ShapeSpec, dim: [f64; 2]) -> ([f64; 2], [f64; 
         | ShapeSpec::LinearGradient { .. }
         | ShapeSpec::Image { .. }
         | ShapeSpec::SvgPath { .. }
+        | ShapeSpec::CustomShader3d { .. }
         | ShapeSpec::Model3d { .. }
         | ShapeSpec::Video { .. } => ([0.0, 0.0], [w, h]),
         ShapeSpec::Circle => {
@@ -1744,6 +2062,7 @@ pub fn shape_contains(shape: &ShapeSpec, local: [f64; 2], dim: [f64; 2]) -> bool
         | ShapeSpec::LinearGradient { .. }
         | ShapeSpec::Image { .. }
         | ShapeSpec::SvgPath { .. }
+        | ShapeSpec::CustomShader3d { .. }
         | ShapeSpec::Model3d { .. }
         | ShapeSpec::Video { .. } => x >= 0.0 && y >= 0.0 && x <= w && y <= h,
     }

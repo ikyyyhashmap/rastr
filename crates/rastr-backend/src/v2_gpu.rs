@@ -12,10 +12,11 @@ use crate::BackendError;
 use crate::pbr;
 use crate::v2::{CameraFrame, GpuMeshVertex};
 use crate::v2_gpu_wgsl as wgsl;
+use rastr_ir::FrameHeader;
 use rastr_ir::post::srgb_rgb_to_linear;
 use rastr_ir::v2::{
-    BlendMode, CurveLutV2, DrawMesh3DV2, LightingV2, Lut3DV2, MAX_TARGET_DEPTH, MaskMode, OpV2,
-    PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
+    BlendMode, CurveLutV2, DrawCustom3DV2, DrawMesh3DV2, LightingV2, Lut3DV2, MAX_TARGET_DEPTH,
+    MaskMode, OpV2, PostOpV2, ProgramV2, ResourcePoolV2, ShaderV2, TextureV2, ToneMapMode,
 };
 use std::collections::HashMap;
 
@@ -158,6 +159,11 @@ pub struct GpuExecutorV2 {
     mesh_bgl: wgpu::BindGroupLayout,
     mesh_pipelines: HashMap<u8, wgpu::RenderPipeline>,
     shadow_pipeline: wgpu::RenderPipeline,
+    camera_custom_bgl: wgpu::BindGroupLayout,
+    camera_custom_pipelines: HashMap<[u8; 32], wgpu::RenderPipeline>,
+    scene3d_custom_pipelines: HashMap<([u8; 32], bool), wgpu::RenderPipeline>,
+    particle_vertex_shader: wgpu::ShaderModule,
+    fullscreen_vertex_shader: wgpu::ShaderModule,
     scratch: HashMap<String, ScratchTex>,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: u64,
@@ -275,6 +281,38 @@ impl GpuExecutorV2 {
         });
         let mesh_pipelines = create_mesh_pipelines(&device, &mesh_bgl);
         let shadow_pipeline = create_shadow_pipeline(&device);
+        let camera_custom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rastr-v2-gpu-camera-custom-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_binding(1),
+                texture_binding(2),
+                texture_binding(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let particle_vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rastr-v2-gpu-particle-vertex"),
+            source: wgpu::ShaderSource::Wgsl(wgsl::PARTICLE_VERTEX_SHADER.into()),
+        });
+        let fullscreen_vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rastr-v2-gpu-fullscreen-vertex"),
+            source: wgpu::ShaderSource::Wgsl(wgsl::FS_HEADER.into()),
+        });
         Ok(Self {
             device,
             queue,
@@ -294,6 +332,11 @@ impl GpuExecutorV2 {
             mesh_bgl,
             mesh_pipelines,
             shadow_pipeline,
+            camera_custom_bgl,
+            camera_custom_pipelines: HashMap::new(),
+            scene3d_custom_pipelines: HashMap::new(),
+            particle_vertex_shader,
+            fullscreen_vertex_shader,
             scratch: HashMap::new(),
             vertex_buffer,
             vertex_capacity: 1024 * 1024,
@@ -845,6 +888,111 @@ impl GpuExecutorV2 {
                         &mut batch_vertex_count,
                     )?;
                     let _ = start;
+                }
+                OpV2::DrawCustom3D(draw) => {
+                    self.flush_batch(
+                        &mut encoder,
+                        &color.view,
+                        &depth_z.view,
+                        &depth_tex.view,
+                        &velocity.view,
+                        &linear_hdr.view,
+                        &mut batch_jobs,
+                        &mut batch_vertices,
+                        &mut batch_vertex_count,
+                    );
+                    let Some(active_camera) = camera.as_ref() else {
+                        return Err(BackendError::MissingCamera { op_index });
+                    };
+                    let Some(active_lighting) = lighting.as_ref() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "draw_custom3d requires a preceding set_lighting instruction"
+                                .to_string(),
+                        });
+                    };
+                    if accum.is_none() {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "draw_custom3d requires an active begin_shutter accumulation (scene-linear HDR pass)".to_string(),
+                        });
+                    }
+                    let shader = pool
+                        .shader(draw.shader)
+                        .ok_or_else(|| BackendError::V2State {
+                            op_index,
+                            message: format!(
+                                "draw_custom3d references missing shader pool slot {}",
+                                draw.shader
+                            ),
+                        })?;
+                    let uniforms = build_scene3d_custom_uniforms(
+                        header,
+                        active_camera,
+                        active_lighting,
+                        shadow_volume.as_ref(),
+                        draw,
+                        w,
+                        h,
+                    );
+                    let (offset, size) = self.alloc_uniform(&uniforms);
+                    let buffer = self.arena.buffer.clone();
+                    let size_nz = match std::num::NonZeroU64::new(size.max(4)) {
+                        Some(value) => value,
+                        None => std::num::NonZeroU64::MIN,
+                    };
+                    let shadow_binding = shadow_view.as_ref().unwrap_or(&self.white_depth_view);
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("rastr-v2-gpu-scene3d-custom-bind-group"),
+                        layout: &self.mesh_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &buffer,
+                                    offset,
+                                    size: Some(size_nz),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(shadow_binding),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                            },
+                        ],
+                    });
+                    let pipeline = self.scene3d_custom_pipeline(shader, draw.depth_test)?;
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("rastr-v2-gpu-scene3d-custom-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &linear_hdr.view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: &depth_tex.view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        pass.set_pipeline(&pipeline);
+                        pass.set_bind_group(0, &bind_group, &[]);
+                        pass.draw(0..6, 0..draw.instances);
+                    }
                 }
                 OpV2::BeginShutter {
                     samples,
@@ -1434,6 +1582,69 @@ impl GpuExecutorV2 {
                                 return Err(BackendError::V2State {
                                     op_index,
                                     message: "curves lost accumulation state".to_string(),
+                                });
+                            };
+                            state.hdr_front = next_slot;
+                        }
+                        PostOpV2::CustomShader { shader_id, params } => {
+                            let Some(state) = accum.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message:
+                                        "custom_shader requires an active shutter accumulation"
+                                            .to_string(),
+                                });
+                            };
+                            if state.count == 0 {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "custom_shader requires at least one shutter sample"
+                                        .to_string(),
+                                });
+                            }
+                            let Some(active_camera) = camera.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "custom_shader requires a preceding set_camera"
+                                        .to_string(),
+                                });
+                            };
+                            let shader =
+                                pool.shader(*shader_id).ok_or_else(|| BackendError::V2State {
+                                    op_index,
+                                    message: format!(
+                                        "custom_shader references missing shader pool slot {shader_id}"
+                                    ),
+                                })?;
+                            let hdr_slot = state.hdr_front;
+                            let depth_slot = state.depth_front;
+                            let vel_slot = state.velocity_front;
+                            let hdr =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, hdr_slot);
+                            let depth = self.scratch_tex(
+                                w,
+                                h,
+                                wgpu::TextureFormat::Rgba16Float,
+                                depth_slot,
+                            );
+                            let velocity =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, vel_slot);
+                            let next_slot = if hdr_slot == 5 { 6 } else { 5 };
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                            let uniforms =
+                                build_camera_custom_uniforms(header, active_camera, params);
+                            self.run_camera_custom_fs(
+                                &mut encoder,
+                                shader,
+                                &uniforms,
+                                [&hdr.view, &depth.view, &velocity.view],
+                                &out.view,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "custom_shader lost accumulation state".to_string(),
                                 });
                             };
                             state.hdr_front = next_slot;
@@ -2523,6 +2734,197 @@ impl GpuExecutorV2 {
         Ok(())
     }
 
+    fn camera_custom_pipeline(
+        &mut self,
+        shader: &ShaderV2,
+    ) -> Result<wgpu::RenderPipeline, BackendError> {
+        if let Some(pipeline) = self.camera_custom_pipelines.get(&shader.sha256) {
+            return Ok(pipeline.clone());
+        }
+        let device = self.device.clone();
+        let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rastr-v2-gpu-camera-custom-fragment"),
+            source: wgpu::ShaderSource::Wgsl(shader.source.clone().into()),
+        });
+        let layout = self.camera_custom_bgl.clone();
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rastr-v2-gpu-camera-custom-layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rastr-v2-gpu-camera-custom-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.fullscreen_vertex_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        self.camera_custom_pipelines
+            .insert(shader.sha256, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    fn scene3d_custom_pipeline(
+        &mut self,
+        shader: &ShaderV2,
+        depth_test: bool,
+    ) -> Result<wgpu::RenderPipeline, BackendError> {
+        let key = (shader.sha256, depth_test);
+        if let Some(pipeline) = self.scene3d_custom_pipelines.get(&key) {
+            return Ok(pipeline.clone());
+        }
+        let device = self.device.clone();
+        let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rastr-v2-gpu-scene3d-custom-fragment"),
+            source: wgpu::ShaderSource::Wgsl(shader.source.clone().into()),
+        });
+        let layout = self.mesh_bgl.clone();
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rastr-v2-gpu-scene3d-custom-layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let depth_compare = if depth_test {
+            wgpu::CompareFunction::LessEqual
+        } else {
+            wgpu::CompareFunction::Always
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rastr-v2-gpu-scene3d-custom-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.particle_vertex_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        self.scene3d_custom_pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_camera_custom_fs(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        shader: &ShaderV2,
+        uniforms: &[u8],
+        textures: [&wgpu::TextureView; 3],
+        target: &wgpu::TextureView,
+    ) -> Result<(), BackendError> {
+        let (offset, size) = self.alloc_uniform(uniforms);
+        let layout = self.camera_custom_bgl.clone();
+        let buffer = self.arena.buffer.clone();
+        let size_nz = match std::num::NonZeroU64::new(size.max(4)) {
+            Some(value) => value,
+            None => std::num::NonZeroU64::MIN,
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rastr-v2-gpu-camera-custom-bind-group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset,
+                        size: Some(size_nz),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(textures[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(textures[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(textures[2]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let pipeline = self.camera_custom_pipeline(shader)?;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rastr-v2-gpu-camera-custom-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+
     fn fs_layout(&mut self, tex_count: usize) -> wgpu::BindGroupLayout {
         if let Some(layout) = self.fs_bgls.get(&tex_count) {
             return layout.clone();
@@ -3364,7 +3766,8 @@ impl GpuExecutorV2 {
             | PostOpV2::ToneMap { .. }
             | PostOpV2::ColorGrade { .. }
             | PostOpV2::Lut3D { .. }
-            | PostOpV2::Curves { .. } => {
+            | PostOpV2::Curves { .. }
+            | PostOpV2::CustomShader { .. } => {
                 return Err(BackendError::Gpu(
                     "HDR post op reached display stage".to_string(),
                 ));
@@ -3637,6 +4040,199 @@ impl GpuExecutorV2 {
         )?;
         Ok(out_slot)
     }
+}
+
+fn write_uniform_f32(buf: &mut [u8], offset: usize, value: f32) {
+    if let Some(slot) = buf.get_mut(offset..offset + 4) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn write_uniform_u32(buf: &mut [u8], offset: usize, value: u32) {
+    if let Some(slot) = buf.get_mut(offset..offset + 4) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn view_proj_columns(camera: &CameraFrame) -> [f32; 16] {
+    let r = camera.right;
+    let u = camera.true_up;
+    let f = camera.forward;
+    let p = camera.pos;
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let a = camera.focal / camera.aspect;
+    let b = camera.focal;
+    let c = camera.far / (camera.far - camera.near);
+    let d = -(camera.far * camera.near) / (camera.far - camera.near);
+    let row0 = [a * r[0], a * r[1], a * r[2], -a * dot(r, p)];
+    let row1 = [b * u[0], b * u[1], b * u[2], -b * dot(u, p)];
+    let row2 = [c * f[0], c * f[1], c * f[2], d - c * dot(f, p)];
+    let row3 = [f[0], f[1], f[2], -dot(f, p)];
+    [
+        row0[0] as f32,
+        row1[0] as f32,
+        row2[0] as f32,
+        row3[0] as f32,
+        row0[1] as f32,
+        row1[1] as f32,
+        row2[1] as f32,
+        row3[1] as f32,
+        row0[2] as f32,
+        row1[2] as f32,
+        row2[2] as f32,
+        row3[2] as f32,
+        row0[3] as f32,
+        row1[3] as f32,
+        row2[3] as f32,
+        row3[3] as f32,
+    ]
+}
+
+fn build_camera_custom_uniforms(
+    header: &FrameHeader,
+    camera: &CameraFrame,
+    params: &[[f64; 4]; 4],
+) -> Vec<u8> {
+    let mut buf = vec![0_u8; 112];
+    write_uniform_f32(&mut buf, 0, header.width as f32);
+    write_uniform_f32(&mut buf, 4, header.height as f32);
+    write_uniform_u32(&mut buf, 8, (header.frame_index & 0xFFFF_FFFF) as u32);
+    let fps = f64::from(header.rate.num) / f64::from(header.rate.den.max(1));
+    write_uniform_f32(&mut buf, 12, fps as f32);
+    write_uniform_f32(&mut buf, 16, camera.pos[0] as f32);
+    write_uniform_f32(&mut buf, 20, camera.pos[1] as f32);
+    write_uniform_f32(&mut buf, 24, camera.pos[2] as f32);
+    write_uniform_f32(&mut buf, 28, camera.fov_deg as f32);
+    write_uniform_f32(&mut buf, 32, camera.near as f32);
+    write_uniform_f32(&mut buf, 36, camera.far as f32);
+    for (group, slot) in params.iter().enumerate() {
+        for (channel, value) in slot.iter().enumerate() {
+            write_uniform_f32(&mut buf, 48 + group * 16 + channel * 4, *value as f32);
+        }
+    }
+    buf
+}
+
+fn build_scene3d_custom_uniforms(
+    header: &FrameHeader,
+    camera: &CameraFrame,
+    lighting: &LightingV2,
+    shadow: Option<&pbr::ShadowVolume>,
+    draw: &DrawCustom3DV2,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut buf = vec![0_u8; 368];
+    let view_proj = view_proj_columns(camera);
+    for (index, value) in view_proj.iter().enumerate() {
+        write_uniform_f32(&mut buf, index * 4, *value);
+    }
+    write_uniform_f32(&mut buf, 64, camera.pos[0] as f32);
+    write_uniform_f32(&mut buf, 68, camera.pos[1] as f32);
+    write_uniform_f32(&mut buf, 72, camera.pos[2] as f32);
+    write_uniform_f32(&mut buf, 76, 1.0);
+    write_uniform_f32(&mut buf, 80, width as f32);
+    write_uniform_f32(&mut buf, 84, height as f32);
+    write_uniform_f32(&mut buf, 88, (header.frame_index & 0xFFFF_FFFF) as f32);
+    let fps = f64::from(header.rate.num) / f64::from(header.rate.den.max(1));
+    write_uniform_f32(&mut buf, 92, fps as f32);
+    write_uniform_f32(&mut buf, 96, camera.near as f32);
+    write_uniform_f32(&mut buf, 100, camera.far as f32);
+    write_uniform_f32(&mut buf, 104, draw.size_world as f32);
+    write_uniform_f32(&mut buf, 108, camera.far as f32);
+    for (axis, value) in draw.bounds_min.iter().enumerate() {
+        write_uniform_f32(&mut buf, 112 + axis * 4, *value as f32);
+    }
+    write_uniform_f32(&mut buf, 124, draw.instances as f32);
+    for (axis, value) in draw.bounds_max.iter().enumerate() {
+        write_uniform_f32(&mut buf, 128 + axis * 4, *value as f32);
+    }
+    write_uniform_f32(&mut buf, 140, draw.speed as f32);
+    write_uniform_u32(&mut buf, 144, (draw.seed & 0xFFFF_FFFF) as u32);
+    write_uniform_u32(&mut buf, 148, (draw.seed >> 32) as u32);
+    let ambient = pbr::environment_radiance(&lighting.ambient);
+    write_uniform_f32(&mut buf, 160, ambient[0] as f32);
+    write_uniform_f32(&mut buf, 164, ambient[1] as f32);
+    write_uniform_f32(&mut buf, 168, ambient[2] as f32);
+    write_uniform_f32(&mut buf, 172, if shadow.is_some() { 1.0 } else { 0.0 });
+    let (dir_dir, dir_color) = match &lighting.directional {
+        Some(dir) => (
+            [
+                dir.dir[0] as f32,
+                dir.dir[1] as f32,
+                dir.dir[2] as f32,
+                dir.intensity as f32,
+            ],
+            [
+                dir.color[0] as f32,
+                dir.color[1] as f32,
+                dir.color[2] as f32,
+                if dir.cast_shadow { 1.0 } else { 0.0 },
+            ],
+        ),
+        None => ([0.0; 4], [0.0; 4]),
+    };
+    for (index, value) in dir_dir.iter().enumerate() {
+        write_uniform_f32(&mut buf, 176 + index * 4, *value);
+    }
+    for (index, value) in dir_color.iter().enumerate() {
+        write_uniform_f32(&mut buf, 192 + index * 4, *value);
+    }
+    let (basis_right, basis_up, basis_fwd, bounds) = match shadow {
+        Some(frame) => (
+            [
+                frame.basis.right[0] as f32,
+                frame.basis.right[1] as f32,
+                frame.basis.right[2] as f32,
+                frame.min_x as f32,
+            ],
+            [
+                frame.basis.up[0] as f32,
+                frame.basis.up[1] as f32,
+                frame.basis.up[2] as f32,
+                frame.max_x as f32,
+            ],
+            [
+                frame.basis.forward[0] as f32,
+                frame.basis.forward[1] as f32,
+                frame.basis.forward[2] as f32,
+                frame.min_y as f32,
+            ],
+            [
+                frame.max_y as f32,
+                frame.min_z as f32,
+                frame.max_z as f32,
+                frame.size as f32,
+            ],
+        ),
+        None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
+    };
+    for (index, value) in basis_right.iter().enumerate() {
+        write_uniform_f32(&mut buf, 208 + index * 4, *value);
+    }
+    for (index, value) in basis_up.iter().enumerate() {
+        write_uniform_f32(&mut buf, 224 + index * 4, *value);
+    }
+    for (index, value) in basis_fwd.iter().enumerate() {
+        write_uniform_f32(&mut buf, 240 + index * 4, *value);
+    }
+    for (index, value) in bounds.iter().enumerate() {
+        write_uniform_f32(&mut buf, 256 + index * 4, *value);
+    }
+    for (axis, value) in camera.right.iter().enumerate() {
+        write_uniform_f32(&mut buf, 272 + axis * 4, *value as f32);
+    }
+    write_uniform_f32(&mut buf, 284, camera.aspect as f32);
+    for (axis, value) in camera.true_up.iter().enumerate() {
+        write_uniform_f32(&mut buf, 288 + axis * 4, *value as f32);
+    }
+    write_uniform_f32(&mut buf, 300, camera.focal as f32);
+    for (group, slot) in draw.params.iter().enumerate() {
+        for (channel, value) in slot.iter().enumerate() {
+            write_uniform_f32(&mut buf, 304 + group * 16 + channel * 4, *value as f32);
+        }
+    }
+    buf
 }
 
 fn texture_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {

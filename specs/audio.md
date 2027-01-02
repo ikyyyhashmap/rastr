@@ -81,3 +81,25 @@ Per-clip `fx:` chains and the scene master `fx:` chain (aliases `audio_fx`,
 - `Echo { delay_frames, feedback, mix }`: delay converted to samples with the
   exact rational clock; impulse peaks appear at exact multiples of the delay
   with amplitude `mix * feedback^(k-1)`.
+
+## Deterministic DSP processors (`rastr-audio::dsp`)
+
+Pure safe-Rust, stateless-across-calls processors operating on interleaved `f32` PCM with
+per-call fresh `f64` filter state and fixed-order channel/frame loops:
+
+- `BiquadEq { kind: LowShelf | HighShelf | Peaking, freq_hz, gain_db, q }` via
+  `apply_biquad_eq`: RBJ Audio EQ Cookbook biquad coefficients (deterministic
+  `sin`/`cos`/`exp`), validated against Nyquist and `gain_db` in `[-24, 24]`.
+- `Compressor { threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db }` via
+  `apply_compressor`: peak detector with deterministic attack/release envelope and soft knee.
+- `BrickwallLimiter { threshold_db, release_ms }` via `apply_brickwall_limiter`:
+  zero-lookahead instant attack, deterministic release, exact peak ceiling
+  `|sample| <= 10^(threshold_db/20)`.
+- `SchroederReverb { room_size, damping, wet_mix }` via `apply_schroeder_reverb`:
+  4 parallel feedback comb filters + 2 series allpass filters per channel, delay lengths
+  derived deterministically from sample rate and `room_size`, low-pass damping in the comb
+  feedback path, dry/wet mix; impulse tails decay smoothly and never contain NaN/Inf.
+
+All processors reject invalid parameters and malformed buffers with `AudioError::InvalidFx` /
+`AudioError::BufferLength` / `AudioError::InvalidFormat`. Identical input buffers produce
+byte-identical output and SHA-256 digests across runs.

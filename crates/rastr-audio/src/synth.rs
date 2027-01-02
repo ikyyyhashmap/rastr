@@ -84,7 +84,7 @@ pub(crate) fn sin_cos_rad(x: f64) -> (f64, f64) {
         let (s, c) = sin_cos_rad(PI - reduced);
         (s, -c)
     } else if reduced < -PI / 2.0 {
-        let (s, c) = sin_cos_rad(-PI - reduced);
+        let (s, c) = sin_cos_rad(reduced + PI);
         (-s, -c)
     } else {
         (taylor_sin(reduced), taylor_cos(reduced))
@@ -536,6 +536,9 @@ mod tests {
         assert!((sin_cycles(0.75) + 1.0).abs() < 1e-12);
         // Large cycle counts reduce via fractional part.
         assert!((sin_cycles(1_000_000.25) - 1.0).abs() < 1e-9);
+        // Negative reduced angles (fractions in (0.5, 1.0)) must keep sign.
+        assert!((sin_cycles(2.625) + std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+        assert!((sin_cycles(2.875) + std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
     }
 
     #[test]

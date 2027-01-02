@@ -106,6 +106,144 @@ pub struct SvgSubpath {
     pub closed: bool,
 }
 
+/// After Effects-style trim-path window over an SVG path's normalized arc
+/// length. `start`/`end`/`offset` are all in `[0, 1]`; the visible arc interval
+/// is `[start + offset, end + offset]` wrapped modulo 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgTrim {
+    /// Trim window start fraction in `[0, 1]`.
+    pub start: f64,
+    /// Trim window end fraction in `[0, 1]`.
+    pub end: f64,
+    /// Circular arc-length offset in `[0, 1]`.
+    pub offset: f64,
+}
+
+impl SvgTrim {
+    /// Identity trim (full path, byte-identical to untrimmed rendering).
+    pub const IDENTITY: Self = Self {
+        start: 0.0,
+        end: 1.0,
+        offset: 0.0,
+    };
+
+    /// Creates a trim window.
+    #[must_use]
+    pub fn new(start: f64, end: f64, offset: f64) -> Self {
+        Self { start, end, offset }
+    }
+
+    /// Returns true when this trim window covers the full path with no shift.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.start <= 0.0 && self.end >= 1.0 && self.offset.abs() <= 1.0e-12
+    }
+}
+
+impl Default for SvgTrim {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+fn trim_polyline(subpaths: &[SvgSubpath], trim: SvgTrim) -> Vec<SvgSubpath> {
+    if trim.is_identity() {
+        return subpaths.to_vec();
+    }
+    let span = (trim.end - trim.start).clamp(0.0, 1.0);
+    if span <= 1.0e-12 {
+        return Vec::new();
+    }
+    if span >= 1.0 - 1.0e-12 {
+        return subpaths.to_vec();
+    }
+    let base = (trim.start + trim.offset).rem_euclid(1.0);
+    let top = base + span;
+    let windows: Vec<[f64; 2]> = if top <= 1.0 {
+        vec![[base, top]]
+    } else {
+        vec![[base, 1.0], [0.0, top - 1.0]]
+    };
+    let mut total = 0.0_f64;
+    for sub in subpaths {
+        let count = sub.points.len();
+        if count < 2 {
+            continue;
+        }
+        let segments = if sub.closed { count } else { count - 1 };
+        for i in 0..segments {
+            let a = sub.points[i];
+            let b = sub.points[(i + 1) % count];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            total += sqrt_f64((dx * dx + dy * dy).max(0.0));
+        }
+    }
+    if !total.is_finite() || total <= 1.0e-12 {
+        return Vec::new();
+    }
+    let mut out: Vec<SvgSubpath> = Vec::new();
+    for window in windows {
+        let w0 = window[0];
+        let w1 = window[1];
+        if w1 <= w0 + 1.0e-15 {
+            continue;
+        }
+        let mut cursor = 0.0_f64;
+        for sub in subpaths {
+            let count = sub.points.len();
+            if count < 2 {
+                continue;
+            }
+            let segments = if sub.closed { count } else { count - 1 };
+            let mut current: Vec<[f64; 2]> = Vec::new();
+            for i in 0..segments {
+                let a = sub.points[i];
+                let b = sub.points[(i + 1) % count];
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len = sqrt_f64((dx * dx + dy * dy).max(0.0));
+                let seg_start = cursor / total;
+                let seg_end = (cursor + len) / total;
+                cursor += len;
+                if len <= 1.0e-15 {
+                    continue;
+                }
+                let lo = seg_start.max(w0);
+                let hi = seg_end.min(w1);
+                if hi <= lo + 1.0e-15 {
+                    continue;
+                }
+                let t0 = ((lo - seg_start) / (seg_end - seg_start)).clamp(0.0, 1.0);
+                let t1 = ((hi - seg_start) / (seg_end - seg_start)).clamp(0.0, 1.0);
+                let p0 = [a[0] + dx * t0, a[1] + dy * t0];
+                let p1 = [a[0] + dx * t1, a[1] + dy * t1];
+                if let Some(last) = current.last() {
+                    if (last[0] - p0[0]).abs() > 1.0e-12 || (last[1] - p0[1]).abs() > 1.0e-12 {
+                        current.push(p0);
+                    }
+                } else {
+                    current.push(p0);
+                }
+                if let Some(last) = current.last() {
+                    if (last[0] - p1[0]).abs() > 1.0e-12 || (last[1] - p1[1]).abs() > 1.0e-12 {
+                        current.push(p1);
+                    }
+                } else {
+                    current.push(p1);
+                }
+            }
+            if current.len() >= 2 {
+                out.push(SvgSubpath {
+                    points: current,
+                    closed: false,
+                });
+            }
+        }
+    }
+    out
+}
+
 struct PathScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -463,10 +601,25 @@ pub fn render_svg_path(
     stroke: Option<SvgStroke>,
     dim: [f64; 2],
 ) -> Result<RgbaBuffer, CompileError> {
-    let subpaths = parse_svg_path(data).map_err(|message| CompileError::InvalidShape {
+    render_svg_path_trimmed(id, data, fill, stroke, dim, SvgTrim::IDENTITY)
+}
+
+/// Rasterizes SVG path data with an After Effects-style trim-path window
+/// over normalized arc length (`[start, end]` shifted by `offset`, wrapping
+/// modulo 1). The identity trim is bit-identical to [`render_svg_path`].
+pub fn render_svg_path_trimmed(
+    id: &str,
+    data: &str,
+    fill: Option<Rgb>,
+    stroke: Option<SvgStroke>,
+    dim: [f64; 2],
+    trim: SvgTrim,
+) -> Result<RgbaBuffer, CompileError> {
+    let parsed = parse_svg_path(data).map_err(|message| CompileError::InvalidShape {
         id: id.to_string(),
         message: format!("invalid SVG path: {message}"),
     })?;
+    let subpaths = trim_polyline(&parsed, trim);
     let width = dim[0].round().max(1.0) as usize;
     let height = dim[1].round().max(1.0) as usize;
     let mut buffer = RgbaBuffer::new(width, height);
@@ -474,7 +627,9 @@ pub fn render_svg_path(
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for sub in &subpaths {
+    // Fit bounds come from the original untrimmed path so trim-path
+    // animation draws in place instead of rescaling every frame.
+    for sub in &parsed {
         for point in &sub.points {
             min_x = min_x.min(point[0]);
             min_y = min_y.min(point[1]);
@@ -1248,6 +1403,77 @@ mod tests {
             [24.0, 24.0],
         )?;
         assert!(buffer.pixels.iter().any(|p| p[3] > 0.0));
+        Ok(())
+    }
+    #[test]
+    fn svg_trim_path_is_deterministic_and_identity_is_bit_identical()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data = "M 0 10 L 100 10";
+        let stroke = Some(SvgStroke {
+            color: Rgb([255, 255, 255]),
+            width: 4.0,
+        });
+        let full = render_svg_path("l", data, None, stroke, [100.0, 20.0])?;
+        let identity =
+            render_svg_path_trimmed("l", data, None, stroke, [100.0, 20.0], SvgTrim::IDENTITY)?;
+        assert_eq!(full, identity);
+        assert!(full.pixels.iter().any(|p| p[3] > 0.0));
+
+        let half = render_svg_path_trimmed(
+            "l",
+            data,
+            None,
+            stroke,
+            [100.0, 20.0],
+            SvgTrim::new(0.0, 0.5, 0.0),
+        )?;
+        let covered =
+            |buffer: &RgbaBuffer, x: usize, y: usize| buffer.pixels[y * buffer.width + x][3] > 0.0;
+        assert!(covered(&half, 20, 10), "first half segment must be drawn");
+        assert!(
+            !covered(&half, 80, 10),
+            "second half segment must be trimmed"
+        );
+        let half_count = half.pixels.iter().filter(|p| p[3] > 0.0).count();
+        let full_count = full.pixels.iter().filter(|p| p[3] > 0.0).count();
+        assert!(half_count > 0 && half_count < full_count);
+
+        // Circular offset shifts the visible window (closed-circuit wrap).
+        let shifted = render_svg_path_trimmed(
+            "l",
+            data,
+            None,
+            stroke,
+            [100.0, 20.0],
+            SvgTrim::new(0.0, 0.25, 0.75),
+        )?;
+        assert!(
+            covered(&shifted, 80, 10),
+            "offset must move the window to the path tail"
+        );
+        assert!(!covered(&shifted, 20, 10));
+
+        // Zero-width window draws nothing.
+        let empty = render_svg_path_trimmed(
+            "l",
+            data,
+            None,
+            stroke,
+            [100.0, 20.0],
+            SvgTrim::new(0.4, 0.4, 0.0),
+        )?;
+        assert!(!empty.pixels.iter().any(|p| p[3] > 0.0));
+
+        // Identical calls are bit-identical.
+        let half_again = render_svg_path_trimmed(
+            "l",
+            data,
+            None,
+            stroke,
+            [100.0, 20.0],
+            SvgTrim::new(0.0, 0.5, 0.0),
+        )?;
+        assert_eq!(half, half_again);
         Ok(())
     }
 }

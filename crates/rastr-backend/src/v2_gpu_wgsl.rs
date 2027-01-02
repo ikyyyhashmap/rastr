@@ -1688,3 +1688,104 @@ fn fs_main(in: VsOut) -> FsOut {
     return out;
 }
 "#;
+
+/// Built-in instanced 3D billboard vertex stage used by `OpV2::DrawCustom3D`.
+///
+/// Particle positions are closed-form and stateless: each instance hashes
+/// `(seed, instance_index)` into the op bounds and drifts with
+/// `t = frame_index / fps` (already resolved into `resolution.z / resolution.w`).
+pub(crate) const PARTICLE_VERTEX_SHADER: &str = r#"
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    resolution: vec4<f32>,
+    planes: vec4<f32>,
+    bounds_min: vec4<f32>,
+    bounds_max: vec4<f32>,
+    seed: vec4<u32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    shadow_bounds: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Scene3DUniforms;
+
+struct ParticleOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) seed: f32,
+};
+
+fn particle_hash_u32(x: u32) -> u32 {
+    var h = x;
+    h = h ^ (h >> 16u);
+    h = h * 0x7feb352du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return h;
+}
+
+fn particle_unit(instance_index: u32, channel: u32) -> f32 {
+    let base = instance_index * 0x9e3779b9u + channel * 0x85ebca6bu;
+    let mixed = particle_hash_u32(base ^ uniforms.seed.x)
+        ^ particle_hash_u32(uniforms.seed.y + channel * 0x27d4eb2du);
+    return f32(mixed & 0x00ffffffu) / 16777215.0;
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> ParticleOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let t = uniforms.resolution.z / max(uniforms.resolution.w, 1.0e-3);
+    let min_p = uniforms.bounds_min.xyz;
+    let max_p = uniforms.bounds_max.xyz;
+    let speed = uniforms.bounds_max.w;
+    let size_world = uniforms.planes.z;
+    let phase = vec3<f32>(
+        particle_unit(instance_index, 0u),
+        particle_unit(instance_index, 1u),
+        particle_unit(instance_index, 2u),
+    );
+    let drift = vec3<f32>(
+        particle_unit(instance_index, 3u) * 2.0 - 1.0,
+        particle_unit(instance_index, 4u) * 0.6 - 0.3,
+        particle_unit(instance_index, 5u) * 2.0 - 1.0,
+    );
+    let span = max(max_p - min_p, vec3<f32>(1.0e-3, 1.0e-3, 1.0e-3));
+    let wrapped = fract(phase + drift * (t * speed) / span);
+    let center = min_p + wrapped * span;
+    let size_variation = 0.55 + 0.9 * particle_unit(instance_index, 6u);
+    let radius = size_world * size_variation;
+    let corner = corners[vertex_index];
+    let world = center
+        + uniforms.cam_right.xyz * (corner.x * radius)
+        + uniforms.cam_up.xyz * (corner.y * radius);
+    let clip = uniforms.view_proj * vec4<f32>(world, 1.0);
+    var out: ParticleOut;
+    out.position = clip;
+    out.uv = corner;
+    out.world_pos = center;
+    out.view_z = clip.w;
+    out.seed = particle_unit(instance_index, 7u);
+    return out;
+}
+"#;

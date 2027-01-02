@@ -246,3 +246,74 @@ camera3d:
   directly into `RseqWriter`, keeping peak memory proportional to `jobs` rather
   than total frames. `--jobs <N>` defaults to available parallelism and rejects
   `0`; all job counts produce byte-identical `.rbc`/`.rseq` output.
+
+## Phase 4+5: custom WGSL shaders, instanced 3D bokeh particles, and trim paths
+
+### Camera-stage custom WGSL shader (`post_effects: type: custom_shader`)
+
+```yaml
+post_effects:
+  - type: custom_shader
+    stage: camera               # only valid stage in post_effects
+    path: shaders/crt_scanlines.wgsl
+    params: [[scan, density, vignette, chroma], [roll, 0, 0, 0]]  # up to 4 vec4s
+```
+
+- The file is read relative to the scene directory, interned into
+  `ResourcePoolV2.shaders` with stage `camera`, and validated via `naga` (syntax,
+  `fs_main` fragment entry point, capabilities, exact binding names/types/counts
+  for `uniforms`, `t_color`, `t_depth`, `t_velocity`, `s_input`).
+- Emitted as `postop custom_shader <shader_id> <16 params>` on the linear-HDR
+  accumulation buffer immediately before `ToneMap` (alongside primary grade /
+  LUT / curves). Requires a physical/linear-HDR camera pipeline; using it on a
+  pipeline without linear accumulation fails loudly.
+- `--plan` prints `post_effect custom_shader stage camera ...` plus the exact
+  uniform/binding contract. CPU-only execution fails loudly with
+  `BackendError::UnsupportedV2Op`.
+- `stage: scene_3d` in `post_effects` is rejected; use the element shape below.
+
+### Scene_3d instanced custom shader (`shape.type: custom_shader_3d`)
+
+```yaml
+elements:
+  - id: bokeh_particles
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [512, 512]
+    shape:
+      type: custom_shader_3d
+      stage: scene_3d            # required
+      path: shaders/bokeh_particles.wgsl
+      instances: 220             # 1..=4096
+      seed: 20261227
+      bounds_min: [-3.4, -0.9, -2.8]
+      bounds_max: [3.4, 2.2, 2.8]
+      size_world: 0.075
+      speed: 0.3                 # world units / second (t = frame_index / fps)
+      depth_test: true
+      params: [[r, g, b, intensity], [r, g, b, softness], ...]
+```
+
+- Interned with stage `scene_3d` and validated via `naga` (`fs_main` with
+  `@location(0..3)` inputs, `uniforms`/`t_shadow`/`s_shadow` bindings).
+- Emitted inside the shutter accumulation pass after scalar 3D draws as
+  `draw_custom3d <shader_id> <instances> <seed> ...`; shares the same camera
+  projection (`view_proj`), `Depth32Float` Z-buffer, lighting state, and
+  directional shadow map as `DrawMesh3D`. Depth test uses `LessEqual` without
+  depth writes so particles are occluded behind meshes and blend in front.
+- Element effects, masks, non-normal blend modes, and opacity != 1.0 are
+  rejected loudly (fold them into the shader/params).
+- CPU-only execution fails loudly with `BackendError::UnsupportedV2Op`.
+
+### SVG trim paths (`svg_path`)
+
+`shape: { type: svg_path, data, fill?, stroke?, trim_start?, trim_end?, trim_offset? }`
+
+- `trim_start`, `trim_end`, and `trim_offset` accept a static number, a
+  `{from, to, ease|curve}` tween, or a `keyframes` track; every value must be
+  finite and within `[0, 1]` (validated loudly).
+- Normalized arc length covers all subpaths in order; the visible window is
+  `[trim_start + trim_offset, trim_end + trim_offset]` wrapped modulo 1.
+  The bounding-box fit always comes from the untrimmed path so line-draw
+  animation stays fixed in place. Identity trim `(0, 1, 0)` is bit-identical to
+  untrimmed rendering.

@@ -10,6 +10,36 @@ use rastr_ir::Rgb;
 use serde::Deserialize;
 use serde::de::Deserializer;
 
+/// Declarative custom WGSL shader stage token (`stage:` YAML field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomShaderStage {
+    /// Linear-HDR post pass with 3D-aware camera G-buffer inputs.
+    Camera,
+    /// Depth-tested instanced 3D pass sharing camera/lights/shadow map.
+    Scene3D,
+}
+
+impl CustomShaderStage {
+    /// Returns the canonical YAML token.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Scene3D => "scene_3d",
+        }
+    }
+
+    /// Parses the canonical stage token.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "camera" => Some(Self::Camera),
+            "scene_3d" => Some(Self::Scene3D),
+            _ => None,
+        }
+    }
+}
+
 /// An adjustment/post-processing effect.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectSpec {
@@ -163,6 +193,16 @@ pub enum EffectSpec {
     ChromaticAberration {
         /// Lateral channel shift strength in `[0, 1]` (0 = identity).
         strength: f64,
+    },
+    /// User WGSL shader (`stage: camera` in `post_effects`; `stage: scene_3d`
+    /// is declared on a `custom_shader_3d` element shape instead).
+    CustomShader {
+        /// Shader stage token (`camera` or `scene_3d`).
+        stage: CustomShaderStage,
+        /// WGSL file path resolved against the scene base directory.
+        path: String,
+        /// Four `vec4<f32>` parameter slots (zeros when omitted).
+        params: [[f64; 4]; 4],
     },
 }
 
@@ -502,6 +542,33 @@ impl EffectSpec {
                 }
                 Ok(())
             }
+            Self::CustomShader {
+                stage,
+                ref path,
+                params,
+            } => {
+                if stage != CustomShaderStage::Camera {
+                    return Err(err(format!(
+                        "custom_shader `stage: {}` is not valid in post_effects; use `stage: camera` here or declare a `custom_shader_3d` element shape for stage scene_3d",
+                        stage.token()
+                    )));
+                }
+                if path.trim().is_empty() || path.contains('\0') {
+                    return Err(err(
+                        "custom_shader path must be a non-empty path without NUL bytes".to_string(),
+                    ));
+                }
+                for (group, slot) in params.iter().enumerate() {
+                    for (channel, value) in slot.iter().enumerate() {
+                        if !value.is_finite() {
+                            return Err(err(format!(
+                                "custom_shader params[{group}][{channel}] must be finite, found {value}"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -525,7 +592,8 @@ impl EffectSpec {
             | Self::DropShadow { .. }
             | Self::Stroke { .. }
             | Self::FilmGrain { .. }
-            | Self::ChromaticAberration { .. } => true,
+            | Self::ChromaticAberration { .. }
+            | Self::CustomShader { .. } => true,
         }
     }
 }
@@ -655,6 +723,31 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             Ok(EffectSpec::Curves {
                 rgb: optional_curve_points(map, "rgb")?,
                 luma: optional_curve_points(map, "luma")?,
+            })
+        }
+        "custom_shader" | "wgsl_shader" => {
+            reject_unknown(map, &["stage", "path", "params"])?;
+            let stage_text = get(map, "stage")
+                .ok_or_else(|| {
+                    "custom_shader requires a `stage` field (`camera` or `scene_3d`)".to_string()
+                })?
+                .as_str()
+                .ok_or_else(|| "custom_shader `stage` must be a string".to_string())?;
+            let stage = CustomShaderStage::parse(stage_text).ok_or_else(|| {
+                format!(
+                    "unknown custom_shader stage `{stage_text}`; expected `camera` or `scene_3d`"
+                )
+            })?;
+            let path = get(map, "path")
+                .ok_or_else(|| "custom_shader requires a `path` field".to_string())?
+                .as_str()
+                .ok_or_else(|| "custom_shader `path` must be a string".to_string())?
+                .to_string();
+            let params = parse_custom_shader_params(map)?;
+            Ok(EffectSpec::CustomShader {
+                stage,
+                path,
+                params,
             })
         }
         "motion_blur" | "motionblur" => {
@@ -866,6 +959,44 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
     }
 }
 
+pub(crate) fn parse_custom_shader_params(
+    map: &serde_yaml_ng::Mapping,
+) -> Result<[[f64; 4]; 4], String> {
+    let Some(value) = get(map, "params") else {
+        return Ok([[0.0_f64; 4]; 4]);
+    };
+    if matches!(value, serde_yaml_ng::Value::Null) {
+        return Ok([[0.0_f64; 4]; 4]);
+    }
+    let items = value.as_sequence().ok_or_else(|| {
+        "custom shader `params` must be a list of up to 4 [x, y, z, w] vec4s".to_string()
+    })?;
+    if items.len() > 4 {
+        return Err(format!(
+            "custom shader `params` accepts at most 4 vec4 slots, found {}",
+            items.len()
+        ));
+    }
+    let mut params = [[0.0_f64; 4]; 4];
+    for (group, item) in items.iter().enumerate() {
+        let slot = item
+            .as_sequence()
+            .ok_or_else(|| format!("custom shader `params[{group}]` must be a 4-number vec4"))?;
+        if slot.len() != 4 {
+            return Err(format!(
+                "custom shader `params[{group}]` must have exactly 4 numbers, found {}",
+                slot.len()
+            ));
+        }
+        for (channel, value) in slot.iter().enumerate() {
+            params[group][channel] = value.as_f64().ok_or_else(|| {
+                format!("custom shader `params[{group}][{channel}]` must be a number")
+            })?;
+        }
+    }
+    Ok(params)
+}
+
 fn reject_unknown(map: &serde_yaml_ng::Mapping, allowed: &[&str]) -> Result<(), String> {
     for key in map.keys() {
         let Some(name) = key.as_str() else {
@@ -1071,6 +1202,7 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
         EffectSpec::Stroke { width, opacity, .. } => *width <= 0.0 || *opacity <= 0.0,
         EffectSpec::FilmGrain { amount } => *amount <= 0.0,
         EffectSpec::ChromaticAberration { strength } => *strength <= 0.0,
+        EffectSpec::CustomShader { .. } => false,
     })
 }
 
@@ -1494,6 +1626,10 @@ pub fn apply_rgba_effect(
                 message: "film_grain and chromatic_aberration require the IR v0.2 display post pipeline; use `--emit-v2` and place them in global `post_effects`".to_string(),
             })
         }
+        EffectSpec::CustomShader { .. } => Err(CompileError::InvalidEffect {
+            id: "<buffer>".to_string(),
+            message: "custom_shader requires the IR v0.2 GPU linear-HDR pipeline; use `--emit-v2 --gpu` and place it in global `post_effects`".to_string(),
+        }),
         EffectSpec::MotionBlur { .. } => Err(CompileError::InvalidEffect {
             id: "<buffer>".to_string(),
             message: "motion_blur requires the compositor motion-blur pass".to_string(),

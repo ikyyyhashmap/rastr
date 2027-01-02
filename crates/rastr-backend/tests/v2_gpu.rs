@@ -3,8 +3,8 @@
 
 use rastr_backend::{execute_frame_v2, execute_frame_v2_gpu, probe_gpu_adapter};
 use rastr_ir::v2::{
-    BlendMode, CameraV2, DrawQuad3DV2, MaskMode, MatteMode, OpV2, PixelFormat, ProgramV2,
-    ResourcePoolV2, TextureV2,
+    BlendMode, CameraV2, DrawCustom3DV2, DrawQuad3DV2, MaskMode, MatteMode, OpV2, PixelFormat,
+    PostOpV2, ProgramV2, ResourcePoolV2, TextureV2,
 };
 use rastr_ir::{FrameHeader, Rational};
 
@@ -1478,5 +1478,303 @@ fn gpu_v2_film_grain_and_chromatic_aberration_match_cpu() -> Result<(), Box<dyn 
         3,
         "chromatic_aberration + film_grain",
     )?;
+    Ok(())
+}
+
+const CAMERA_STAGE_TEST_SHADER: &str = r#"
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_velocity: texture_2d<f32>;
+@group(0) @binding(4) var s_input: sampler;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(uniforms.resolution);
+    let px = clamp(vec2<i32>(floor(pos.xy)), vec2<i32>(0), dims - vec2<i32>(1));
+    let color = textureLoad(t_color, px, 0);
+    let depth_sample = textureLoad(t_depth, px, 0);
+    let linear_depth = select(0.0, depth_sample.r / max(depth_sample.g, 1.0e-6), depth_sample.g > 0.0);
+    let vel = textureLoad(t_velocity, px, 0).xy;
+    let background = depth_sample.g <= 0.0 || linear_depth > 1000.0;
+    let scale = select(uniforms.params[0].x, uniforms.params[0].y, background);
+    let uniform_term = uniforms.cam_pos.x * 0.0
+        + uniforms.fov_deg * 0.0
+        + uniforms.near * 0.0
+        + uniforms.far * 0.0
+        + uniforms.fps * 0.0
+        + f32(uniforms.frame_index) * 0.0
+        + vel.x * 0.0;
+    return vec4<f32>(color.rgb * scale + uniform_term, 1.0);
+}
+"#;
+
+const SCENE3D_TEST_SHADER: &str = r#"
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    resolution: vec4<f32>,
+    planes: vec4<f32>,
+    bounds_min: vec4<f32>,
+    bounds_max: vec4<f32>,
+    seed: vec4<u32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    shadow_bounds: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Scene3DUniforms;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var s_shadow: sampler_comparison;
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) seed: f32,
+) -> @location(0) vec4<f32> {
+    if (length(uv) > 0.85) {
+        discard;
+    }
+    let p = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    let alpha = uniforms.params[0].x;
+    return vec4<f32>(alpha, alpha, alpha, alpha) * (p.w * 0.0 + view_z * 0.0 + seed * 0.0 + uniforms.camera_pos.w * 0.0 + 1.0);
+}
+"#;
+
+#[test]
+fn gpu_v2_camera_stage_custom_shader_uses_gbuffer_and_is_deterministic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::shader::{ShaderStageV2, ShaderV2};
+    use rastr_ir::v2::{AmbientLightV2, LightingV2};
+
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU custom shader test skipped: {error}");
+        return Ok(());
+    }
+    let shader = ShaderV2::new(
+        0,
+        ShaderStageV2::Camera,
+        CAMERA_STAGE_TEST_SHADER.to_string(),
+    )?;
+    let pool = ResourcePoolV2 {
+        shaders: vec![shader],
+        ..ResourcePoolV2::default()
+    };
+    let build = |with_shader: bool| -> Result<ProgramV2, Box<dyn std::error::Error>> {
+        let mut ops = vec![
+            OpV2::BeginShutter {
+                samples: 1,
+                background: [200, 200, 200],
+            },
+            OpV2::SetCamera(CameraV2 {
+                pos: [0.0, 0.0, 10.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 60.0,
+                near: 0.1,
+                far: 100.0,
+            }),
+            OpV2::DrawQuad3D(DrawQuad3DV2 {
+                corners: [
+                    [-2.0, 2.0, 0.0],
+                    [2.0, 2.0, 0.0],
+                    [2.0, -2.0, 0.0],
+                    [-2.0, -2.0, 0.0],
+                ],
+                texture: None,
+                tint: [255, 255, 255, 255],
+                opacity: 255,
+                blend: BlendMode::SrcOver,
+                mask: None,
+                mask_mode: MaskMode::Alpha,
+                depth_test: true,
+            }),
+            OpV2::EndShutterSample,
+        ];
+        if with_shader {
+            ops.push(OpV2::PostOp(PostOpV2::CustomShader {
+                shader_id: 0,
+                params: [[0.5, 0.25, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+            }));
+        }
+        ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+            mode: rastr_ir::v2::ToneMapMode::None,
+        }));
+        Ok(ProgramV2 {
+            header: FrameHeader {
+                width: 32,
+                height: 32,
+                frame_index: 0,
+                rate: Rational { num: 30, den: 1 },
+            },
+            ops,
+        })
+    };
+    let base = execute_frame_v2_gpu(&build(false)?, &pool)?;
+    let custom = execute_frame_v2_gpu(&build(true)?, &pool)?;
+    let custom_again = execute_frame_v2_gpu(&build(true)?, &pool)?;
+    assert_eq!(
+        custom, custom_again,
+        "camera custom shader must be deterministic"
+    );
+    let center = (16 * 32 + 16) * 4;
+    let corner = (32 + 1) * 4;
+    println!(
+        "camera custom shader: base center={:?} custom center={:?} | base corner={:?} custom corner={:?}",
+        &base[center..center + 3],
+        &custom[center..center + 3],
+        &base[corner..corner + 3],
+        &custom[corner..corner + 3],
+    );
+    // Center (quad at depth ~10): linear color 1.0 * 0.5 -> sRGB ~188.
+    assert!(
+        (180..=196).contains(&custom[center]),
+        "expected center scaled by depth-selected param 0.5 (sRGB ~188), got {}",
+        custom[center]
+    );
+    // Corner (background, depth 65504): linear 0.578 * 0.25 -> sRGB ~106.
+    assert!(
+        (100..=112).contains(&custom[corner]),
+        "expected corner scaled by depth-selected param 0.25 (sRGB ~106), got {}",
+        custom[corner]
+    );
+    assert_ne!(base, custom);
+    let _ = (
+        AmbientLightV2 {
+            color: [0.0; 3],
+            intensity: 0.0,
+        },
+        LightingV2 {
+            directional: None,
+            ambient: AmbientLightV2 {
+                color: [0.0; 3],
+                intensity: 0.0,
+            },
+            shadow_map_size: 64,
+        },
+    );
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_scene3d_bokeh_particles_are_depth_tested_against_meshes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rastr_ir::shader::{ShaderStageV2, ShaderV2};
+    use rastr_ir::v2::{AmbientLightV2, LightingV2};
+
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU scene_3d particle test skipped: {error}");
+        return Ok(());
+    }
+    let shader = ShaderV2::new(0, ShaderStageV2::Scene3D, SCENE3D_TEST_SHADER.to_string())?;
+    let pool = ResourcePoolV2 {
+        shaders: vec![shader],
+        ..ResourcePoolV2::default()
+    };
+    let lighting = LightingV2 {
+        directional: None,
+        ambient: AmbientLightV2 {
+            color: [0.2, 0.2, 0.2],
+            intensity: 1.0,
+        },
+        shadow_map_size: 64,
+    };
+    let build = |depth_test: bool| -> ProgramV2 {
+        ProgramV2 {
+            header: FrameHeader {
+                width: 48,
+                height: 48,
+                frame_index: 0,
+                rate: Rational { num: 30, den: 1 },
+            },
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [0, 0, 0],
+                },
+                OpV2::SetCamera(CameraV2 {
+                    pos: [0.0, 0.0, 5.0],
+                    target: [0.0, 0.0, 0.0],
+                    up: [0.0, 1.0, 0.0],
+                    fov_deg: 45.0,
+                    near: 0.1,
+                    far: 100.0,
+                }),
+                OpV2::SetLighting(lighting.clone()),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-1.2, 1.2, 0.0],
+                        [1.2, 1.2, 0.0],
+                        [1.2, -1.2, 0.0],
+                        [-1.2, -1.2, 0.0],
+                    ],
+                    texture: None,
+                    tint: [0, 255, 0, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+                OpV2::DrawCustom3D(DrawCustom3DV2 {
+                    shader: 0,
+                    instances: 96,
+                    seed: 0x2026_1227,
+                    bounds_min: [-1.5, -1.5, -1.0],
+                    bounds_max: [1.5, 1.5, 1.5],
+                    size_world: 0.22,
+                    speed: 0.0,
+                    params: [[0.85, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+                    depth_test,
+                }),
+                OpV2::EndShutterSample,
+                OpV2::PostOp(PostOpV2::ToneMap {
+                    mode: rastr_ir::v2::ToneMapMode::None,
+                }),
+            ],
+        }
+    };
+    let depth_tested = execute_frame_v2_gpu(&build(true), &pool)?;
+    let depth_tested_again = execute_frame_v2_gpu(&build(true), &pool)?;
+    assert_eq!(
+        depth_tested, depth_tested_again,
+        "scene_3d particle pass must be deterministic"
+    );
+    let no_depth = execute_frame_v2_gpu(&build(false), &pool)?;
+    let bright = |buffer: &[u8]| -> usize {
+        buffer
+            .chunks_exact(4)
+            .filter(|pixel| pixel[0] > 40 && pixel[1] > 40 && pixel[2] > 40)
+            .count()
+    };
+    let bright_depth = bright(&depth_tested);
+    let bright_nodepth = bright(&no_depth);
+    println!(
+        "scene_3d particles: bright pixels depth_tested={bright_depth} no_depth={bright_nodepth}"
+    );
+    assert!(
+        bright_depth > 0,
+        "particles must be visible in front of/around the quad"
+    );
+    assert!(
+        bright_nodepth > bright_depth,
+        "depth testing must occlude particles behind the quad ({bright_nodepth} vs {bright_depth})"
+    );
     Ok(())
 }

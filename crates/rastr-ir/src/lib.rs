@@ -21,6 +21,7 @@ pub mod lut;
 pub mod post;
 pub mod seq;
 pub mod seq_v2;
+pub mod shader;
 pub mod text;
 pub mod v2;
 

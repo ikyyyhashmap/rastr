@@ -34,6 +34,7 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 | 0x0D | `set_velocity` | `corners: [[f64; 2] LE; 4]` (per-corner screen-space velocity in pixels per frame for `TL, TR, BR, BL`; applies to the immediately following `draw_quad3d`)                       |
 | 0x0E | `set_lighting` | `has_directional: u8`, optional `dir: [f64;3] LE, color: [f64;3] LE, intensity: f64 LE, cast_shadow: u8`, `ambient_color: [f64;3] LE, ambient_intensity: f64 LE, shadow_map_size: u32 LE` |
 | 0x0F | `draw_mesh3d` | `mesh: u32 LE, transform: [f64;16] LE (row-major affine 4x4), base_color: [f64;3] LE, metallic: f64 LE, roughness: f64 LE, emissive: [f64;3] LE, opacity: u8, depth_test: u8` |
+| 0x10 | `draw_custom3d` | `shader: u32 LE, instances: u32 LE, seed: u64 LE, bounds_min: [f64;3] LE, bounds_max: [f64;3] LE, size_world: f64 LE, speed: f64 LE, params: [f64;16] LE, depth_test: u8` |
 
 ### Validation at decode time
 
@@ -46,6 +47,8 @@ All `.rbc` v0.2 files use a new magic prefix distinct from v0.1, ensuring zero a
 - For `draw_quad3d`: all four corners must be finite f64; texture_id if present must fit in u32.
 - For `set_lighting`: all directional/ambient colors and intensities must be finite and `>= 0`; a present directional `dir` must be finite with `|dir|^2 > 1e-12`; `shadow_map_size` must be within `32..=2048` (`IrError::InvalidOpV2`).
 - For `draw_mesh3d`: a preceding `set_lighting` is required; all 16 transform entries must be finite, the bottom row must be exactly `[0, 0, 0, 1]`, the upper-left 3x3 block must have `|det| > 1e-12`; `base_color` channels and `metallic` must be within `[0, 1]`; `roughness` must be within `[0.02, 1]`; `emissive` channels must be finite and `>= 0`. The referenced mesh slot must exist in `ResourcePoolV2.meshes`.
+- For `draw_custom3d`: a preceding `set_lighting` is required; `instances` must be within `1..=4096`; `bounds_min[axis] < bounds_max[axis]` on all axes; `size_world` finite `> 0`; `speed` finite `>= 0`; all 16 `params` finite; the referenced shader slot must exist in `ResourcePoolV2.shaders` and have `stage == scene_3d`.
+- For post op `custom_shader` (tag 17: `shader_id: u32 LE, params: [f64;16] LE`): all 16 params finite and the referenced shader slot must exist with `stage == camera`. It requires an active `begin_shutter` accumulation and a prior `set_camera`; CPU-only execution fails loudly with `BackendError::UnsupportedV2Op`.
 - Validate that no single operation writes beyond the framebuffer bounds implied by `width`/`height` (for clear/fill_span/blit_rect/blit_pixels). For `draw_quad3d`, corner projection must produce screen coordinates within `[0, width]` × `[0, height]`; overflow triggers `IrError::UnknownOpcode` with context "draw_quad3d projects out of bounds".
 - Encode `encode_rbc_v2` validates the program first; invalid programs are **never** encoded.
 
@@ -91,10 +94,11 @@ Layer 0 resource pools are shared across frames inside `.rseq` v0.2 containers. 
 | `texcoords`      | `Vec<[f64;2]>`  | Per-vertex texture coordinates (optional).                                    |
 | `id`             | `u32`           | Pool slot index.                                                              |
 
-`.rseq` v2 containers serialize `ResourcePoolV2.meshes` (format version 4) as
-Zstd-compressed little-endian `u32`/`f64` streams (`vertex_count`, vertices,
-`index_count`, indices, `normal_count`, normals, `texcoord_count`, texcoords)
-alongside textures, 3D LUTs, and curve LUTs.
+`.rseq` v2 containers serialize `ResourcePoolV2.meshes` and `ResourcePoolV2.shaders`
+(format version 5) as Zstd-compressed little-endian `u32`/`f64` streams
+(`vertex_count`, vertices, `index_count`, indices, `normal_count`, normals,
+`texcoord_count`, texcoords; then `shader_count`, per shader `id u32`, `stage u8`,
+`raw_len u64`, `stored_len u64`, WGSL UTF-8 bytes) alongside textures, 3D LUTs, and curve LUTs.
 
 ### Audio tracks (existing WAV / sample contract)
 
@@ -117,6 +121,101 @@ lines. Unknown directives, `LUT_1D_SIZE`, duplicates, non-finite values,
 inverted domains, bad sizes, and wrong entry counts fail loudly with line
 numbers. Inputs outside the domain clamp to the cube border; interpolation is
 deterministic trilinear in red, green, blue order (mirrored by WGSL).
+
+### WGSL shader resources (`ResourcePoolV2.shaders`)
+
+| Field | Type | Description |
+|-----------------------|--------------|------------------------------------------------------------------------------|
+| `id` | `u32` | Pool slot index (must equal position in `ResourcePoolV2.shaders`). |
+| `stage` | `u8` | `0 = camera`, `1 = scene_3d`; controls the binding/entry-point contract. |
+| `source` | UTF-8 text | Bounded WGSL source (`1..=65536` bytes, no NUL bytes). |
+| `sha256` | `[u8;32]` | SHA-256 over `[stage_byte] ++ source bytes` (content address/dedup key). |
+
+Every shader is parsed and validated with pure-safe-Rust `naga` (`Capabilities::empty()`,
+`ValidationFlags::all()`, `validate_no_overrides`) when the resource is constructed and
+re-validated by `ResourcePoolV2::validate`:
+
+- Syntax errors report line:column and message.
+- Disallowed capabilities: float64/int64, push constants, ray queries, subgroups,
+  pipeline-overridable `override` constants, storage buffers/textures, workgroup memory.
+- Entry points: exactly one fragment entry point named **`fs_main`** returning
+  `@location(0) vec4<f32>` (or a single-member struct bound to location 0); missing/extra
+  entry points fail with explicit errors.
+- Bind group contract: only `@group(0)` bindings are allowed, with exact names, counts, and
+  types per stage (any extra/missing/duplicate/misnamed/wrong-type binding fails loudly).
+
+**Stage `camera` (5 bindings):**
+
+| Binding | Name | WGSL declaration |
+|---------|------------|-----------------------------------------------|
+| 0 | `uniforms` | `var<uniform> uniforms: CameraUniforms` |
+| 1 | `t_color` | `texture_2d<f32>` (current linear-HDR accumulation) |
+| 2 | `t_depth` | `texture_2d<f32>` (accumulated linear view-space depth in `.r`, weight in `.g`) |
+| 3 | `t_velocity` | `texture_2d<f32>` (xy screen-space velocity in pixels/frame) |
+| 4 | `s_input` | `sampler` (filtering) |
+
+```wgsl
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+```
+Uniform layout (112 bytes): resolution at 0, frame_index at 8, fps at 12, cam_pos at 16,
+fov_deg at 28, near at 32, far at 36, params at 48 (16-byte aligned, 64 bytes).
+`fs_main` takes only `@builtin(position) pos: vec4<f32>` (the backend supplies the fullscreen
+vertex stage). The shader output is linear-HDR RGBA written to a new accumulation buffer.
+
+**Stage `scene_3d` (3 bindings):**
+
+| Binding | Name | WGSL declaration |
+|---------|------------|-----------------------------------------------|
+| 0 | `uniforms` | `var<uniform> uniforms: Scene3DUniforms` |
+| 1 | `t_shadow` | `texture_depth_2d` (shared `DrawMesh3D` shadow map) |
+| 2 | `s_shadow` | `sampler_comparison` |
+
+```wgsl
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,   // world -> clip (same projection as DrawMesh3D)
+    camera_pos: vec4<f32>,    // xyz cam pos, w = 1
+    resolution: vec4<f32>,    // x = width, y = height, z = frame_index, w = fps
+    planes: vec4<f32>,        // x = near, y = far, z = size_world, w = far
+    bounds_min: vec4<f32>,    // xyz bounds min, w = instances
+    bounds_max: vec4<f32>,    // xyz bounds max, w = speed
+    seed: vec4<u32>,          // x = seed low, y = seed high
+    ambient: vec4<f32>,       // rgb studio-gradient ambient radiance, w = shadow valid
+    dir_dir: vec4<f32>,       // xyz dir toward light, w = intensity
+    dir_color: vec4<f32>,     // rgb linear color, w = cast_shadow
+    basis_right: vec4<f32>,   // xyz light basis right, w = min_x
+    basis_up: vec4<f32>,      // xyz light basis up, w = max_x
+    basis_fwd: vec4<f32>,     // xyz light basis forward, w = min_y
+    shadow_bounds: vec4<f32>, // x = max_y, y = min_z, z = max_z, w = shadow_map_size
+    cam_right: vec4<f32>,     // xyz camera right, w = aspect
+    cam_up: vec4<f32>,        // xyz camera up, w = focal
+    params: array<vec4<f32>, 4>,
+};
+```
+Uniform layout (368 bytes): `view_proj` at 0 (64 bytes), then 15 `vec4` fields from offset 64
+to 304, `params` at 304 (64 bytes).
+`fs_main` must take exactly four `@location` inputs:
+`@location(0) uv: vec2<f32>` (billboard local coordinates in `[-1, 1]`),
+`@location(1) world_pos: vec3<f32>`, `@location(2) view_z: f32`,
+`@location(3) seed: f32`, and return `@location(0) vec4<f32>` as **premultiplied linear HDR
+RGBA**.
+The backend supplies the instanced camera-facing billboard vertex stage: for each
+`instance_index` it hashes `(seed, instance_index)` into `bounds_min..bounds_max`, applies a
+closed-form drift `fract(phase + drift * t * speed / span)` with `t = frame_index / fps`,
+expands a camera-facing quad of world half-size `size_world * (0.55..1.45)`, and projects it
+through `view_proj`. Rendering targets the linear-HDR accumulation buffer with premultiplied
+alpha blending and depth-tests against the shared `Depth32Float` Z-buffer (`LessEqual`, no
+depth write), so particles are occluded by meshes in front and visible in front of meshes.
+Requires an active `begin_shutter` accumulation (scene-linear HDR pass). Both custom shader
+stages are GPU-only: the CPU executor returns `BackendError::UnsupportedV2Op` explicitly.
 
 ### 1D curve LUT resources
 
@@ -248,6 +347,7 @@ Post operations are explicit undrawn instructions in the frame stream. `BeginShu
 
 Display-space deterministic ops added in this phase:
 
+- `CustomShader { shader_id, params: [[f64;4];4] }` — linear-HDR `stage: camera` user WGSL shader pass (see WGSL shader resources). Requires an active shutter accumulation; CPU-only execution fails with `BackendError::UnsupportedV2Op`. `.rir`: `postop custom_shader <shader_id> <16 f64 params>`.
 - `FilmGrain { amount }` — stateless monochrome additive grain on straight RGB: `delta = (unit * 2 - 1) * amount` where `unit = mix32(...) & 0x00FFFFFF / 16777215` is a 32-bit integer avalanche hash of `(frame_seed, x, y)` and `frame_seed = low32(frame_index) ^ high32(frame_index) * 0x9e3779b9`. `amount` in `[0, 1]`; `0` is a bit-identical identity.
 - `ChromaticAberration { strength }` — radial lateral chromatic aberration: for each pixel center offset `d` from the frame center, `shift = strength * clamp(|d| / half_diagonal, 0, 1)`, red is bilinearly resampled at `center + d * (1 + shift)` and blue at `center + d * (1 - shift)`, green and alpha come from the center pixel. `strength` in `[0, 1]`; `0` is a bit-identical identity.
 
@@ -269,7 +369,7 @@ Display-space post operations (on the active display canvas) are:
 - `Sharpen { amount }`
 - `UnsharpMask { amount, radius, threshold }`
 
-The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass.
+The `.rir` v0.2 text token for each is `postop <name> <explicit fields>` (e.g. `postop film_grain 0.08`, `postop chromatic_aberration 0.02`, `postop custom_shader <shader_id> <16 f64 params>`), `begin_shutter <samples> <#rrggbb>`, and `end_shutter_sample`. `draw_quad3d` appends an explicit `depth_on` or `depth_off` token. `set_velocity <x0> <y0> ... <x3> <y3>` precedes a `draw_quad3d`; `postop velocity_motion_blur <shutter_angle_deg> <phase_deg>` encodes the velocity blur pass. `draw_custom3d <shader_id> <instances> <seed> <min x y z> <max x y z> <size_world> <speed> <16 params> <depth_on|depth_off>` encodes the scene_3d instanced pass.
 
 ## 4. Canonical `.rir` v0.2 Text Disassembly
 

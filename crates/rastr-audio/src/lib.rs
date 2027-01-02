@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod clock;
+pub mod dsp;
 pub mod fx;
 pub mod mix;
 pub mod synth;
@@ -19,6 +20,10 @@ pub mod wav;
 
 pub use clock::{
     AudioFormat, frame_sample_range, total_samples, try_frame_sample_range, try_total_samples,
+};
+pub use dsp::{
+    BiquadEq, BrickwallLimiter, Compressor, EqBandKind, SchroederReverb, apply_biquad_eq,
+    apply_brickwall_limiter, apply_compressor, apply_schroeder_reverb,
 };
 pub use fx::{AudioFx, apply_fx_chain, validate_fx_chain};
 pub use mix::{mix_tracks, mix_tracks_with_fx, validate_clips};

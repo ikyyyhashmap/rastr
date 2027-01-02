@@ -47,6 +47,7 @@ zstd-rs = "0.1.0"
 ttf-parser = "0.25.1"
 font8x8 = "0.3.1"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
+naga = { version = "24.0.0", default-features = false, features = ["wgsl-in"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

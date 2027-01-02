@@ -12,7 +12,7 @@
 
 use crate::assets::{
     CompileAssets, load_video_frame, preload_scene_assets, render_decoded_image, render_image,
-    render_svg_path, video_source_frame,
+    video_source_frame,
 };
 use crate::camera_optics::{
     HdrBuffer, apply_dof_hdr, display_rgba_to_hdr, finalize_hdr_to_srgb, shutter_sample_times,
@@ -518,6 +518,15 @@ fn render_base(
     collect_ops: bool,
     assets: &mut CompileAssets,
 ) -> Result<(Canvas, Vec<Op>), CompileError> {
+    if let Some(element) = expanded
+        .iter()
+        .find(|element| matches!(element.shape, ShapeSpec::CustomShader3d { .. }))
+    {
+        return Err(CompileError::InvalidShape {
+            id: element.id.clone(),
+            message: "custom_shader_3d (stage: scene_3d) requires the IR v0.2 GPU pipeline; use `--emit-v2 --gpu`".to_string(),
+        });
+    }
     let width = usize::try_from(scene.width).map_err(|_| CompileError::InvalidGeometry {
         id: "<scene>".to_string(),
         message: "canvas width does not fit usize".to_string(),
@@ -977,8 +986,19 @@ fn render_base(
                 ShapeSpec::Image { path, fit } => {
                     Some(render_image(assets, &resolved.id, path, *fit, *dim)?)
                 }
-                ShapeSpec::SvgPath { data, fill, stroke } => {
-                    Some(render_svg_path(&resolved.id, data, *fill, *stroke, *dim)?)
+                ShapeSpec::SvgPath {
+                    data, fill, stroke, ..
+                } => {
+                    let local_time = meta.time_remap.local_time_f64(*sample_time);
+                    let trim = meta.shape.svg_trim_at(local_time, meta.local_range);
+                    Some(crate::assets::render_svg_path_trimmed(
+                        &resolved.id,
+                        data,
+                        *fill,
+                        *stroke,
+                        *dim,
+                        trim,
+                    )?)
                 }
                 ShapeSpec::Model3d { path, material } => {
                     let local_time = meta.time_remap.local_time_f64(*sample_time);
@@ -1229,13 +1249,17 @@ pub(crate) fn build_local_rgba_source(
         ShapeSpec::Image { path, fit } => {
             Ok(Some(render_image(assets, &resolved.id, path, *fit, dim)?))
         }
-        ShapeSpec::SvgPath { data, fill, stroke } => Ok(Some(render_svg_path(
-            &resolved.id,
-            data,
-            *fill,
-            *stroke,
-            dim,
-        )?)),
+        ShapeSpec::SvgPath { data, fill, stroke, .. } => {
+            let trim = meta.shape.svg_trim_at(local_time, meta.local_range);
+            Ok(Some(crate::assets::render_svg_path_trimmed(
+                &resolved.id,
+                data,
+                *fill,
+                *stroke,
+                dim,
+                trim,
+            )?))
+        }
         ShapeSpec::Video {
             path,
             start_frame,
@@ -1262,6 +1286,10 @@ pub(crate) fn build_local_rgba_source(
             dim, *start, *end, *angle,
         ))),
         ShapeSpec::Model3d { .. } => Ok(None),
+        ShapeSpec::CustomShader3d { .. } => Err(CompileError::InvalidShape {
+            id: resolved.id.clone(),
+            message: "custom_shader_3d (stage: scene_3d) requires the IR v0.2 GPU pipeline; use `--emit-v2 --gpu`".to_string(),
+        }),
         _ => {
             let out_w = dim[0].round().max(1.0) as usize;
             let out_h = dim[1].round().max(1.0) as usize;
@@ -2431,6 +2459,10 @@ pub fn post_effect_plan_lines(effects: &[EffectSpec]) -> String {
             )),
             EffectSpec::ChromaticAberration { strength } => out.push_str(&format!(
                 "  post_effect chromatic_aberration display strength {strength} radial_scale_r=1+strength*(r/max_r) radial_scale_b=1-strength*(r/max_r) filter=bilinear identity_at_zero=true\n"
+            )),
+            EffectSpec::CustomShader { stage, path, params } => out.push_str(&format!(
+                "  post_effect custom_shader stage {} path {path:?} params {params:?} linear_hdr=true inputs=t_color,t_depth,t_velocity,s_input uniforms=[resolution,frame_index,fps,cam_pos,fov_deg,near,far,params[4]] gpu_only=true\n",
+                stage.token()
             )),
             other => out.push_str(&format!("  post_effect {other:?}\n")),
         }
@@ -3744,6 +3776,162 @@ elements:
         let parallel = compile_scene_to_rbc_with_jobs(&scene, 4)?;
         assert_eq!(sequential, parallel);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    #[test]
+    fn svg_path_trim_path_animation_is_monotonic_and_deterministic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 120
+  height: 24
+  fps: 30/1
+  frames: 5
+  background: \"#000000\"
+elements:
+  - id: line
+    range: [0, 5]
+    pos: [0, 2]
+    dim: [120, 20]
+    shape:
+      type: svg_path
+      data: \"M 0 10 L 100 10\"
+      stroke: { color: \"#ffffff\", width: 4 }
+      trim_start: 0
+      trim_end:
+        from: 0.0
+        to: 1.0
+        curve: linear
+";
+        let scene = compile_scene(yaml)?;
+        let mut counts = Vec::new();
+        for frame in 0..5_u64 {
+            let program = compile_scene_frame(&scene, frame)?;
+            let pixels = rastr_backend::execute_frame(&program)?;
+            let lit = pixels
+                .chunks_exact(3)
+                .filter(|pixel| pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0)
+                .count();
+            counts.push(lit);
+            let again = compile_scene_frame(&scene, frame)?;
+            assert_eq!(program, again, "trim path compile must be deterministic");
+        }
+        assert!(
+            counts[0] <= 2,
+            "frame 0 trim_end=0 must draw no line, got {counts:?}"
+        );
+        for pair in counts.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "animated trim_end must grow monotonically across frames: {counts:?}"
+            );
+        }
+        // Circular trim_offset animates a sliding window over the same path.
+        let shifted_yaml = yaml.replace(
+            "      trim_start: 0\n      trim_end:\n        from: 0.0\n        to: 1.0\n        curve: linear\n",
+            "      trim_start: 0\n      trim_end: 0.25\n      trim_offset:\n        from: 0.0\n        to: 1.0\n        curve: linear\n",
+        );
+        let shifted_scene = compile_scene(&shifted_yaml)?;
+        let first = compile_scene_frame(&shifted_scene, 0)?;
+        let last = compile_scene_frame(&shifted_scene, 4)?;
+        assert_ne!(first, last);
+        Ok(())
+    }
+
+    #[test]
+    fn svg_path_trim_path_validation_rejects_out_of_range_values() {
+        let base = "\
+canvas:
+  width: 16
+  height: 16
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+elements:
+  - id: line
+    range: [0, 1]
+    pos: [0, 0]
+    dim: [16, 16]
+    shape:
+      type: svg_path
+      data: \"M 0 0 L 10 10\"
+      stroke: { color: \"#ffffff\", width: 1 }
+";
+        for bad in [
+            "      trim_start: 1.5\n",
+            "      trim_end: -0.1\n",
+            "      trim_offset: 2.0\n",
+            "      trim_end:\n        from: 0.0\n        to: 1.2\n        curve: linear\n",
+            "      trim_start:\n        keyframes:\n          - {frame: 0, value: 0.5, ease_out: linear}\n          - {frame: 0, value: 0.4, ease_out: linear}\n",
+        ] {
+            let yaml = format!("{base}{bad}");
+            assert!(
+                compile_scene(&yaml).is_err(),
+                "invalid trim channel must fail loudly: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_fallback_fonts_render_missing_glyph_via_fallback_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ttf_parser::Face;
+        let primary =
+            std::path::Path::new("/usr/share/fonts/liberation/LiberationSans-Regular.ttf");
+        let fallback = std::path::Path::new("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf");
+        if !primary.is_file() || !fallback.is_file() {
+            return Ok(());
+        }
+        let primary_bytes = std::fs::read(primary)?;
+        let fallback_bytes = std::fs::read(fallback)?;
+        let primary_face = Face::parse(&primary_bytes, 0)?;
+        let fallback_face = Face::parse(&fallback_bytes, 0)?;
+        let mut symbol = None;
+        for code in 0x2000_u32..0x2700_u32 {
+            if let Some(ch) = char::from_u32(code) {
+                if primary_face.glyph_index(ch).is_none() && fallback_face.glyph_index(ch).is_some()
+                {
+                    symbol = Some(ch);
+                    break;
+                }
+            }
+        }
+        let Some(symbol) = symbol else {
+            return Ok(());
+        };
+        let content = format!("A{symbol}B");
+        let base_dir = std::path::Path::new("/");
+        let compile = |with_fallback: bool| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let fallback_line = if with_fallback {
+                format!("      fallback_fonts: [\"{}\"]\n", fallback.display())
+            } else {
+                String::new()
+            };
+            let yaml = format!(
+                "canvas:\n  width: 160\n  height: 64\n  fps: 30/1\n  frames: 1\n  background: \"#000000\"\nelements:\n  - id: glyphs\n    range: [0, 1]\n    pos: [0, 0]\n    dim: [160, 64]\n    shape:\n      type: text\n      content: \"{content}\"\n      font_path: \"{}\"\n{fallback_line}      font_size: 32\n      color: \"#ffffff\"\n      overflow: clip\n    fill: \"#ffffff\"\n",
+                primary.display()
+            );
+            let scene = crate::compile_scene_with_base_dir(&yaml, base_dir)?;
+            let program = compile_scene_frame(&scene, 0)?;
+            Ok(rastr_backend::execute_frame(&program)?)
+        };
+        let with_fallback = compile(true)?;
+        let with_fallback_again = compile(true)?;
+        let without_fallback = compile(false)?;
+        assert_eq!(
+            with_fallback, with_fallback_again,
+            "fallback render must be deterministic"
+        );
+        let lit = |pixels: &[u8]| -> usize {
+            pixels
+                .chunks_exact(3)
+                .filter(|pixel| pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0)
+                .count()
+        };
+        assert!(
+            lit(&with_fallback) > lit(&without_fallback),
+            "fallback_fonts must render the glyph missing from the primary font"
+        );
         Ok(())
     }
 }

@@ -27,7 +27,7 @@ use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
     CompileError, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
 };
-use rastr_ir::v2::{OpV2, ResourcePoolV2, decode_rbc_v2, encode_rbc_v2};
+use rastr_ir::v2::{OpV2, PostOpV2, ResourcePoolV2, decode_rbc_v2, encode_rbc_v2};
 use rastr_ir::{RseqWriter, asm, decode_rbc, decode_rseq, disasm, encode_rbc, read_rseq_file};
 use rastr_ir::{decode_rseq_v2, encode_rseq_v2};
 use std::fs::{self, File};
@@ -822,7 +822,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             .compile_frame(0)
             .map_err(|error| format!("failed to compile `{}`: {error}", input.display()))?;
         let mut summary = format!(
-            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_meshes {}\nframe0_luts {}\nframe0_curves {}\npost_effects {}\n",
+            "ir v0.2\ncanvas {}x{}\nfps {}/{}\nframes {}\nbackground #{:02x}{:02x}{:02x}\nexpanded {}\nframe0_ops {}\nframe0_textures {}\nframe0_meshes {}\nframe0_luts {}\nframe0_curves {}\nframe0_shaders {}\npost_effects {}\n",
             scene.width,
             scene.height,
             scene.fps.num,
@@ -839,6 +839,7 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
             compiler.pool().meshes.len(),
             compiler.pool().luts.len(),
             compiler.pool().curves.len(),
+            compiler.pool().shaders.len(),
             scene.post_effects.len()
         );
         summary.push_str(&rastr_compiler::post_effect_plan_lines(&scene.post_effects));
@@ -871,6 +872,41 @@ fn cmd_compile_v2(options: CompileOptions<'_>) -> Result<(), String> {
                         mesh.material.emissive,
                         mesh.opacity,
                         mesh.depth_test
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for op in &program.ops {
+            match op {
+                OpV2::DrawCustom3D(draw) => {
+                    let shader_stage = compiler
+                        .pool()
+                        .shader(draw.shader)
+                        .map(|shader| shader.stage.token())
+                        .unwrap_or("missing");
+                    summary.push_str(&format!(
+                        "custom_shader_3d slot={} stage={shader_stage} instances={} seed={} bounds_min={:?} bounds_max={:?} size_world={:?} speed={:?} params={:?} depth_test={}\n",
+                        draw.shader,
+                        draw.instances,
+                        draw.seed,
+                        draw.bounds_min,
+                        draw.bounds_max,
+                        draw.size_world,
+                        draw.speed,
+                        draw.params,
+                        draw.depth_test
+                    ));
+                }
+                OpV2::PostOp(PostOpV2::CustomShader { shader_id, params }) => {
+                    let shader_stage = compiler
+                        .pool()
+                        .shader(*shader_id)
+                        .map(|shader| shader.stage.token())
+                        .unwrap_or("missing");
+                    summary.push_str(&format!(
+                        "custom_shader_post slot={} stage={shader_stage} params={:?} inputs=t_color,t_depth,t_velocity,s_input uniforms=[resolution,frame_index,fps,cam_pos,fov_deg,near,far,params[4]] gpu_only=true\n",
+                        shader_id, params
                     ));
                 }
                 _ => {}

@@ -11,24 +11,26 @@
 
 use rastr_ir::FrameHeader;
 use rastr_ir::post::srgb_rgb_to_linear;
+use rastr_ir::shader::{ShaderStageV2, ShaderV2};
 use rastr_ir::v2::{
     AmbientLightV2, BlendMode as BlendModeV2, CameraV2, ColorSpace, CurveLutV2,
-    DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, Lut3DV2,
-    MaskMode as MaskModeV2, MatteMode, MeshV2, OpV2, PbrMaterialV2, PixelFormat, PostOpV2,
-    ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
+    DEFAULT_SHADOW_MAP_SIZE, DirectionalLightV2, DrawCustom3DV2, DrawMesh3DV2, DrawQuad3DV2,
+    LightingV2, Lut3DV2, MaskMode as MaskModeV2, MatteMode, MeshV2, OpV2, PbrMaterialV2,
+    PixelFormat, PostOpV2, ProgramV2, ResourcePoolV2, TextureV2, ToneMapMode,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::assets::{
-    CompileAssets, load_video_frame, render_decoded_image, render_image, render_svg_path,
-    video_source_frame,
+    CompileAssets, load_video_frame, render_decoded_image, render_image, video_source_frame,
 };
 use crate::camera_optics::{FocusMode, ShutterMode, ToneMap};
 use crate::composite::{
     FitMode, RgbaBuffer, SamplingMode, ShapeSpec, effect_padding, shape_contains,
 };
-use crate::effects::{BlendMode, EffectSpec, apply_rgba_effect, effects_are_noop};
+use crate::effects::{
+    BlendMode, CustomShaderStage, EffectSpec, apply_rgba_effect, effects_are_noop,
+};
 use crate::eval::{ResolvedElement, SimulatedElement, evaluate_scene_simulated, is_active};
 use crate::expand::{ExpandedElement, expand};
 use crate::layers3d::resolve_world_matrices;
@@ -62,6 +64,7 @@ pub struct V2SceneCompiler {
     lut3d_by_hash: BTreeMap<[u8; 32], u32>,
     curve_by_hash: BTreeMap<[u8; 32], u32>,
     mesh_by_hash: BTreeMap<[u8; 32], u32>,
+    shader_by_hash: BTreeMap<[u8; 32], u32>,
     source_cache: BTreeMap<[u8; 32], CachedQuad>,
 }
 
@@ -82,6 +85,7 @@ impl V2SceneCompiler {
             lut3d_by_hash: BTreeMap::new(),
             curve_by_hash: BTreeMap::new(),
             mesh_by_hash: BTreeMap::new(),
+            shader_by_hash: BTreeMap::new(),
             source_cache: BTreeMap::new(),
         })
     }
@@ -132,8 +136,25 @@ impl V2SceneCompiler {
         let camera_owned = self.scene.camera3d.clone();
         let camera = camera_owned.as_ref();
         let has_linear_grade = self.scene.post_effects.iter().any(is_linear_hdr_grade);
+        let has_custom3d = self
+            .expanded
+            .iter()
+            .any(|element| matches!(element.shape, ShapeSpec::CustomShader3d { .. }));
+        let needs_linear_path = has_linear_grade || has_custom3d;
         let camera_physical = camera.is_some_and(|camera| camera.uses_physical_optics());
-        let uses_physical = camera_physical || (camera.is_some() && has_linear_grade);
+        let uses_physical = camera_physical || (camera.is_some() && needs_linear_path);
+        for element in &self.expanded {
+            if matches!(element.shape, ShapeSpec::CustomShader3d { .. })
+                && (!effects_are_noop(&element.effects)
+                    || element.mask.is_some()
+                    || element.blend != BlendMode::Normal)
+            {
+                return Err(CompileError::InvalidEffect {
+                    id: element.id.clone(),
+                    message: "custom_shader_3d does not support element effects, masks, or non-normal blend modes".to_string(),
+                });
+            }
+        }
         let shutter_mode = camera
             .and_then(|camera| camera.shutter)
             .map_or(ShutterMode::Velocity, |shutter| shutter.mode);
@@ -155,7 +176,7 @@ impl V2SceneCompiler {
                 && camera.tone_map == ToneMap::None
                 && camera.lens.is_none()
                 && camera.bloom.is_none()
-        }) && !has_linear_grade;
+        }) && !needs_linear_path;
         let velocity_shutter = camera
             .and_then(|camera| camera.shutter)
             .filter(|shutter| shutter.mode == ShutterMode::Velocity && shutter.samples > 1);
@@ -182,7 +203,10 @@ impl V2SceneCompiler {
             if !resolved.active || meta.matte_only || resolved.local.opacity <= 0.0 {
                 continue;
             }
-            if matches!(meta.shape, ShapeSpec::Model3d { .. }) {
+            if matches!(
+                meta.shape,
+                ShapeSpec::Model3d { .. } | ShapeSpec::CustomShader3d { .. }
+            ) {
                 continue;
             }
             if matches!(
@@ -277,6 +301,65 @@ impl V2SceneCompiler {
             .collect();
         for (index, id, path) in model_assets {
             mesh_ids[index] = Some(self.intern_mesh3d(&id, &path)?);
+        }
+
+        // Resolve and intern user WGSL shaders referenced by global post
+        // effects (stage: camera) and `custom_shader_3d` element shapes
+        // (stage: scene_3d).
+        let mut camera_shader_ops: Vec<OpV2> = Vec::new();
+        let camera_shader_specs: Vec<(CustomShaderStage, String, [[f64; 4]; 4])> = self
+            .scene
+            .post_effects
+            .iter()
+            .filter_map(|effect| match effect {
+                EffectSpec::CustomShader {
+                    stage,
+                    path,
+                    params,
+                } => Some((*stage, path.clone(), *params)),
+                _ => None,
+            })
+            .collect();
+        for (stage, path, params) in camera_shader_specs {
+            let shader_id = self.intern_shader(&stage, &path)?;
+            camera_shader_ops.push(OpV2::PostOp(PostOpV2::CustomShader { shader_id, params }));
+        }
+        let custom3d_specs: Vec<(String, String, DrawCustom3DV2)> = self
+            .expanded
+            .iter()
+            .filter_map(|meta| match &meta.shape {
+                ShapeSpec::CustomShader3d {
+                    path,
+                    instances,
+                    seed,
+                    bounds_min,
+                    bounds_max,
+                    size_world,
+                    speed,
+                    params,
+                    depth_test,
+                } => Some((
+                    meta.id.clone(),
+                    path.clone(),
+                    DrawCustom3DV2 {
+                        shader: 0,
+                        instances: *instances,
+                        seed: *seed,
+                        bounds_min: *bounds_min,
+                        bounds_max: *bounds_max,
+                        size_world: *size_world,
+                        speed: *speed,
+                        params: *params,
+                        depth_test: *depth_test,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        let mut custom3d_elements: Vec<(String, DrawCustom3DV2)> = Vec::new();
+        for (id, path, mut draw) in custom3d_specs {
+            draw.shader = self.intern_shader(&CustomShaderStage::Scene3D, &path)?;
+            custom3d_elements.push((id, draw));
         }
 
         let mut ops = Vec::new();
@@ -466,6 +549,24 @@ impl V2SceneCompiler {
                         velocity,
                     )?;
                 }
+                for (id, draw) in &custom3d_elements {
+                    let meta = self.expanded.iter().find(|meta| meta.id == *id);
+                    if let Some(meta) = meta {
+                        if is_active(meta.range, sample_time) {
+                            if let Some(state_item) =
+                                simulated.iter().find(|item| item.element.id == *id)
+                            {
+                                if (state_item.element.local.opacity - 1.0).abs() > 1.0e-9 {
+                                    return Err(CompileError::InvalidEffect {
+                                        id: id.clone(),
+                                        message: "custom_shader_3d requires element opacity 1.0 (fold opacity into shader params)".to_string(),
+                                    });
+                                }
+                            }
+                            ops.push(OpV2::DrawCustom3D(draw.clone()));
+                        }
+                    }
+                }
                 ops.push(OpV2::EndShutterSample);
             }
             if emit_velocity && any_velocity {
@@ -525,10 +626,11 @@ impl V2SceneCompiler {
                 }));
             }
             ops.extend(linear_grade_ops.iter().cloned());
+            ops.extend(camera_shader_ops.iter().cloned());
             ops.push(OpV2::PostOp(PostOpV2::ToneMap {
                 mode: map_tone_map(camera_optics.tone_map),
             }));
-        } else if has_linear_grade {
+        } else if needs_linear_path {
             ops.push(OpV2::BeginShutter {
                 samples: 1,
                 background: self.scene.background.0,
@@ -575,8 +677,27 @@ impl V2SceneCompiler {
                     None,
                 )?;
             }
+            for (id, draw) in &custom3d_elements {
+                let meta = self.expanded.iter().find(|meta| meta.id == *id);
+                if let Some(meta) = meta {
+                    if is_active(meta.range, frame_time) {
+                        if let Some(item) =
+                            simulated_center.iter().find(|item| item.element.id == *id)
+                        {
+                            if (item.element.local.opacity - 1.0).abs() > 1.0e-9 {
+                                return Err(CompileError::InvalidEffect {
+                                    id: id.clone(),
+                                    message: "custom_shader_3d requires element opacity 1.0 (fold opacity into shader params)".to_string(),
+                                });
+                            }
+                        }
+                        ops.push(OpV2::DrawCustom3D(draw.clone()));
+                    }
+                }
+            }
             ops.push(OpV2::EndShutterSample);
             ops.extend(linear_grade_ops.iter().cloned());
+            ops.extend(camera_shader_ops.iter().cloned());
             ops.push(OpV2::PostOp(PostOpV2::ToneMap {
                 mode: ToneMapMode::None,
             }));
@@ -626,6 +747,12 @@ impl V2SceneCompiler {
                     None,
                 )?;
             }
+            if !custom3d_elements.is_empty() || !camera_shader_ops.is_empty() {
+                return Err(CompileError::InvalidEffect {
+                    id: "<scene>".to_string(),
+                    message: "custom WGSL shader ops require the linear-HDR physical camera pipeline (add camera3d with tone_map/exposure/lens/bloom or a linear grade)".to_string(),
+                });
+            }
         }
 
         // Fast particle emitters composite in display space after the camera
@@ -635,7 +762,7 @@ impl V2SceneCompiler {
         // Global display post-processing stack (linear-HDR grading ops were
         // emitted before ToneMap above).
         for effect in &self.scene.post_effects {
-            if is_linear_hdr_grade(effect) {
+            if is_linear_hdr_grade(effect) || matches!(effect, EffectSpec::CustomShader { .. }) {
                 continue;
             }
             ops.push(OpV2::PostOp(map_post_effect(effect)?));
@@ -692,6 +819,52 @@ impl V2SceneCompiler {
         let hash = mesh.sha256;
         self.pool.meshes.push(mesh);
         self.mesh_by_hash.insert(hash, pool_id);
+        Ok(pool_id)
+    }
+
+    fn intern_shader(
+        &mut self,
+        stage: &CustomShaderStage,
+        path: &str,
+    ) -> Result<u32, CompileError> {
+        let full_path = self.scene.base_dir.join(path);
+        let source =
+            std::fs::read_to_string(&full_path).map_err(|error| CompileError::InvalidEffect {
+                id: "<custom_shader>".to_string(),
+                message: format!(
+                    "failed to read WGSL shader `{}`: {error}",
+                    full_path.display()
+                ),
+            })?;
+        let stage = match stage {
+            CustomShaderStage::Camera => ShaderStageV2::Camera,
+            CustomShaderStage::Scene3D => ShaderStageV2::Scene3D,
+        };
+        let candidate =
+            ShaderV2::new(0, stage, source).map_err(|error| CompileError::InvalidEffect {
+                id: "<custom_shader>".to_string(),
+                message: format!("invalid WGSL shader `{}`: {error}", full_path.display()),
+            })?;
+        if let Some(existing) = self.shader_by_hash.get(&candidate.sha256) {
+            return Ok(*existing);
+        }
+        let pool_id =
+            u32::try_from(self.pool.shaders.len()).map_err(|_| CompileError::InvalidEffect {
+                id: "<custom_shader>".to_string(),
+                message: "IR v0.2 shader pool exceeds u32 capacity".to_string(),
+            })?;
+        let shader = ShaderV2::new(pool_id, stage, candidate.source).map_err(|error| {
+            CompileError::InvalidEffect {
+                id: "<custom_shader>".to_string(),
+                message: format!(
+                    "failed to intern WGSL shader `{}`: {error}",
+                    full_path.display()
+                ),
+            }
+        })?;
+        let hash = shader.sha256;
+        self.pool.shaders.push(shader);
+        self.shader_by_hash.insert(hash, pool_id);
         Ok(pool_id)
     }
 
@@ -836,6 +1009,10 @@ impl V2SceneCompiler {
                     luma: !luma.is_empty(),
                 })
             }
+            EffectSpec::CustomShader { .. } => Err(CompileError::InvalidEffect {
+                id: "<post_effects>".to_string(),
+                message: "custom_shader post effect is emitted via the GPU linear-HDR shader stage before ToneMap".to_string(),
+            }),
             other => map_post_effect(other),
         }
     }
@@ -1009,10 +1186,12 @@ fn emit_lighting(
     expanded: &[ExpandedElement],
     ops: &mut Vec<OpV2>,
 ) -> Result<(), CompileError> {
-    if !expanded
-        .iter()
-        .any(|element| matches!(element.shape, ShapeSpec::Model3d { .. }))
-    {
+    if !expanded.iter().any(|element| {
+        matches!(
+            element.shape,
+            ShapeSpec::Model3d { .. } | ShapeSpec::CustomShader3d { .. }
+        )
+    }) {
         return Ok(());
     }
     let mut directional: Option<DirectionalLightV2> = None;
@@ -1870,6 +2049,10 @@ fn map_post_effect(effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
             id: "<post_effects>".to_string(),
             message: "linear-light grading effects are only supported as global post_effects in the v0.2 linear-HDR pipeline".to_string(),
         }),
+        EffectSpec::CustomShader { .. } => Err(CompileError::InvalidEffect {
+            id: "<post_effects>".to_string(),
+            message: "custom_shader post effect must be emitted in the linear-HDR stage before tone_map".to_string(),
+        }),
         other => Err(CompileError::InvalidEffect {
             id: "<post_effects>".to_string(),
             message: format!("IR v0.2 post-op emitter does not support effect `{other:?}`"),
@@ -1988,8 +2171,16 @@ fn shape_fingerprint(
             )?;
             format!("video|{path:?}|{start_frame}|{speed:?}|{loop_clip}|{frame_index}")
         }
-        ShapeSpec::SvgPath { data, fill, stroke } => {
-            format!("svg|{data:?}|{fill:?}|{stroke:?}")
+        ShapeSpec::SvgPath {
+            data, fill, stroke, ..
+        } => {
+            let trim = shape.svg_trim_at(local_time, meta.local_range);
+            format!(
+                "svg|{data:?}|{fill:?}|{stroke:?}|{:?}|{:?}|{:?}",
+                trim.start.to_bits(),
+                trim.end.to_bits(),
+                trim.offset.to_bits()
+            )
         }
         ShapeSpec::LinearGradient { start, end, angle } => {
             format!("lingrad|{start:?}|{end:?}|{angle:?}")
@@ -2059,8 +2250,18 @@ fn build_unpadded_source(
         ShapeSpec::Image { path, fit } => {
             render_image(assets, &resolved.id, path, *fit, scaled_dim)
         }
-        ShapeSpec::SvgPath { data, fill, stroke } => {
-            let source = render_svg_path(&resolved.id, data, *fill, *stroke, dim)?;
+        ShapeSpec::SvgPath {
+            data, fill, stroke, ..
+        } => {
+            let trim = meta.shape.svg_trim_at(local_time, meta.local_range);
+            let source = crate::assets::render_svg_path_trimmed(
+                &resolved.id,
+                data,
+                *fill,
+                *stroke,
+                dim,
+                trim,
+            )?;
             Ok(resample_if_needed(source, scaled_w, scaled_h))
         }
         ShapeSpec::Video {
@@ -2091,6 +2292,10 @@ fn build_unpadded_source(
         ShapeSpec::Model3d { .. } => Err(CompileError::InvalidShape {
             id: resolved.id.clone(),
             message: "IR v0.2 emitter does not support model3d shapes".to_string(),
+        }),
+        ShapeSpec::CustomShader3d { .. } => Err(CompileError::InvalidShape {
+            id: resolved.id.clone(),
+            message: "custom_shader_3d elements do not rasterize a 2D source texture".to_string(),
         }),
         _ => {
             let mut buffer = RgbaBuffer::new(original_w, original_h);
@@ -3274,5 +3479,259 @@ elements:
         let mid = crate::composite::soft_sprite_alpha(0.25);
         let rim = crate::composite::soft_sprite_alpha(0.81);
         assert!(center > mid && mid > rim && rim > 0.0);
+    }
+    const TEST_CAMERA_WGSL: &str = r#"
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_velocity: texture_2d<f32>;
+@group(0) @binding(4) var s_input: sampler;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = clamp(vec2<i32>(floor(pos.xy)), vec2<i32>(0), vec2<i32>(uniforms.resolution) - vec2<i32>(1));
+    let c = textureLoad(t_color, px, 0);
+    return vec4<f32>(c.rgb * uniforms.params[0].x, c.a);
+}
+"#;
+
+    const TEST_SCENE3D_WGSL: &str = r#"
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    resolution: vec4<f32>,
+    planes: vec4<f32>,
+    bounds_min: vec4<f32>,
+    bounds_max: vec4<f32>,
+    seed: vec4<u32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    shadow_bounds: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Scene3DUniforms;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var s_shadow: sampler_comparison;
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) seed: f32,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(uniforms.params[0].rgb, length(uv) + world_pos.x * 0.0 + view_z * 0.0 + seed * 0.0);
+}
+"#;
+
+    fn shader_scene_yaml(base_dir: &std::path::Path) -> String {
+        format!(
+            "canvas:\n  width: 64\n  height: 64\n  fps: 30/1\n  frames: 2\n  background: \"#0a0d14\"\ncamera3d:\n  pos: [0.0, 1.55, 5.2]\n  target: [0.0, 0.15, 0.0]\n  up: [0.0, 1.0, 0.0]\n  fov_deg: 40.0\n  near: 0.1\n  far: 100.0\n  tone_map: aces_filmic\nlights:\n  - type: directional\n    dir: [0.45, 1.0, 0.35]\n    color: \"#fff4e0\"\n    intensity: 2.6\n    cast_shadow: true\n    shadow_map_size: 128\n  - type: ambient\n    color: \"#8fa8d8\"\n    intensity: 0.28\npost_effects:\n  - type: custom_shader\n    stage: camera\n    path: shaders/camera.wgsl\n    params:\n      - [0.75, 0.0, 0.0, 0.0]\nelements:\n  - id: sphere\n    range: [0, 2]\n    pos: [0, 0]\n    dim: [64, 64]\n    shape:\n      type: model3d\n      path: \"{}\"\n      material:\n        base_color: \"#ffc76b\"\n        metallic: 1.0\n        roughness: 0.16\n    transform3d:\n      pos: [0.0, -0.2, 0.0]\n      scale: [0.8, 0.8, 0.8]\n  - id: particles\n    range: [0, 2]\n    pos: [0, 0]\n    dim: [64, 64]\n    shape:\n      type: custom_shader_3d\n      stage: scene_3d\n      path: shaders/particles.wgsl\n      instances: 24\n      seed: 20261227\n      bounds_min: [-1.5, -1.0, -1.0]\n      bounds_max: [1.5, 1.5, 1.5]\n      size_world: 0.1\n      speed: 0.25\n      depth_test: true\n      params:\n        - [1.0, 0.82, 0.55, 1.6]\n",
+            base_dir.join("sphere.obj").display()
+        )
+    }
+
+    #[test]
+    fn custom_shader_emits_pool_shaders_camera_post_and_scene3d_draw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = grading_temp_dir("custom-shader")?;
+        std::fs::create_dir_all(dir.join("shaders"))?;
+        std::fs::write(dir.join("shaders/camera.wgsl"), TEST_CAMERA_WGSL)?;
+        std::fs::write(dir.join("shaders/particles.wgsl"), TEST_SCENE3D_WGSL)?;
+        let sphere = std::fs::read_to_string("../../examples/assets/sphere.obj")?;
+        std::fs::write(dir.join("sphere.obj"), sphere)?;
+        let yaml = shader_scene_yaml(&dir);
+        let scene = crate::compile_scene_with_base_dir(&yaml, &dir)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let program0 = compiler.compile_frame(0)?;
+        let program1 = compiler.compile_frame(1)?;
+        let pool = compiler.pool();
+        assert_eq!(pool.shaders.len(), 2, "camera + scene_3d shaders interned");
+        assert_eq!(pool.shaders[0].stage.token(), "camera");
+        assert_eq!(pool.shaders[1].stage.token(), "scene_3d");
+        let mut draw_custom = 0;
+        let mut camera_post = 0;
+        for op in &program0.ops {
+            match op {
+                OpV2::DrawCustom3D(draw) => {
+                    draw_custom += 1;
+                    assert_eq!(draw.shader, 1);
+                    assert_eq!(draw.instances, 24);
+                    assert!(draw.depth_test);
+                }
+                OpV2::PostOp(PostOpV2::CustomShader { shader_id, params }) => {
+                    camera_post += 1;
+                    assert_eq!(*shader_id, 0);
+                    assert_eq!(params[0][0], 0.75);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(draw_custom, 1, "scene_3d particle draw emitted once");
+        assert_eq!(camera_post, 1, "camera custom shader post emitted once");
+        // Camera shader runs after grading ops and before ToneMap.
+        let tone_index = program0
+            .ops
+            .iter()
+            .position(|op| matches!(op, OpV2::PostOp(PostOpV2::ToneMap { .. })))
+            .ok_or("missing ToneMap")?;
+        let custom_index = program0
+            .ops
+            .iter()
+            .position(|op| matches!(op, OpV2::PostOp(PostOpV2::CustomShader { .. })))
+            .ok_or("missing CustomShader")?;
+        assert!(
+            custom_index < tone_index,
+            "camera shader must run before ToneMap"
+        );
+        // Frame index changes only the header, not the shader pool.
+        assert_eq!(program1.header.frame_index, 1);
+        // Round trip through RBC and RIR.
+        let bytes = rastr_ir::v2::encode_rbc_v2(&program0)?;
+        assert_eq!(rastr_ir::v2::decode_rbc_v2(&bytes)?, program0);
+        let text = rastr_ir::v2::disasm_v2(&program0);
+        assert!(text.contains("draw_custom3d 1 24 20261227 "), "{text}");
+        assert!(text.contains("postop custom_shader 0 "), "{text}");
+        assert_eq!(rastr_ir::v2::asm_v2(&text)?, program0);
+        // Pool validates (naga shader contracts) and program references resolve.
+        pool.validate()?;
+        program0.validate_references(pool)?;
+        // Plan output names both custom shader stages and math contract.
+        let plan = crate::lower::post_effect_plan_lines(&scene.post_effects);
+        assert!(plan.contains("custom_shader stage camera"), "{plan}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_shader_failures_are_loud_and_actionable() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = grading_temp_dir("custom-shader-fail")?;
+        std::fs::create_dir_all(dir.join("shaders"))?;
+        let sphere = std::fs::read_to_string("../../examples/assets/sphere.obj")?;
+        std::fs::write(dir.join("sphere.obj"), sphere)?;
+        let base_yaml = shader_scene_yaml(&dir);
+
+        // 1. Syntax error in WGSL.
+        std::fs::write(dir.join("shaders/camera.wgsl"), "fn broken( {")?;
+        std::fs::write(dir.join("shaders/particles.wgsl"), TEST_SCENE3D_WGSL)?;
+        let scene = crate::compile_scene_with_base_dir(&base_yaml, &dir)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let err = match compiler.compile_frame(0) {
+            Ok(_) => return Err("WGSL syntax error must fail loudly".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            err.contains("invalid WGSL shader"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Missing fs_main entry point.
+        let missing_entry = TEST_CAMERA_WGSL.replace("fn fs_main", "fn other_entry");
+        std::fs::write(dir.join("shaders/camera.wgsl"), missing_entry)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let err = match compiler.compile_frame(0) {
+            Ok(_) => return Err("missing fs_main must fail loudly".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            err.contains("missing required fragment entry point `fs_main`"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Wrong binding count.
+        let wrong_bindings = r#"
+@group(0) @binding(0) var<uniform> uniforms: vec4<f32>;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return uniforms;
+}
+"#;
+        std::fs::write(dir.join("shaders/camera.wgsl"), wrong_bindings)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let err = match compiler.compile_frame(0) {
+            Ok(_) => return Err("wrong binding count must fail loudly".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            err.contains("wrong binding count"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Oversized shader source.
+        let oversized =
+            "//".to_string() + &"x".repeat(rastr_ir::shader::MAX_SHADER_SOURCE_BYTES + 16);
+        std::fs::write(dir.join("shaders/camera.wgsl"), oversized)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let err = match compiler.compile_frame(0) {
+            Ok(_) => return Err("oversized shader must fail loudly".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("exceeding the"), "unexpected error: {err}");
+
+        // 5. stage: scene_3d declared in post_effects is rejected by validation.
+        std::fs::write(dir.join("shaders/camera.wgsl"), TEST_CAMERA_WGSL)?;
+        let wrong_stage = base_yaml.replace("stage: camera", "stage: scene_3d");
+        let err = match crate::compile_scene_with_base_dir(&wrong_stage, &dir) {
+            Ok(_) => return Err("scene_3d stage in post_effects must fail loudly".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            err.contains("not valid in post_effects") || err.contains("stage"),
+            "unexpected error: {err}"
+        );
+
+        // 6. CPU-only execution of custom shader ops fails loudly with UnsupportedV2Op.
+        let scene = crate::compile_scene_with_base_dir(&base_yaml, &dir)?;
+        let mut compiler = V2SceneCompiler::new(&scene)?;
+        let program = compiler.compile_frame(0)?;
+        let err = match rastr_backend::execute_frame_v2(&program, compiler.pool()) {
+            Ok(_) => return Err("CPU-only custom shader execution must fail loudly".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            err.contains("not supported by the CPU executor"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    #[test]
+    fn shipped_example_wgsl_shaders_validate_against_their_stage_contracts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (path, stage) in [
+            (
+                "../../examples/shaders/crt_scanlines.wgsl",
+                rastr_ir::shader::ShaderStageV2::Camera,
+            ),
+            (
+                "../../examples/shaders/depth_fog.wgsl",
+                rastr_ir::shader::ShaderStageV2::Camera,
+            ),
+            (
+                "../../examples/shaders/bokeh_particles.wgsl",
+                rastr_ir::shader::ShaderStageV2::Scene3D,
+            ),
+        ] {
+            let source = std::fs::read_to_string(path)?;
+            let shader = rastr_ir::shader::ShaderV2::new(0, stage, source)
+                .map_err(|error| format!("{path}: {error}"))?;
+            shader.validate()?;
+        }
+        Ok(())
     }
 }

@@ -261,6 +261,12 @@ fn execute_frame_v2_inner(
                     &mut canvas,
                 )?;
             }
+            OpV2::DrawCustom3D(_) => {
+                return Err(BackendError::UnsupportedV2Op {
+                    op_index,
+                    op: "draw_custom3d (scene_3d custom WGSL shader, requires --features gpu)",
+                });
+            }
             OpV2::PostOp(post) => match post {
                 PostOpV2::VelocityMotionBlur {
                     shutter_angle_deg,
@@ -392,6 +398,12 @@ fn execute_frame_v2_inner(
                         })?;
                     apply_curves_hdr(&mut state.hdr, curve, *luma)
                         .map_err(|message| BackendError::V2State { op_index, message })?;
+                }
+                PostOpV2::CustomShader { .. } => {
+                    return Err(BackendError::UnsupportedV2Op {
+                        op_index,
+                        op: "custom_shader (camera stage custom WGSL shader, requires --features gpu)",
+                    });
                 }
                 PostOpV2::ToneMap { mode } => {
                     let Some(state) = accum.take() else {
@@ -757,15 +769,17 @@ fn write_premultiplied_to_canvas(canvas: &mut Canvas, pixels: &[[f64; 4]]) {
 
 pub(crate) struct CameraFrame {
     pub(crate) pos: [f64; 3],
-    right: [f64; 3],
-    true_up: [f64; 3],
-    forward: [f64; 3],
-    focal: f64,
-    near: f64,
-    far: f64,
-    width: usize,
-    height: usize,
-    aspect: f64,
+    pub(crate) right: [f64; 3],
+    pub(crate) true_up: [f64; 3],
+    pub(crate) forward: [f64; 3],
+    pub(crate) focal: f64,
+    pub(crate) near: f64,
+    pub(crate) far: f64,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) aspect: f64,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fov_deg: f64,
 }
 
 impl CameraFrame {
@@ -819,6 +833,7 @@ impl CameraFrame {
             width,
             height,
             aspect,
+            fov_deg: camera.fov_deg,
         })
     }
 

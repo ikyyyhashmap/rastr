@@ -12,6 +12,7 @@
 //!
 //! See `specs/ir-v0.2.md` for the normative specification.
 
+pub use crate::shader::{MAX_SHADER_SOURCE_BYTES, ShaderStageV2, ShaderV2};
 use crate::{FrameHeader, IrError, Rational};
 use sha2::{Digest, Sha256};
 
@@ -63,6 +64,15 @@ pub const OPCODE_V2_SET_VELOCITY: u8 = 0x0D;
 pub const OPCODE_V2_SET_LIGHTING: u8 = 0x0E;
 /// Opcode tag for [`OpV2::DrawMesh3D`].
 pub const OPCODE_V2_DRAW_MESH3D: u8 = 0x0F;
+/// Opcode tag for [`OpV2::DrawCustom3D`].
+pub const OPCODE_V2_DRAW_CUSTOM3D: u8 = 0x10;
+
+/// Maximum number of instances allowed in one [`OpV2::DrawCustom3D`].
+pub const MAX_CUSTOM3D_INSTANCES: u32 = 4096;
+/// Maximum vertex count allowed in one [`OpV2::DrawCustom3D`].
+pub const MAX_CUSTOM3D_VERTICES: u32 = 4096;
+/// Number of `vec4<f32>` parameter slots exposed to custom shaders.
+pub const SHADER_PARAM_SLOTS: usize = 4;
 
 /// Minimum supported directional shadow-map edge length in texels.
 pub const MIN_SHADOW_MAP_SIZE: u32 = 32;
@@ -688,6 +698,20 @@ pub enum PostOpV2 {
         /// Lateral aberration strength in `[0, 1]` (0 = identity).
         strength: f64,
     },
+    /// User WGSL shader in the `camera` stage operating on the linear-HDR
+    /// accumulation buffer with 3D-aware G-buffer inputs (`t_color`,
+    /// `t_depth`, `t_velocity`, `s_input`, `uniforms`).
+    ///
+    /// Requires an active shutter accumulation and an available `wgpu` GPU
+    /// backend; CPU-only execution fails loudly with
+    /// `BackendError::UnsupportedV2Op`.
+    CustomShader {
+        /// Pool slot in [`ResourcePoolV2::shaders`] (must be stage `camera`).
+        shader_id: u32,
+        /// Up to four `vec4<f32>` uniform parameter slots exposed to the
+        /// shader.
+        params: [[f64; 4]; 4],
+    },
 }
 
 /// A perspective-projected textured or solid quad in world space.
@@ -772,6 +796,36 @@ pub struct PbrMaterialV2 {
     pub emissive: [f64; 3],
 }
 
+/// Instanced custom-shaded 3D billboard geometry using a `scene_3d` WGSL
+/// shader from [`ResourcePoolV2::shaders`].
+///
+/// The backend draws `instances` instanced quads (two triangles each) through
+/// the shared 3D camera projection, `Depth32Float` Z-buffer, lighting state,
+/// and shadow map used by [`DrawMesh3DV2`]. The vertex stage deterministically
+/// hashes each instance index with the op seed and `t = frame_index / fps` to
+/// produce camera-facing world-space billboards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawCustom3DV2 {
+    /// Shader pool slot in [`ResourcePoolV2::shaders`] (stage `scene_3d`).
+    pub shader: u32,
+    /// Total instance count (`1..=MAX_CUSTOM3D_INSTANCES`).
+    pub instances: u32,
+    /// Deterministic hashing seed.
+    pub seed: u64,
+    /// World-space particle bounds minimum (`min < max` per axis).
+    pub bounds_min: [f64; 3],
+    /// World-space particle bounds maximum (`min < max` per axis).
+    pub bounds_max: [f64; 3],
+    /// Billboard half-size in world units (`> 0`).
+    pub size_world: f64,
+    /// Closed-form drift speed in world units per second (`>= 0`).
+    pub speed: f64,
+    /// Up to four `vec4<f32>` uniform parameter slots exposed to the shader.
+    pub params: [[f64; 4]; 4],
+    /// When true, depth-test against the shared `Depth32Float` Z-buffer.
+    pub depth_test: bool,
+}
+
 /// Rasterizes a content-addressed triangle mesh with a GGX metallic/roughness
 /// PBR material.
 #[derive(Debug, Clone, PartialEq)]
@@ -850,6 +904,9 @@ pub enum OpV2 {
     SetLighting(LightingV2),
     /// Rasterizes a triangle mesh with metallic/roughness PBR shading.
     DrawMesh3D(DrawMesh3DV2),
+    /// Renders instanced depth-tested 3D billboards with a `scene_3d` custom
+    /// WGSL shader.
+    DrawCustom3D(DrawCustom3DV2),
     /// Composites another render target onto the active canvas.
     CompositeTarget {
         /// Source target identifier.
@@ -971,6 +1028,16 @@ impl ProgramV2 {
                         });
                     }
                     validate_mesh_draw(op_index, mesh)?;
+                }
+                OpV2::DrawCustom3D(draw) => {
+                    if !lighting_set {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: "draw_custom3d requires a preceding set_lighting instruction"
+                                .to_string(),
+                        });
+                    }
+                    validate_custom3d_draw(op_index, draw)?;
                 }
                 OpV2::PushTarget => {
                     if target_depth >= MAX_TARGET_DEPTH {
@@ -1099,6 +1166,46 @@ impl ProgramV2 {
                         message: format!(
                             "draw_mesh3d references missing mesh pool slot {}",
                             mesh.mesh
+                        ),
+                    });
+                }
+            }
+            if let OpV2::DrawCustom3D(draw) = op {
+                let Some(shader) = pool.shader(draw.shader) else {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_custom3d references missing shader pool slot {}",
+                            draw.shader
+                        ),
+                    });
+                };
+                if shader.stage != crate::shader::ShaderStageV2::Scene3D {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "draw_custom3d shader slot {} has stage `{}`, expected `scene_3d`",
+                            draw.shader,
+                            shader.stage.token()
+                        ),
+                    });
+                }
+            }
+            if let OpV2::PostOp(PostOpV2::CustomShader { shader_id, .. }) = op {
+                let Some(shader) = pool.shader(*shader_id) else {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "custom_shader references missing shader pool slot {shader_id}"
+                        ),
+                    });
+                };
+                if shader.stage != crate::shader::ShaderStageV2::Camera {
+                    return Err(IrError::InvalidOpV2 {
+                        op_index,
+                        message: format!(
+                            "custom_shader shader slot {shader_id} has stage `{}`, expected `camera`",
+                            shader.stage.token()
                         ),
                     });
                 }
@@ -1388,6 +1495,66 @@ fn validate_mesh_draw(op_index: usize, mesh: &DrawMesh3DV2) -> Result<(), IrErro
     Ok(())
 }
 
+fn validate_custom3d_draw(op_index: usize, draw: &DrawCustom3DV2) -> Result<(), IrError> {
+    if draw.instances == 0 || draw.instances > MAX_CUSTOM3D_INSTANCES {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_custom3d instances {} must be within 1..={MAX_CUSTOM3D_INSTANCES}",
+                draw.instances
+            ),
+        });
+    }
+    if !draw.size_world.is_finite() || draw.size_world <= 0.0 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_custom3d size_world must be finite and > 0, found {}",
+                draw.size_world
+            ),
+        });
+    }
+    if !draw.speed.is_finite() || draw.speed < 0.0 {
+        return Err(IrError::InvalidOpV2 {
+            op_index,
+            message: format!(
+                "draw_custom3d speed must be finite and >= 0, found {}",
+                draw.speed
+            ),
+        });
+    }
+    for axis in 0..3 {
+        if !draw.bounds_min[axis].is_finite() || !draw.bounds_max[axis].is_finite() {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!("draw_custom3d bounds axis {axis} must be finite"),
+            });
+        }
+        if draw.bounds_min[axis] >= draw.bounds_max[axis] {
+            return Err(IrError::InvalidOpV2 {
+                op_index,
+                message: format!(
+                    "draw_custom3d bounds_min[{axis}]={} must be < bounds_max[{axis}]={}",
+                    draw.bounds_min[axis], draw.bounds_max[axis]
+                ),
+            });
+        }
+    }
+    for (group, slot) in draw.params.iter().enumerate() {
+        for (channel, value) in slot.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(IrError::InvalidOpV2 {
+                    op_index,
+                    message: format!(
+                        "draw_custom3d params[{group}][{channel}] must be finite, found {value}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> {
     let values: Vec<f64> = match post_op {
         PostOpV2::Invert { amount } => vec![*amount],
@@ -1548,6 +1715,21 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
                 });
             }
             vec![*strength]
+        }
+        PostOpV2::CustomShader { params, .. } => {
+            for (group, slot) in params.iter().enumerate() {
+                for (channel, value) in slot.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "custom_shader params[{group}][{channel}] must be finite, found {value}"
+                            ),
+                        });
+                    }
+                }
+            }
+            Vec::new()
         }
     };
     for value in values {
@@ -1720,6 +1902,15 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
             out.push(16);
             write_f64(out, *strength);
         }
+        PostOpV2::CustomShader { shader_id, params } => {
+            out.push(17);
+            write_u32(out, *shader_id);
+            for slot in params {
+                for value in slot {
+                    write_f64(out, *value);
+                }
+            }
+        }
     }
 }
 
@@ -1888,6 +2079,16 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
         16 => Ok(PostOpV2::ChromaticAberration {
             strength: read_f(cursor, "chromatic_aberration strength")?,
         }),
+        17 => {
+            let shader_id = cursor.read_u32("custom_shader shader_id")?;
+            let mut params = [[0.0_f64; 4]; 4];
+            for slot in &mut params {
+                for value in slot.iter_mut() {
+                    *value = read_f(cursor, "custom_shader params")?;
+                }
+            }
+            Ok(PostOpV2::CustomShader { shader_id, params })
+        }
         other => Err(IrError::InvalidOpV2 {
             op_index,
             message: format!("unknown post_op tag {other}"),
@@ -2488,6 +2689,8 @@ pub struct ResourcePoolV2 {
     pub luts: Vec<Lut3DV2>,
     /// 1D curve LUT resources indexed by pool slot.
     pub curves: Vec<CurveLutV2>,
+    /// User WGSL shader resources indexed by pool slot.
+    pub shaders: Vec<ShaderV2>,
 }
 
 impl ResourcePoolV2 {
@@ -2543,6 +2746,14 @@ impl ResourcePoolV2 {
         usize::try_from(id)
             .ok()
             .and_then(|slot| self.curves.get(slot))
+    }
+
+    /// Returns the WGSL shader at pool slot `id`, if present.
+    #[must_use]
+    pub fn shader(&self, id: u32) -> Option<&ShaderV2> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|slot| self.shaders.get(slot))
     }
 
     /// Validates every resource and enforces `id == slot index` invariants.
@@ -2621,6 +2832,20 @@ impl ResourcePoolV2 {
                 });
             }
             curve.validate()?;
+        }
+        for (slot, shader) in self.shaders.iter().enumerate() {
+            let expected = u32::try_from(slot).map_err(|_| IrError::InvalidResourceV2 {
+                message: "shader pool exceeds u32 slot indices".to_string(),
+            })?;
+            if shader.id != expected {
+                return Err(IrError::InvalidResourceV2 {
+                    message: format!(
+                        "shader slot {slot} has id {}, expected {expected}",
+                        shader.id
+                    ),
+                });
+            }
+            shader.validate()?;
         }
         Ok(())
     }
@@ -2803,6 +3028,26 @@ pub fn encode_rbc_v2(program: &ProgramV2) -> Result<Vec<u8>, IrError> {
                 }
                 out.push(mesh.opacity);
                 out.push(u8::from(mesh.depth_test));
+            }
+            OpV2::DrawCustom3D(draw) => {
+                out.push(OPCODE_V2_DRAW_CUSTOM3D);
+                write_u32(&mut out, draw.shader);
+                write_u32(&mut out, draw.instances);
+                write_u64(&mut out, draw.seed);
+                for value in draw.bounds_min {
+                    write_f64(&mut out, value);
+                }
+                for value in draw.bounds_max {
+                    write_f64(&mut out, value);
+                }
+                write_f64(&mut out, draw.size_world);
+                write_f64(&mut out, draw.speed);
+                for slot in &draw.params {
+                    for value in slot {
+                        write_f64(&mut out, *value);
+                    }
+                }
+                out.push(u8::from(draw.depth_test));
             }
             OpV2::CompositeTarget {
                 source,
@@ -3148,6 +3393,53 @@ pub fn decode_rbc_v2(bytes: &[u8]) -> Result<ProgramV2, IrError> {
                     depth_test,
                 })
             }
+            OPCODE_V2_DRAW_CUSTOM3D => {
+                let shader = cursor.read_u32("draw_custom3d shader")?;
+                let instances = cursor.read_u32("draw_custom3d instances")?;
+                let seed = cursor.read_u64("draw_custom3d seed")?;
+                let bounds_min = [
+                    cursor.read_f64("draw_custom3d bounds_min.x")?,
+                    cursor.read_f64("draw_custom3d bounds_min.y")?,
+                    cursor.read_f64("draw_custom3d bounds_min.z")?,
+                ];
+                let bounds_max = [
+                    cursor.read_f64("draw_custom3d bounds_max.x")?,
+                    cursor.read_f64("draw_custom3d bounds_max.y")?,
+                    cursor.read_f64("draw_custom3d bounds_max.z")?,
+                ];
+                let size_world = cursor.read_f64("draw_custom3d size_world")?;
+                let speed = cursor.read_f64("draw_custom3d speed")?;
+                let mut params = [[0.0_f64; 4]; 4];
+                for slot in &mut params {
+                    for value in slot.iter_mut() {
+                        *value = cursor.read_f64("draw_custom3d params")?;
+                    }
+                }
+                let depth_byte = cursor.read_u8("draw_custom3d depth_test")?;
+                let depth_test = match depth_byte {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(IrError::InvalidOpV2 {
+                            op_index,
+                            message: format!(
+                                "draw_custom3d depth_test byte {other} must be 0 or 1"
+                            ),
+                        });
+                    }
+                };
+                OpV2::DrawCustom3D(DrawCustom3DV2 {
+                    shader,
+                    instances,
+                    seed,
+                    bounds_min,
+                    bounds_max,
+                    size_world,
+                    speed,
+                    params,
+                    depth_test,
+                })
+            }
             OPCODE_V2_PUSH_TARGET => OpV2::PushTarget,
             OPCODE_V2_POP_TARGET => OpV2::PopTarget,
             OPCODE_V2_POST_OP => OpV2::PostOp(decode_post_op(&mut cursor, op_index)?),
@@ -3377,6 +3669,29 @@ pub fn disasm_v2(program: &ProgramV2) -> String {
                 ));
                 out.push('\n');
             }
+            OpV2::DrawCustom3D(draw) => {
+                out.push_str(&format!(
+                    "draw_custom3d {} {} {}",
+                    draw.shader, draw.instances, draw.seed
+                ));
+                for value in draw.bounds_min {
+                    out.push_str(&format!(" {value:?}"));
+                }
+                for value in draw.bounds_max {
+                    out.push_str(&format!(" {value:?}"));
+                }
+                out.push_str(&format!(" {:?} {:?}", draw.size_world, draw.speed));
+                for slot in &draw.params {
+                    for value in slot {
+                        out.push_str(&format!(" {value:?}"));
+                    }
+                }
+                out.push_str(if draw.depth_test {
+                    " depth_on\n"
+                } else {
+                    " depth_off\n"
+                });
+            }
             OpV2::CompositeTarget {
                 source,
                 blend,
@@ -3509,6 +3824,15 @@ fn format_post_op(post_op: &PostOpV2) -> String {
         PostOpV2::FilmGrain { amount } => format!("postop film_grain {amount:?}"),
         PostOpV2::ChromaticAberration { strength } => {
             format!("postop chromatic_aberration {strength:?}")
+        }
+        PostOpV2::CustomShader { shader_id, params } => {
+            let mut out = format!("postop custom_shader {shader_id}");
+            for slot in params {
+                for value in slot {
+                    out.push_str(&format!(" {value:?}"));
+                }
+            }
+            out
         }
     }
 }
@@ -4004,6 +4328,60 @@ fn parse_op(tokens: &[&str], line: usize) -> Result<OpV2, IrError> {
                 depth_test,
             }))
         }
+        "draw_custom3d" => {
+            expect_token_count(
+                tokens,
+                4 + 6 + 2 + 16 + 1,
+                line,
+                "draw_custom3d <shader_id> <instances> <seed> <min x y z> <max x y z> <size_world> <speed> <16 params> <depth_on|depth_off>",
+            )?;
+            let shader = parse_u32(tokens[1], line, "draw_custom3d shader")?;
+            let instances = parse_u32(tokens[2], line, "draw_custom3d instances")?;
+            let seed = parse_u64(tokens[3], line, "draw_custom3d seed")?;
+            let mut bounds_min = [0.0_f64; 3];
+            let mut bounds_max = [0.0_f64; 3];
+            for (index, value) in bounds_min.iter_mut().enumerate() {
+                *value = parse_f64(tokens[4 + index], line, "draw_custom3d bounds_min")?;
+            }
+            for (index, value) in bounds_max.iter_mut().enumerate() {
+                *value = parse_f64(tokens[7 + index], line, "draw_custom3d bounds_max")?;
+            }
+            let size_world = parse_f64(tokens[10], line, "draw_custom3d size_world")?;
+            let speed = parse_f64(tokens[11], line, "draw_custom3d speed")?;
+            let mut params = [[0.0_f64; 4]; 4];
+            for (group, slot) in params.iter_mut().enumerate() {
+                for (channel, value) in slot.iter_mut().enumerate() {
+                    *value = parse_f64(
+                        tokens[12 + group * 4 + channel],
+                        line,
+                        "draw_custom3d params",
+                    )?;
+                }
+            }
+            let depth_test = match tokens[28] {
+                "depth_on" => true,
+                "depth_off" => false,
+                other => {
+                    return Err(text_error(
+                        line,
+                        format!(
+                            "unknown draw_custom3d depth test token `{other}` (expected depth_on or depth_off)"
+                        ),
+                    ));
+                }
+            };
+            Ok(OpV2::DrawCustom3D(DrawCustom3DV2 {
+                shader,
+                instances,
+                seed,
+                bounds_min,
+                bounds_max,
+                size_world,
+                speed,
+                params,
+                depth_test,
+            }))
+        }
         "composite_target" => {
             expect_token_count(
                 tokens,
@@ -4189,6 +4567,26 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
             Ok(PostOpV2::ChromaticAberration {
                 strength: parse_f64(tokens[2], line, "chromatic_aberration strength")?,
             })
+        }
+        "custom_shader" => {
+            expect_token_count(
+                tokens,
+                19,
+                line,
+                "postop custom_shader <shader_id> <16 params f64>",
+            )?;
+            let shader_id = parse_u32(tokens[2], line, "custom_shader shader_id")?;
+            let mut params = [[0.0_f64; 4]; 4];
+            for (group, slot) in params.iter_mut().enumerate() {
+                for (channel, value) in slot.iter_mut().enumerate() {
+                    *value = parse_f64(
+                        tokens[3 + group * 4 + channel],
+                        line,
+                        "custom_shader params",
+                    )?;
+                }
+            }
+            Ok(PostOpV2::CustomShader { shader_id, params })
         }
         "curves" => {
             expect_token_count(tokens, 4, line, "postop curves <lut_id> <true|false>")?;
@@ -5389,5 +5787,249 @@ mod tests {
             program.validate_references(&ResourcePoolV2::default()),
             Err(IrError::InvalidOpV2 { op_index: 1, .. })
         ));
+    }
+    const TEST_CAMERA_SHADER: &str = r#"
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_velocity: texture_2d<f32>;
+@group(0) @binding(4) var s_input: sampler;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(uniforms.resolution);
+    let px = clamp(vec2<i32>(floor(pos.xy)), vec2<i32>(0), dims - vec2<i32>(1));
+    let base = textureLoad(t_color, px, 0);
+    return vec4<f32>(base.rgb * uniforms.params[0].x, base.a);
+}
+"#;
+
+    const TEST_SCENE3D_SHADER: &str = r#"
+struct Scene3DUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    resolution: vec4<f32>,
+    planes: vec4<f32>,
+    bounds_min: vec4<f32>,
+    bounds_max: vec4<f32>,
+    seed: vec4<u32>,
+    ambient: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    basis_right: vec4<f32>,
+    basis_up: vec4<f32>,
+    basis_fwd: vec4<f32>,
+    shadow_bounds: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Scene3DUniforms;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var s_shadow: sampler_comparison;
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) view_z: f32,
+    @location(3) seed: f32,
+) -> @location(0) vec4<f32> {
+    let r = length(uv);
+    let p = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
+    return vec4<f32>(uniforms.params[0].rgb, r + view_z + seed + p.w * 0.0);
+}
+"#;
+
+    fn sample_custom3d(shader: u32) -> DrawCustom3DV2 {
+        DrawCustom3DV2 {
+            shader,
+            instances: 64,
+            seed: 0x1234_5678_9abc_def0,
+            bounds_min: [-2.0, -1.0, -2.0],
+            bounds_max: [2.0, 1.0, 2.0],
+            size_world: 0.25,
+            speed: 0.4,
+            params: [
+                [0.5, 0.5, 0.5, 1.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+            ],
+            depth_test: true,
+        }
+    }
+
+    #[test]
+    fn shader_pool_validates_camera_and_scene3d_contracts() -> Result<(), IrError> {
+        let camera = ShaderV2::new(0, ShaderStageV2::Camera, TEST_CAMERA_SHADER.to_string())?;
+        let scene = ShaderV2::new(1, ShaderStageV2::Scene3D, TEST_SCENE3D_SHADER.to_string())?;
+        let pool = ResourcePoolV2 {
+            shaders: vec![camera, scene],
+            ..ResourcePoolV2::default()
+        };
+        pool.validate()?;
+        // Content-addressed ID changes when source or stage changes.
+        let same = ShaderV2::new(1, ShaderStageV2::Scene3D, TEST_SCENE3D_SHADER.to_string())?;
+        assert_eq!(same.sha256, pool.shaders[1].sha256);
+        let wrong_stage = ShaderV2::new(1, ShaderStageV2::Camera, TEST_SCENE3D_SHADER.to_string());
+        assert!(wrong_stage.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shader_pool_rejects_bad_sources_loudly() {
+        // Syntax error.
+        assert!(ShaderV2::new(0, ShaderStageV2::Camera, "fn broken( {".to_string()).is_err());
+        // Missing fs_main.
+        let missing_entry = r#"
+@group(0) @binding(0) var<uniform> uniforms: vec4<f32>;
+@fragment
+fn other(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> { return pos; }
+"#;
+        assert!(ShaderV2::new(0, ShaderStageV2::Camera, missing_entry.to_string()).is_err());
+        // Missing fs_main but valid fragment entry point name mismatch.
+        let no_entry = "const X: f32 = 1.0;";
+        assert!(ShaderV2::new(0, ShaderStageV2::Camera, no_entry.to_string()).is_err());
+        // Wrong binding count (camera shader missing t_velocity / s_input).
+        let wrong_bindings = r#"
+struct CameraUniforms {
+    resolution: vec2<f32>,
+    frame_index: u32,
+    fps: f32,
+    cam_pos: vec3<f32>,
+    fov_deg: f32,
+    near: f32,
+    far: f32,
+    params: array<vec4<f32>, 4>,
+};
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+@group(0) @binding(1) var t_color: texture_2d<f32>;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(t_color, vec2<i32>(0), 0);
+}
+"#;
+        assert!(ShaderV2::new(0, ShaderStageV2::Camera, wrong_bindings.to_string()).is_err());
+        // Oversized shader.
+        let oversized = "a".repeat(MAX_SHADER_SOURCE_BYTES + 1);
+        assert!(ShaderV2::new(0, ShaderStageV2::Camera, oversized).is_err());
+        // Storage buffer capability is rejected.
+        let storage = r#"
+@group(0) @binding(0) var<storage, read_write> data: array<f32>;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(data[0]);
+}
+"#;
+        assert!(ShaderV2::new(0, ShaderStageV2::Camera, storage.to_string()).is_err());
+        // Wrong stage shader rejected at reference validation.
+        let camera = match ShaderV2::new(0, ShaderStageV2::Camera, TEST_CAMERA_SHADER.to_string()) {
+            Ok(shader) => shader,
+            Err(_) => return,
+        };
+        let pool = ResourcePoolV2 {
+            shaders: vec![camera],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawCustom3D(sample_custom3d(0)),
+            ],
+        };
+        assert!(matches!(
+            program.validate_references(&pool),
+            Err(IrError::InvalidOpV2 { op_index: 1, .. })
+        ));
+        // PostOp custom_shader requires a camera-stage shader.
+        let scene = match ShaderV2::new(0, ShaderStageV2::Scene3D, TEST_SCENE3D_SHADER.to_string())
+        {
+            Ok(shader) => shader,
+            Err(_) => return,
+        };
+        let scene_pool = ResourcePoolV2 {
+            shaders: vec![scene],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [0, 0, 0],
+                },
+                OpV2::EndShutterSample,
+                OpV2::PostOp(PostOpV2::CustomShader {
+                    shader_id: 0,
+                    params: [[0.0; 4]; 4],
+                }),
+            ],
+        };
+        assert!(matches!(
+            program.validate_references(&scene_pool),
+            Err(IrError::InvalidOpV2 { op_index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn draw_custom3d_and_custom_shader_round_trip_rbc_and_rir() -> Result<(), IrError> {
+        let camera = ShaderV2::new(0, ShaderStageV2::Camera, TEST_CAMERA_SHADER.to_string())?;
+        let scene = ShaderV2::new(1, ShaderStageV2::Scene3D, TEST_SCENE3D_SHADER.to_string())?;
+        let pool = ResourcePoolV2 {
+            shaders: vec![camera, scene],
+            ..ResourcePoolV2::default()
+        };
+        let program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [10, 20, 30],
+                },
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawCustom3D(sample_custom3d(1)),
+                OpV2::EndShutterSample,
+                OpV2::PostOp(PostOpV2::CustomShader {
+                    shader_id: 0,
+                    params: [
+                        [0.25, 0.5, 0.75, 1.0],
+                        [2.0, 0.0, 0.0, 0.0],
+                        [0.0; 4],
+                        [0.0; 4],
+                    ],
+                }),
+            ],
+        };
+        program.validate_references(&pool)?;
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = disasm_v2(&program);
+        assert!(text.contains("draw_custom3d 1 64 "), "{text}");
+        assert!(text.contains("postop custom_shader 0 "), "{text}");
+        let asm = asm_v2(&text)?;
+        assert_eq!(asm, program);
+        // Invalid draw_custom3d params are rejected.
+        let mut bad = sample_custom3d(1);
+        bad.instances = 0;
+        let bad_program = ProgramV2 {
+            header: header(8, 8),
+            ops: vec![
+                OpV2::SetLighting(sample_lighting()),
+                OpV2::DrawCustom3D(bad),
+            ],
+        };
+        assert!(bad_program.validate_references(&pool).is_err());
+        Ok(())
     }
 }
