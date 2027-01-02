@@ -1645,6 +1645,9 @@ fn optics_math_and_render_behavior_are_deterministic() -> Result<(), Box<dyn Err
         focus_mode: FocusMode::Manual,
         focus_target_id: None,
         af_smoothing: 0.0,
+        lens_distortion_k1: 0.0,
+        lens_distortion_k2: 0.0,
+        cos4_vignette: 0.0,
     };
     if thin_lens_coc_mm(35.0, 2.8, 1500.0, 1500.0) != 0.0
         || thin_lens_coc_px(&lens, 1500.0, 1080, 1500.0) != 0.0

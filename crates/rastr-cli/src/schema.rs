@@ -705,6 +705,14 @@ pub(crate) fn scene_schema() -> Value {
                 "strength": { "type": "number", "minimum": 0, "maximum": 1 },
                 "amount": { "type": "number", "minimum": 0, "maximum": 1 }
             }), &[]),
+            tagged_or_compact(&["turbulent_displace"], json!({
+                "seed": { "$ref": "#/$defs/u64" },
+                "frequency": { "type": "number", "exclusiveMinimum": 0, "maximum": 1024 },
+                "octaves": { "type": "integer", "minimum": 1, "maximum": 8 },
+                "persistence": { "type": "number", "minimum": 0, "maximum": 1 },
+                "amplitude_px": { "type": "number", "minimum": 0 },
+                "speed": { "type": "number" }
+            }), &["seed", "frequency", "octaves"]),
             tagged_or_compact(&["sharpen"], json!({
                 "amount": { "type": "number", "minimum": 0, "maximum": 100 }
             }), &[]),
@@ -859,6 +867,13 @@ pub(crate) fn scene_schema() -> Value {
         }),
         &[],
     );
+    let lens_distortion = object(
+        json!({
+            "k1": { "type": "number", "minimum": -1, "maximum": 1 },
+            "k2": { "type": "number", "minimum": -1, "maximum": 1 }
+        }),
+        &[],
+    );
     let lens = object(
         json!({
             "focal_length_mm": { "type": "number", "exclusiveMinimum": 0 },
@@ -868,7 +883,14 @@ pub(crate) fn scene_schema() -> Value {
             "max_coc_px": { "type": "number", "minimum": 0 },
             "focus_mode": { "type": "string", "enum": ["manual", "autofocus_center", "autofocus_target"] },
             "focus_target_id": { "type": "string" },
-            "af_smoothing": { "type": "number", "minimum": 0, "maximum": 1 }
+            "af_smoothing": { "type": "number", "minimum": 0, "maximum": 1 },
+            "lens_distortion": { "$ref": "#/$defs/lens_distortion" },
+            "cos4_vignette": {
+                "oneOf": [
+                    { "type": "boolean" },
+                    { "type": "number", "minimum": 0, "maximum": 1 }
+                ]
+            }
         }),
         &["focal_length_mm", "f_stop"],
     );
@@ -1156,6 +1178,7 @@ pub(crate) fn scene_schema() -> Value {
         ("environment", environment),
         ("dof", dof),
         ("shutter", shutter),
+        ("lens_distortion", lens_distortion),
         ("lens", lens),
         ("bloom", bloom),
         ("camera3d", camera3d),
@@ -1361,6 +1384,18 @@ pub(crate) fn plan_schema() -> Value {
             "focus_target",
         ],
     );
+    let lens_distortion = plan_line(
+        "lens_distortion",
+        2,
+        "^  lens_distortion k1 -?[0-9]+(\\.[0-9]+)? k2 -?[0-9]+(\\.[0-9]+)? cos4_vignette [0-9]+(\\.[0-9]+)? fov_deg camera .+$",
+        json!({
+            "k1": { "type": "number" },
+            "k2": { "type": "number" },
+            "cos4_vignette": { "type": "number" },
+            "fov_deg": { "const": "camera" }
+        }),
+        &["k1", "k2", "cos4_vignette", "fov_deg"],
+    );
     let bloom = plan_line(
         "bloom",
         2,
@@ -1527,6 +1562,7 @@ pub(crate) fn plan_schema() -> Value {
         "shutter",
         "shutter_adaptive",
         "lens",
+        "lens_distortion",
         "bloom",
         "expanded",
         "element",
@@ -1576,6 +1612,7 @@ pub(crate) fn plan_schema() -> Value {
     defs.insert("shutter".to_string(), shutter);
     defs.insert("shutter_adaptive".to_string(), shutter_adaptive);
     defs.insert("lens".to_string(), lens);
+    defs.insert("lens_distortion".to_string(), lens_distortion);
     defs.insert("bloom".to_string(), bloom);
     defs.insert("expanded".to_string(), expanded);
     defs.insert("element".to_string(), element);

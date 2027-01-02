@@ -1850,6 +1850,66 @@ impl GpuExecutorV2 {
                             };
                             state.hdr_front = new_front;
                         }
+                        PostOpV2::LensDistortion {
+                            k1,
+                            k2,
+                            cos4_vignette,
+                            fov_deg,
+                        } => {
+                            let Some(state) = accum.as_ref() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message:
+                                        "lens_distortion requires an active shutter accumulation"
+                                            .to_string(),
+                                });
+                            };
+                            if state.count == 0 {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "lens_distortion requires at least one shutter sample"
+                                        .to_string(),
+                                });
+                            }
+                            let hdr = self.scratch_tex(
+                                w,
+                                h,
+                                wgpu::TextureFormat::Rgba16Float,
+                                state.hdr_front,
+                            );
+                            let next_slot = if state.hdr_front == 5 { 6 } else { 5 };
+                            // Pick a scratch slot distinct from live accum depth slots 2/3.
+                            let out =
+                                self.scratch_tex(w, h, wgpu::TextureFormat::Rgba16Float, next_slot);
+                            let mut params = Vec::with_capacity(16);
+                            for value in [
+                                *k1 as f32,
+                                *k2 as f32,
+                                *cos4_vignette as f32,
+                                *fov_deg as f32,
+                            ] {
+                                params.extend_from_slice(&value.to_le_bytes());
+                            }
+                            let out_view = out.view.clone();
+                            self.run_fs(
+                                &mut encoder,
+                                "lens_distortion",
+                                wgsl::LENS_DISTORTION_SHADER,
+                                1,
+                                &params,
+                                &[&hdr.view],
+                                &out_view,
+                                wgpu::TextureFormat::Rgba16Float,
+                                false,
+                            )?;
+                            let Some(state) = accum.as_mut() else {
+                                return Err(BackendError::V2State {
+                                    op_index,
+                                    message: "lens_distortion lost accumulation state".to_string(),
+                                });
+                            };
+                            state.hdr_front = next_slot;
+                        }
                         PostOpV2::Exposure { ev } => {
                             let Some(state) = accum.as_mut() else {
                                 return Err(BackendError::V2State {
@@ -2210,6 +2270,7 @@ impl GpuExecutorV2 {
                                 post,
                                 scratch_base,
                                 header.frame_index,
+                                header.rate,
                             )?;
                             self.clear_color_only(
                                 &mut encoder,
@@ -4184,6 +4245,7 @@ impl GpuExecutorV2 {
         post: &PostOpV2,
         scratch_base: usize,
         frame_index: u64,
+        rate: rastr_ir::Rational,
     ) -> Result<(), BackendError> {
         let f16 = wgpu::TextureFormat::Rgba16Float;
         let a = self.scratch_tex(w, h, f16, scratch_base);
@@ -4245,6 +4307,44 @@ impl GpuExecutorV2 {
                     encoder,
                     "chromatic_aberration",
                     wgsl::CHROMATIC_ABERRATION_SHADER,
+                    1,
+                    &params,
+                    &[&a.view],
+                    &b.view,
+                    f16,
+                    false,
+                )?;
+                b
+            }
+            PostOpV2::TurbulentDisplace {
+                seed,
+                frequency,
+                octaves,
+                persistence,
+                amplitude_px,
+                speed,
+            } => {
+                let b = self.scratch_tex(w, h, f16, scratch_base + 1);
+                let cycles = rastr_ir::post::turbulent_frame_phase(frame_index, rate, *speed)
+                    .map_err(BackendError::Gpu)?;
+                let (seed_x, seed_y) = rastr_ir::post::turbulent_field_seeds(*seed);
+                let mut params = Vec::with_capacity(32);
+                for value in [
+                    *frequency as f32,
+                    *octaves as f32,
+                    *persistence as f32,
+                    *amplitude_px as f32,
+                    cycles as f32,
+                    f32::from_bits(seed_x),
+                    f32::from_bits(seed_y),
+                    0.0_f32,
+                ] {
+                    params.extend_from_slice(&value.to_le_bytes());
+                }
+                self.run_fs(
+                    encoder,
+                    "turbulent_displace",
+                    wgsl::TURBULENT_DISPLACE_SHADER,
                     1,
                     &params,
                     &[&a.view],
@@ -4537,6 +4637,7 @@ impl GpuExecutorV2 {
             PostOpV2::VelocityMotionBlur { .. }
             | PostOpV2::Dof { .. }
             | PostOpV2::Bloom { .. }
+            | PostOpV2::LensDistortion { .. }
             | PostOpV2::Exposure { .. }
             | PostOpV2::ToneMap { .. }
             | PostOpV2::ColorGrade { .. }

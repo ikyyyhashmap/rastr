@@ -1,0 +1,33 @@
+# Group B: warm disc plus the same shared badge asset as group A.
+canvas:
+  width: 160
+  height: 90
+  fps: 24/1
+  frames: 16
+  background: "#2c1420"
+camera3d:
+  pos: [0.0, 0.0, 100.0]
+  target: [0.0, 0.0, 0.0]
+  up: [0.0, 1.0, 0.0]
+  fov_deg: 45.0
+  near: 0.1
+  far: 500.0
+elements:
+  - id: disc
+    range: [0, 16]
+    pos:
+      from: [96, 40]
+      to: [56, 40]
+      ease: linear
+    dim: [40, 40]
+    fill: "#db6f2a"
+    shape:
+      type: ellipse
+  - id: badge
+    range: [0, 16]
+    pos: [12, 50]
+    dim: [24, 24]
+    shape:
+      type: image
+      path: ../../assets/shared_badge.png
+      fit: contain

@@ -18,9 +18,9 @@ use crate::pbr::{self, SHADOW_BIAS, SHADOW_NORMAL_OFFSET, ShadowFrame};
 use rastr_ir::color::WorkingSpace;
 use rastr_ir::post::{
     HdrBuffer, apply_bloom_hdr, apply_color_grade_hdr, apply_curves_hdr, apply_display_post_op,
-    apply_dof_hdr, apply_exposure, apply_hue_curves_hdr, apply_lut3d_hdr_with_interpolation,
-    apply_velocity_motion_blur_hdr, display_rgba_to_hdr, linear_to_srgb, srgb_rgb_to_linear,
-    tonemap_hdr_to_srgb,
+    apply_dof_hdr, apply_exposure, apply_hue_curves_hdr, apply_lens_distortion_hdr,
+    apply_lut3d_hdr_with_interpolation, apply_velocity_motion_blur_hdr, display_rgba_to_hdr,
+    linear_to_srgb, srgb_rgb_to_linear, tonemap_hdr_to_srgb,
 };
 use rastr_ir::v2::{
     BlendMode, CameraV2, DrawMesh3DV2, DrawQuad3DV2, LightingV2, MAX_TARGET_DEPTH, MaskMode,
@@ -375,6 +375,29 @@ fn execute_frame_v2_inner(
                     }
                     apply_bloom_hdr(&mut state.hdr, *threshold, *soft_knee, *intensity, *octaves);
                 }
+                PostOpV2::LensDistortion {
+                    k1,
+                    k2,
+                    cos4_vignette,
+                    fov_deg,
+                } => {
+                    let Some(state) = accum.as_mut() else {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "lens_distortion requires an active shutter accumulation"
+                                .to_string(),
+                        });
+                    };
+                    if state.count == 0 {
+                        return Err(BackendError::V2State {
+                            op_index,
+                            message: "lens_distortion requires at least one shutter sample"
+                                .to_string(),
+                        });
+                    }
+                    apply_lens_distortion_hdr(&mut state.hdr, *k1, *k2, *cos4_vignette, *fov_deg)
+                        .map_err(|message| BackendError::V2State { op_index, message })?;
+                }
                 PostOpV2::Exposure { ev } => {
                     let Some(state) = accum.as_mut() else {
                         return Err(BackendError::V2State {
@@ -508,6 +531,7 @@ fn execute_frame_v2_inner(
                         height,
                         post,
                         program.header.frame_index,
+                        program.header.rate,
                     )
                     .map_err(|message| BackendError::V2State { op_index, message })?;
                     write_premultiplied_to_canvas(&mut canvas, &rgba);

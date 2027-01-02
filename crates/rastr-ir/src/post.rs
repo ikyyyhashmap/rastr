@@ -6,9 +6,18 @@
 //! fixed-iteration IEEE-754 helpers so results are deterministic across
 //! machines.
 
+use crate::Rational;
 use crate::color::{HslQualifier, hsl_qualifier_key};
 use crate::lut::{LutInterpolation, sample_curve_table};
 use crate::v2::{CurveLutV2, HueCurveLutV2, Lut3DV2, PostOpV2, ToneMapMode};
+
+/// Maximum accepted magnitude for the Brown-Conrady radial coefficients
+/// `k1` and `k2`.
+pub const MAX_LENS_DISTORTION_COEFFICIENT: f64 = 1.0;
+/// Maximum accepted noise frequency for [`PostOpV2::TurbulentDisplace`].
+pub const MAX_TURBULENT_DISPLACE_FREQUENCY: f64 = 1024.0;
+/// Maximum accepted FBM octave count for [`PostOpV2::TurbulentDisplace`].
+pub const MAX_TURBULENT_DISPLACE_OCTAVES: u32 = 8;
 
 const PI: f64 = std::f64::consts::PI;
 const HALF_PI: f64 = PI / 2.0;
@@ -822,6 +831,329 @@ fn apply_chromatic_aberration(pixels: &mut [[f64; 4]], width: usize, height: usi
     }
 }
 
+/// Validates Brown-Conrady radial lens distortion and natural `cos^4`
+/// vignette parameters.
+///
+/// `k1` and `k2` must be finite and within `[-1, 1]`, `cos4_vignette` must be
+/// finite and within `[0, 1]`, and `fov_deg` must be finite and within
+/// `(0, 180)`.
+pub fn validate_lens_distortion_params(
+    k1: f64,
+    k2: f64,
+    cos4_vignette: f64,
+    fov_deg: f64,
+) -> Result<(), String> {
+    if !k1.is_finite()
+        || !(-MAX_LENS_DISTORTION_COEFFICIENT..=MAX_LENS_DISTORTION_COEFFICIENT).contains(&k1)
+    {
+        return Err(format!(
+            "lens_distortion k1 must be finite and within [-1, 1], found {k1}"
+        ));
+    }
+    if !k2.is_finite()
+        || !(-MAX_LENS_DISTORTION_COEFFICIENT..=MAX_LENS_DISTORTION_COEFFICIENT).contains(&k2)
+    {
+        return Err(format!(
+            "lens_distortion k2 must be finite and within [-1, 1], found {k2}"
+        ));
+    }
+    if !cos4_vignette.is_finite() || !(0.0..=1.0).contains(&cos4_vignette) {
+        return Err(format!(
+            "lens_distortion cos4_vignette must be finite and within [0, 1], found {cos4_vignette}"
+        ));
+    }
+    if !fov_deg.is_finite() || fov_deg <= 0.0 || fov_deg >= 180.0 {
+        return Err(format!(
+            "lens_distortion fov_deg must be finite and within (0, 180), found {fov_deg}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates deterministic turbulent displacement parameters.
+///
+/// `frequency` must be finite and within `(0, 1024]`, `octaves` within
+/// `[1, 8]`, `persistence` within `[0, 1]`, `amplitude_px` finite and `>= 0`,
+/// and `speed` finite.
+pub fn validate_turbulent_displace_params(
+    frequency: f64,
+    octaves: u32,
+    persistence: f64,
+    amplitude_px: f64,
+    speed: f64,
+) -> Result<(), String> {
+    if !frequency.is_finite() || frequency <= 0.0 || frequency > MAX_TURBULENT_DISPLACE_FREQUENCY {
+        return Err(format!(
+            "turbulent_displace frequency must be finite and within (0, {MAX_TURBULENT_DISPLACE_FREQUENCY}], found {frequency}"
+        ));
+    }
+    if octaves == 0 || octaves > MAX_TURBULENT_DISPLACE_OCTAVES {
+        return Err(format!(
+            "turbulent_displace octaves must be within [1, {MAX_TURBULENT_DISPLACE_OCTAVES}], found {octaves}"
+        ));
+    }
+    if !persistence.is_finite() || !(0.0..=1.0).contains(&persistence) {
+        return Err(format!(
+            "turbulent_displace persistence must be finite and within [0, 1], found {persistence}"
+        ));
+    }
+    if !amplitude_px.is_finite() || amplitude_px < 0.0 {
+        return Err(format!(
+            "turbulent_displace amplitude_px must be finite and >= 0, found {amplitude_px}"
+        ));
+    }
+    if !speed.is_finite() {
+        return Err(format!(
+            "turbulent_displace speed must be finite, found {speed}"
+        ));
+    }
+    Ok(())
+}
+
+/// Applies opt-in Brown-Conrady radial lens distortion and natural `cos^4`
+/// vignette in place to a linear-HDR accumulation buffer.
+///
+/// For each destination pixel center offset `(dx, dy)` from the buffer center
+/// with normalized radius `r_norm = clamp(|(dx, dy)| / half_diagonal, 0, 1)`:
+///
+/// - radial distortion maps the destination normalized radius to the source
+///   scale `scale = 1 + k1 * r_norm^2 + k2 * r_norm^4` and resamples the
+///   premultiplied linear RGBA source at `center + (dx, dy) * scale` with
+///   clamped bilinear filtering;
+/// - natural vignette defines `theta = atan(r_norm * tan(fov_deg / 2))`,
+///   `cos4 = 1 / (1 + r_norm^2 * tan^2(fov_deg / 2))^2`, and multiplies the
+///   premultiplied linear RGB by `1 + cos4_vignette * (cos4 - 1)`, preserving
+///   alpha.
+///
+/// `k1 == 0 && k2 == 0 && cos4_vignette == 0` returns before touching the
+/// buffer (bit-identical identity). Depth is untouched.
+pub fn apply_lens_distortion_hdr(
+    buffer: &mut HdrBuffer,
+    k1: f64,
+    k2: f64,
+    cos4_vignette: f64,
+    fov_deg: f64,
+) -> Result<(), String> {
+    validate_lens_distortion_params(k1, k2, cos4_vignette, fov_deg)?;
+    if k1 == 0.0 && k2 == 0.0 && cos4_vignette == 0.0 {
+        return Ok(());
+    }
+    let width = buffer.width;
+    let height = buffer.height;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let cx = width as f64 * 0.5;
+    let cy = height as f64 * 0.5;
+    let max_r = (cx * cx + cy * cy).max(1.0e-9).sqrt();
+    let (sin_half, cos_half) = sin_cos_deg(fov_deg * 0.5);
+    let tan_half = sin_half / cos_half;
+    let tan_sq = tan_half * tan_half;
+    let distort = k1 != 0.0 || k2 != 0.0;
+    let source = if distort {
+        buffer.rgba.clone()
+    } else {
+        Vec::new()
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let radius = (dx * dx + dy * dy).sqrt();
+            let r_norm = (radius / max_r).clamp(0.0, 1.0);
+            let r2 = r_norm * r_norm;
+            let mut pixel = if distort {
+                let scale = 1.0 + k1 * r2 + k2 * r2 * r2;
+                sample_premultiplied_bilinear(
+                    &source,
+                    width,
+                    height,
+                    cx + dx * scale,
+                    cy + dy * scale,
+                )
+            } else {
+                buffer.rgba[index]
+            };
+            if cos4_vignette > 0.0 {
+                let denom = 1.0 + r2 * tan_sq;
+                let cos4 = 1.0 / (denom * denom);
+                let factor = 1.0 + cos4_vignette * (cos4 - 1.0);
+                pixel[0] *= factor;
+                pixel[1] *= factor;
+                pixel[2] *= factor;
+            }
+            buffer.rgba[index] = pixel;
+        }
+    }
+    Ok(())
+}
+
+/// Folds a `u64` turbulent displacement seed into the `u32` integer hash seed.
+///
+/// Mirrors the film-grain frame seed folding: the low 32 bits are XORed with
+/// the high 32 bits multiplied by `0x9e3779b9` (wrapping).
+#[must_use]
+pub fn turbulent_seed_u32(seed: u64) -> u32 {
+    let low = seed as u32;
+    let high = (seed >> 32) as u32;
+    low ^ high.wrapping_mul(0x9e37_79b9)
+}
+
+/// Derives the two decorrelated `u32` field seeds used by the turbulent
+/// displacement noise from the integer `seed`.
+///
+/// The X field uses `turbulent_seed_u32(seed)`; the Y field uses the same
+/// `mix32` avalanche applied to `seed_x ^ 0x68bc21eb`.
+#[must_use]
+pub fn turbulent_field_seeds(seed: u64) -> (u32, u32) {
+    let seed_x = turbulent_seed_u32(seed);
+    let seed_y = mix32(seed_x ^ 0x68bc_21eb);
+    (seed_x, seed_y)
+}
+
+/// Returns the deterministic turbulent displacement evolution in noise cycles
+/// for integer `frame_index` at rational frame rate `rate`:
+/// `frame_index * speed / (rate.num / rate.den)`.
+///
+/// `speed == 0` always yields `0` without consulting the frame rate. A
+/// non-zero `speed` with `rate.num == 0` fails loudly instead of dividing by
+/// zero.
+pub fn turbulent_frame_phase(frame_index: u64, rate: Rational, speed: f64) -> Result<f64, String> {
+    if !speed.is_finite() {
+        return Err(format!(
+            "turbulent_displace speed must be finite, found {speed}"
+        ));
+    }
+    if speed == 0.0 {
+        return Ok(0.0);
+    }
+    if rate.den == 0 {
+        return Err("turbulent_displace requires a non-zero frame rate denominator".to_string());
+    }
+    if rate.num == 0 {
+        return Err(
+            "turbulent_displace with speed != 0 requires a non-zero frame rate numerator"
+                .to_string(),
+        );
+    }
+    let fps = f64::from(rate.num) / f64::from(rate.den);
+    let phase = frame_index as f64 * speed / fps;
+    if !phase.is_finite() {
+        return Err(format!(
+            "turbulent_displace frame phase is not finite (speed {speed})"
+        ));
+    }
+    Ok(phase)
+}
+
+fn turbulent_noise_unit(x: u32, y: u32, seed: u32) -> f64 {
+    let h = mix32(x ^ 0x9e37_79b9);
+    let h = mix32(h ^ y);
+    let h = mix32(h ^ seed);
+    f64::from(h & 0x00ff_ffff) / 16_777_215.0
+}
+
+fn turbulent_value_noise(x: f64, y: f64, seed: u32) -> f64 {
+    let x0f = x.floor();
+    let y0f = y.floor();
+    let fx = x - x0f;
+    let fy = y - y0f;
+    let x0 = (x0f as i64) as i32 as u32;
+    let y0 = (y0f as i64) as i32 as u32;
+    let x1 = x0.wrapping_add(1);
+    let y1 = y0.wrapping_add(1);
+    let n00 = turbulent_noise_unit(x0, y0, seed);
+    let n10 = turbulent_noise_unit(x1, y0, seed);
+    let n01 = turbulent_noise_unit(x0, y1, seed);
+    let n11 = turbulent_noise_unit(x1, y1, seed);
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let v = fy * fy * (3.0 - 2.0 * fy);
+    let top = n00 + (n10 - n00) * u;
+    let bottom = n01 + (n11 - n01) * u;
+    top + (bottom - top) * v
+}
+
+fn turbulent_fbm(x: f64, y: f64, seed: u32, frequency: f64, octaves: u32, persistence: f64) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut norm = 0.0_f64;
+    let mut amplitude = 1.0_f64;
+    let mut freq = frequency;
+    for _ in 0..octaves {
+        sum += amplitude * turbulent_value_noise(x * freq, y * freq, seed);
+        norm += amplitude;
+        amplitude *= persistence;
+        freq *= 2.0;
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+struct TurbulentDisplaceFields {
+    seed: u64,
+    frequency: f64,
+    octaves: u32,
+    persistence: f64,
+    amplitude_px: f64,
+    speed: f64,
+    frame_index: u64,
+    rate: Rational,
+}
+
+/// Applies deterministic integer-seeded turbulent displacement in place to a
+/// premultiplied display-space RGBA buffer.
+///
+/// Two decorrelated value-noise FBM fields produce `(dx, dy)` displacement:
+/// field X is sampled at `(u, v + cycles)` and field Y at `(u + cycles, v)`
+/// where `u, v` are pixel-center UVs in `[0, 1]` and `cycles` is
+/// [`turbulent_frame_phase`]. Each field is normalized by its persistence
+/// amplitude sum and mapped to `(n * 2 - 1) * amplitude_px`. The source is
+/// resampled with clamped bilinear filtering. `amplitude_px == 0` is a
+/// bit-identical identity.
+fn apply_turbulent_displace(
+    pixels: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    fields: &TurbulentDisplaceFields,
+) -> Result<(), String> {
+    let TurbulentDisplaceFields {
+        seed,
+        frequency,
+        octaves,
+        persistence,
+        amplitude_px,
+        speed,
+        frame_index,
+        rate,
+    } = *fields;
+    validate_turbulent_displace_params(frequency, octaves, persistence, amplitude_px, speed)?;
+    if amplitude_px == 0.0 || width == 0 || height == 0 {
+        return Ok(());
+    }
+    let phase = turbulent_frame_phase(frame_index, rate, speed)?;
+    let (seed_x, seed_y) = turbulent_field_seeds(seed);
+    let source = pixels.to_vec();
+    let width_f = width as f64;
+    let height_f = height as f64;
+    for y in 0..height {
+        for x in 0..width {
+            let u = (x as f64 + 0.5) / width_f;
+            let v = (y as f64 + 0.5) / height_f;
+            let nx = turbulent_fbm(u, v + phase, seed_x, frequency, octaves, persistence);
+            let ny = turbulent_fbm(u + phase, v, seed_y, frequency, octaves, persistence);
+            let dx = (nx * 2.0 - 1.0) * amplitude_px;
+            let dy = (ny * 2.0 - 1.0) * amplitude_px;
+            pixels[y * width + x] = sample_premultiplied_bilinear(
+                &source,
+                width,
+                height,
+                x as f64 + 0.5 + dx,
+                y as f64 + 0.5 + dy,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn apply_sharpen(pixels: &mut [[f64; 4]], width: usize, height: usize, amount: f64) {
     if amount <= 0.0 || width == 0 || height == 0 {
         return;
@@ -880,6 +1212,7 @@ pub fn apply_display_post_op(
     height: usize,
     post: &PostOpV2,
     frame_index: u64,
+    rate: Rational,
 ) -> Result<(), String> {
     if pixels.len() != width.saturating_mul(height) {
         return Err(format!(
@@ -942,7 +1275,32 @@ pub fn apply_display_post_op(
         PostOpV2::ChromaticAberration { strength } => {
             apply_chromatic_aberration(pixels, width, height, *strength);
         }
+        PostOpV2::TurbulentDisplace {
+            seed,
+            frequency,
+            octaves,
+            persistence,
+            amplitude_px,
+            speed,
+        } => {
+            apply_turbulent_displace(
+                pixels,
+                width,
+                height,
+                &TurbulentDisplaceFields {
+                    seed: *seed,
+                    frequency: *frequency,
+                    octaves: *octaves,
+                    persistence: *persistence,
+                    amplitude_px: *amplitude_px,
+                    speed: *speed,
+                    frame_index,
+                    rate,
+                },
+            )?;
+        }
         PostOpV2::VelocityMotionBlur { .. }
+        | PostOpV2::LensDistortion { .. }
         | PostOpV2::Dof { .. }
         | PostOpV2::Bloom { .. }
         | PostOpV2::Exposure { .. }
@@ -1025,6 +1383,8 @@ fn display_post_name(post: &PostOpV2) -> &'static str {
         PostOpV2::HslQualifier { .. } => "hsl_qualifier",
         PostOpV2::FilmGrain { .. } => "film_grain",
         PostOpV2::ChromaticAberration { .. } => "chromatic_aberration",
+        PostOpV2::LensDistortion { .. } => "lens_distortion",
+        PostOpV2::TurbulentDisplace { .. } => "turbulent_displace",
         PostOpV2::CustomShader { .. } => "custom_shader",
     }
 }

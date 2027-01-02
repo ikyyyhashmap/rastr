@@ -23,6 +23,7 @@ rastr <COMMAND>
 | Command | Purpose |
 | --- | --- |
 | `compile` | Compile YAML to per-frame `.rbc` / `.ppm`, plan summary, `.rseq`, MP4. |
+| `build` | Build a multi-file `main.yaml` project with per-group incremental `.rseq` cache, linking, optional render/stitch. |
 | `pack` | Pack ordered `.rbc` frames (+ optional WAV) into `.rseq`. |
 | `inspect` | Validate and summarize `.rbc` or `.rseq`. |
 | `render` | Render one `.rbc`, `.rir`, or a `.rseq` frame to PPM/PNG. |
@@ -32,7 +33,7 @@ rastr <COMMAND>
 | `disasm` | Disassemble `.rbc` into canonical `.rir` text. |
 | `scopes` | Compute deterministic headless color scopes JSON from images or IR frames. |
 | `schema` | Export deterministic JSON Schema documents (`scene`, `plan`, `scopes`, or `all`). |
-| `validate`, `plan`, `build` | Reserved stubs; they fail loudly with `not implemented yet`. |
+| `validate`, `plan` | Reserved stubs; they fail loudly with `not implemented yet`. |
 
 ---
 
@@ -182,6 +183,49 @@ rastr compile examples/hello.yaml --emit-rseq out/hello.rseq
   assets, etc. return `failed to compile `<path>`: <detail>` (with element id
   and field context) and exit 1. No partial output is written before validation
   succeeds.
+
+---
+
+## `rastr build`
+
+```text
+rastr build <MAIN.yaml> [--out-dir <DIR>] [--cache-dir <DIR>] [--render] [--gpu] [--stitch [MP4]]
+```
+
+Builds a multi-file project manifest (`main.yaml`) through the compiler+linker:
+each declared group (`groups/<name>/group.yaml`) is compiled at local frames
+`0..N` into a content-addressed `.rseq` cache object, then all active group
+frames are linked into one canvas/fps timeline sharing a deduplicated
+`ResourcePoolV2`. The backend stays a dumb executor; linking is pure
+`rastr-compiler`/`rastr-ir` (`PushTarget` / `PopTarget` / `CompositeTarget`).
+
+| Argument / flag | Required | Description |
+| --- | --- | --- |
+| `<MAIN.yaml>` | yes | Path to the project manifest (`canvas`, `groups`, optional `post_effects`/`audio`/`fx`). |
+| `--cache-dir <DIR>` | no | Per-group `.rseq` cache directory; defaults to `<manifest-dir>/.rastr-cache`. |
+| `--out-dir <DIR>` | no | Writes linked `frame_*.rbc` files (and `frame_*.ppm` with `--render`); when omitted, only cache/link happens. |
+| `--render` | no | Render each linked frame to PPM in `--out-dir`. Requires `--out-dir`. |
+| `--gpu` | no | Execute linked frames on the `wgpu` GPU backend (requires the `gpu` Cargo feature and `--render`, explicit error otherwise). |
+| `--stitch [MP4]` | no | Stitch rendered frames into an MP4 via `ffmpeg`; requires `--render`. With no path, writes `<out-dir>/output.mp4`. |
+
+For each group, stdout prints one deterministic cache line (name, SHA-256 key,
+and `cache hit` vs `cache miss (compiled)`), followed by a deterministic summary:
+
+```text
+group group_a cache_key <sha256> cache miss (compiled)
+group group_b cache_key <sha256> cache hit
+summary groups 2 compiled 1 cached 1 linked_frames 16 frames_compiled 16 pool_textures 4 backend cpu-v2
+```
+
+The cache key hashes the raw `group.yaml` bytes plus every referenced external
+asset (including transitive `.gltf` buffer/image URIs), so editing one group's
+YAML or asset recompiles only that group while untouched groups remain exact
+cache hits with unchanged `.rseq` bytes.
+
+```sh
+rastr build examples/project_demo/main.yaml --out-dir out/project_demo --render --stitch
+rastr build examples/project_demo/main.yaml --out-dir out/project_demo_gpu --render --gpu
+```
 
 ---
 
@@ -552,7 +596,6 @@ and an error containing `not implemented yet`:
 
 - `rastr validate <INPUT.yaml>`
 - `rastr plan <INPUT.yaml>`
-- `rastr build <INPUT.yaml> [-o <OUTPUT>]`
 
 Use `rastr compile <INPUT.yaml> --plan` for the implemented plan summary and
 `rastr compile` for render/build behavior.
@@ -587,6 +630,18 @@ runs are byte-identical. Unknown `--kind` values fail via `clap`.
 rastr schema --kind scopes
 rastr schema --kind all > rastr-schemas.json
 ```
+
+### Wave B CLI notes
+
+- `rastr build <main.yaml>` is implemented (see above); `main.yaml` project
+  manifests use strict `deny_unknown_fields` with `canvas`, `groups`
+  (`path`, `start_frame`, optional `range`/`blend`/`opacity`), optional global
+  `post_effects`, and master `audio`/`fx`.
+- `camera3d.lens` accepts opt-in `lens_distortion: {k1, k2}` and
+  `cos4_vignette` (boolean or strength in `[0, 1]`), both default off.
+- Global `post_effects` accepts `turbulent_displace` (`seed`, `frequency`,
+  `octaves`, optional `persistence`/`amplitude_px`/`speed`), emitted as IR v0.2
+  display post-op tag 21. `lens_distortion` is linear-HDR post-op tag 20.
 
 ### Wave A CLI notes
 

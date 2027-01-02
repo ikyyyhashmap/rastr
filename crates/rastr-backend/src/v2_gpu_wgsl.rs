@@ -714,6 +714,62 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(crate) const LENS_DISTORTION_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> p: vec4<f32>; // k1, k2, cos4_vignette, fov_deg
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+fn lens_sample_bilinear(t: texture_2d<f32>, px: f32, py: f32, dims: vec2<i32>) -> vec4<f32> {
+    let ix = px - 0.5;
+    let iy = py - 0.5;
+    let x0 = floor(ix);
+    let y0 = floor(iy);
+    let fx = ix - x0;
+    let fy = iy - y0;
+    let max_x = max(dims.x - 1, 0);
+    let max_y = max(dims.y - 1, 0);
+    let x0i = i32(x0);
+    let y0i = i32(y0);
+    let c00 = textureLoad(t, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c10 = textureLoad(t, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c01 = textureLoad(t, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let c11 = textureLoad(t, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let top = c00 + (c10 - c00) * fx;
+    let bottom = c01 + (c11 - c01) * fx;
+    return top + (bottom - top) * fy;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let c = pixel_coord(pos, dims);
+    let center_px = textureLoad(t0, c, 0);
+    let cx = f32(dims.x) * 0.5;
+    let cy = f32(dims.y) * 0.5;
+    let max_r = max(sqrt(cx * cx + cy * cy), 1.0e-9);
+    let dx = pos.x - cx;
+    let dy = pos.y - cy;
+    let radius = sqrt(dx * dx + dy * dy);
+    let r_norm = clamp(radius / max_r, 0.0, 1.0);
+    let r2 = r_norm * r_norm;
+    let k1 = p.x;
+    let k2 = p.y;
+    let cos4_vignette = p.z;
+    var sample = center_px;
+    if (k1 != 0.0 || k2 != 0.0) {
+        let scale = 1.0 + k1 * r2 + k2 * r2 * r2;
+        sample = lens_sample_bilinear(t0, cx + dx * scale, cy + dy * scale, dims);
+    }
+    if (cos4_vignette > 0.0) {
+        let tan_half = tan(p.w * 0.5 * 0.017453292519943295);
+        let denom = 1.0 + r2 * tan_half * tan_half;
+        let cos4 = 1.0 / (denom * denom);
+        let factor = 1.0 + cos4_vignette * (cos4 - 1.0);
+        sample = vec4<f32>(sample.rgb * factor, sample.a);
+    }
+    return sample;
+}
+"#;
+
 pub(crate) const BLOOM_BRIGHT_SHADER: &str = r#"
 struct Params { a: vec4<f32> };
 @group(0) @binding(0) var<uniform> p: Params;
@@ -1146,6 +1202,109 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         blue_straight = clamp(blue.b / blue.a, 0.0, 1.0);
     }
     return vec4<f32>(red_straight * alpha, center.g, blue_straight * alpha, alpha);
+}
+"#;
+
+pub(crate) const TURBULENT_DISPLACE_SHADER: &str = r#"
+struct Params {
+    a: vec4<f32>, // frequency, octaves, persistence, amplitude_px
+    b: vec4<f32>, // cycles, bitcast seed_x, bitcast seed_y, 0
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+
+fn turb_mix32(value: u32) -> u32 {
+    var v = value;
+    v = v ^ (v >> 16u);
+    v = v * 0x7feb352du;
+    v = v ^ (v >> 15u);
+    v = v * 0x846ca68bu;
+    v = v ^ (v >> 16u);
+    return v;
+}
+
+fn turb_unit(x: u32, y: u32, seed: u32) -> f32 {
+    var h = turb_mix32(x ^ 0x9e3779b9u);
+    h = turb_mix32(h ^ y);
+    h = turb_mix32(h ^ seed);
+    return f32(h & 0x00ffffffu) / 16777215.0;
+}
+
+fn turb_value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let x0f = floor(x);
+    let y0f = floor(y);
+    let fx = x - x0f;
+    let fy = y - y0f;
+    let x0 = bitcast<u32>(i32(x0f));
+    let y0 = bitcast<u32>(i32(y0f));
+    let x1 = x0 + 1u;
+    let y1 = y0 + 1u;
+    let n00 = turb_unit(x0, y0, seed);
+    let n10 = turb_unit(x1, y0, seed);
+    let n01 = turb_unit(x0, y1, seed);
+    let n11 = turb_unit(x1, y1, seed);
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let v = fy * fy * (3.0 - 2.0 * fy);
+    let top = n00 + (n10 - n00) * u;
+    let bottom = n01 + (n11 - n01) * u;
+    return top + (bottom - top) * v;
+}
+
+fn turb_fbm(x: f32, y: f32, seed: u32, frequency: f32, octaves: u32, persistence: f32) -> f32 {
+    var sum = 0.0;
+    var norm = 0.0;
+    var amp = 1.0;
+    var freq = frequency;
+    for (var i: u32 = 0u; i < octaves; i = i + 1u) {
+        sum = sum + amp * turb_value_noise(x * freq, y * freq, seed);
+        norm = norm + amp;
+        amp = amp * persistence;
+        freq = freq * 2.0;
+    }
+    if (norm > 0.0) {
+        return sum / norm;
+    }
+    return 0.0;
+}
+
+fn turb_sample_bilinear(t: texture_2d<f32>, px: f32, py: f32, dims: vec2<i32>) -> vec4<f32> {
+    let ix = px - 0.5;
+    let iy = py - 0.5;
+    let x0 = floor(ix);
+    let y0 = floor(iy);
+    let fx = ix - x0;
+    let fy = iy - y0;
+    let max_x = max(dims.x - 1, 0);
+    let max_y = max(dims.y - 1, 0);
+    let x0i = i32(x0);
+    let y0i = i32(y0);
+    let c00 = textureLoad(t, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c10 = textureLoad(t, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i, 0, max_y)), 0);
+    let c01 = textureLoad(t, vec2<i32>(clamp(x0i, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let c11 = textureLoad(t, vec2<i32>(clamp(x0i + 1, 0, max_x), clamp(y0i + 1, 0, max_y)), 0);
+    let top = c00 + (c10 - c00) * fx;
+    let bottom = c01 + (c11 - c01) * fx;
+    return top + (bottom - top) * fy;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
+    let frequency = p.a.x;
+    let octaves = u32(p.a.y);
+    let persistence = p.a.z;
+    let amplitude_px = p.a.w;
+    let cycles = p.b.x;
+    let seed_x = bitcast<u32>(p.b.y);
+    let seed_y = bitcast<u32>(p.b.z);
+    let u = pos.x / dims_f.x;
+    let v = pos.y / dims_f.y;
+    let nx = turb_fbm(u, v + cycles, seed_x, frequency, octaves, persistence);
+    let ny = turb_fbm(u + cycles, v, seed_y, frequency, octaves, persistence);
+    let dx = (nx * 2.0 - 1.0) * amplitude_px;
+    let dy = (ny * 2.0 - 1.0) * amplitude_px;
+    return turb_sample_bilinear(t0, pos.x + dx, pos.y + dy, dims);
 }
 "#;
 

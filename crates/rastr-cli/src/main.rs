@@ -17,9 +17,14 @@
 //!   compile YAML into Layer 0 `.rbc` frames (and optional render/audio/stitch).
 //! - `schema [--kind scene|plan|scopes|all]` — print deterministic JSON Schema
 //!   documents for scene YAML, `--plan` line records, and the scopes report.
+//! - `build <main.yaml> [--render] [--out-dir <dir>] [--cache-dir <dir>] [--gpu] [--stitch]`
+//!   — build a multi-file project: compile/load each group's content-addressed
+//!   `.rseq` cache object, link the groups into one IR v0.2 resource pool, and
+//!   optionally write linked `frame_*.rbc`, rendered `.ppm`, and stitched `.mp4`
+//!   output.
 //!
-//! The high-level YAML commands (`validate`, `plan`, `build`) remain stubs that
-//! fail loudly with an explicit not-implemented error.
+//! The high-level YAML commands (`validate`, `plan`) remain stubs that fail
+//! loudly with an explicit not-implemented error.
 
 #![warn(missing_docs)]
 
@@ -29,7 +34,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rastr_cache::{FrameCache, ImageFormat, encode_image};
 use rastr_compiler::emit_v2::V2SceneCompiler;
 use rastr_compiler::{
-    CompileError, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
+    CompileError, ProjectBuild, compile_scene_streaming, compile_scene_with_base_dir, plan_summary,
 };
 use rastr_ir::v2::{OpV2, PostOpV2, ResourcePoolV2, decode_rbc_v2, encode_rbc_v2};
 use rastr_ir::{RseqWriter, asm, decode_rbc, decode_rseq, disasm, encode_rbc, read_rseq_file};
@@ -199,13 +204,30 @@ enum Command {
         /// Path to the YAML source file.
         input: PathBuf,
     },
-    /// Render and encode video output (not implemented yet).
+    /// Build a multi-file project (`main.yaml`): compile/link cached group
+    /// `.rseq` objects, and optionally emit frames and rendered images.
     Build {
-        /// Path to the YAML source file.
+        /// Path to the project `main.yaml` manifest.
         input: PathBuf,
-        /// Optional output path.
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        /// Directory for linked `frame_*.rbc` (and rendered `frame_*.ppm`) output.
+        /// Required with `--render`; when omitted no frames are written.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Directory for per-group `.rseq` cache objects (defaults to
+        /// `<manifest-dir>/.rastr-cache`).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Execute linked IR v0.2 frames on the optional `wgpu` GPU backend
+        /// (requires the `gpu` feature and `--render`).
+        #[arg(long)]
+        gpu: bool,
+        /// Render each linked frame to PPM in `--out-dir` (requires `--out-dir`).
+        #[arg(long)]
+        render: bool,
+        /// Stitch rendered PPM frames into an `.mp4` using `ffmpeg` (requires
+        /// `--render`). With no path, writes `<out-dir>/output.mp4`.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "MP4")]
+        stitch: Option<String>,
     },
 }
 
@@ -310,17 +332,21 @@ fn run(command: Command) -> Result<(), String> {
             "`plan` is not implemented yet (input: {})",
             input.display()
         )),
-        Command::Build { input, output } => match output {
-            Some(path) => Err(format!(
-                "`build` is not implemented yet (input: {}, output: {})",
-                input.display(),
-                path.display()
-            )),
-            None => Err(format!(
-                "`build` is not implemented yet (input: {})",
-                input.display()
-            )),
-        },
+        Command::Build {
+            input,
+            out_dir,
+            cache_dir,
+            gpu,
+            render,
+            stitch,
+        } => cmd_build(BuildOptions {
+            input: &input,
+            out_dir: out_dir.as_deref(),
+            cache_dir: cache_dir.as_deref(),
+            gpu,
+            render,
+            stitch: stitch.as_deref(),
+        }),
     }
 }
 
@@ -808,6 +834,139 @@ fn cmd_compile(options: CompileOptions<'_>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+struct BuildOptions<'a> {
+    input: &'a Path,
+    out_dir: Option<&'a Path>,
+    cache_dir: Option<&'a Path>,
+    gpu: bool,
+    render: bool,
+    stitch: Option<&'a str>,
+}
+
+/// Builds a multi-file project manifest, printing deterministic per-group
+/// cache lines and linking all group frames into one IR v0.2 resource pool.
+fn cmd_build(options: BuildOptions<'_>) -> Result<(), String> {
+    let BuildOptions {
+        input,
+        out_dir,
+        cache_dir,
+        gpu,
+        render,
+        stitch,
+    } = options;
+    ensure_v2_backend(gpu)?;
+    if gpu && !render {
+        return Err("`--gpu` requires `--render`".to_string());
+    }
+    if render && out_dir.is_none() {
+        return Err("`--render` requires `--out-dir <dir>`".to_string());
+    }
+    if stitch.is_some() && !render {
+        return Err(
+            "`--stitch` requires `--render` so that PPM frames exist to stitch".to_string(),
+        );
+    }
+    let stitch_output: Option<PathBuf> = match (stitch, out_dir) {
+        (None, _) => None,
+        (Some(""), Some(dir)) => Some(dir.join("output.mp4")),
+        (Some(path), _) => Some(PathBuf::from(path)),
+    };
+    let build = rastr_compiler::build_project(input, cache_dir)
+        .map_err(|error| format!("failed to build `{}`: {error}", input.display()))?;
+    let ProjectBuild { linked, report } = build;
+    for group in &report.groups {
+        write_stdout(&format!(
+            "group {} cache_key {} {}\n",
+            group.name,
+            group.cache_key,
+            if group.hit {
+                "cache hit"
+            } else {
+                "cache miss (compiled)"
+            }
+        ))?;
+    }
+    let width_digits = frame_number_width(u64::try_from(linked.frames.len()).unwrap_or(0));
+    if let Some(out_dir) = out_dir {
+        fs::create_dir_all(out_dir)
+            .map_err(|error| format!("failed to create `{}`: {error}", out_dir.display()))?;
+    }
+    #[cfg(feature = "gpu")]
+    let mut gpu_executor = if gpu {
+        Some(
+            rastr_backend::GpuExecutorV2::new()
+                .map_err(|error| format!("failed to initialize GPU backend: {error}"))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let mut gpu_executor = ();
+    if let Some(out_dir) = out_dir {
+        for (frame_index, program) in linked.frames.iter().enumerate() {
+            let rbc = encode_rbc_v2(program)
+                .map_err(|error| format!("failed to encode linked frame {frame_index}: {error}"))?;
+            let rbc_path = out_dir.join(format!("frame_{frame_index:0width_digits$}.rbc"));
+            write_file(&rbc_path, &rbc)?;
+            if render {
+                #[cfg(feature = "gpu")]
+                let rgba = match gpu_executor.as_mut() {
+                    Some(executor) => executor
+                        .execute_with_validated_pool(program, &linked.pool)
+                        .map_err(|error| {
+                            format!("failed to render linked frame {frame_index}: {error}")
+                        })?,
+                    None => {
+                        rastr_backend::execute_frame_v2_with_validated_pool(program, &linked.pool)
+                            .map_err(|error| {
+                            format!("failed to render linked frame {frame_index}: {error}")
+                        })?
+                    }
+                };
+                #[cfg(not(feature = "gpu"))]
+                let rgba = {
+                    let _ = &mut gpu_executor;
+                    rastr_backend::execute_frame_v2_with_validated_pool(program, &linked.pool)
+                        .map_err(|error| {
+                            format!("failed to render linked frame {frame_index}: {error}")
+                        })?
+                };
+                let mut ppm = format!("P6\n{} {}\n255\n", linked.width, linked.height).into_bytes();
+                for pixel in rgba.chunks_exact(4) {
+                    ppm.extend_from_slice(&pixel[..3]);
+                }
+                let ppm_path = out_dir.join(format!("frame_{frame_index:0width_digits$}.ppm"));
+                write_file(&ppm_path, &ppm)?;
+            }
+        }
+        if render {
+            if let Some(wav) = &linked.audio_wav {
+                write_file(&out_dir.join("audio.wav"), wav)?;
+            }
+            if let Some(output) = &stitch_output {
+                let fps = format!("{}/{}", linked.fps.num, linked.fps.den);
+                cmd_stitch(None, Some(out_dir), Some(&fps), output, None, None)?;
+                write_stdout(&format!("stitched {}\n", output.display()))?;
+            }
+        }
+    }
+    let backend_name = if render {
+        if gpu { "wgpu-gpu" } else { "cpu-v2" }
+    } else {
+        "none"
+    };
+    write_stdout(&format!(
+        "summary groups {} compiled {} cached {} linked_frames {} frames_compiled {} pool_textures {} backend {}\n",
+        report.groups.len(),
+        report.compiled_groups,
+        report.cached_groups,
+        report.linked_frames,
+        report.frames_compiled,
+        linked.pool.textures.len(),
+        backend_name
+    ))
 }
 
 fn ensure_v2_backend(gpu: bool) -> Result<(), String> {

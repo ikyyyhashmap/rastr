@@ -85,7 +85,7 @@ fn help_lists_core_subcommands() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn reserved_yaml_subcommands_fail_loudly() -> Result<(), Box<dyn std::error::Error>> {
-    for subcommand in ["validate", "plan", "build"] {
+    for subcommand in ["validate", "plan"] {
         let output = rastr(&[subcommand, "specs/examples/minimal.yaml"])?;
         assert!(
             !output.status.success(),

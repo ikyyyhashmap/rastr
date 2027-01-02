@@ -1181,6 +1181,9 @@ fn normalized_lens(f_stop: f64) -> NormalizedLens {
         focus_mode: FocusMode::Manual,
         focus_target_id: None,
         af_smoothing: 0.0,
+        lens_distortion_k1: 0.0,
+        lens_distortion_k2: 0.0,
+        cos4_vignette: 0.0,
     }
 }
 

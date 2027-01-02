@@ -728,6 +728,23 @@ impl V2SceneCompiler {
                             .filter(|focus| *focus > lens.focal_length_mm),
                     }));
                 }
+                if lens.lens_distortion_k1 != 0.0
+                    || lens.lens_distortion_k2 != 0.0
+                    || lens.cos4_vignette != 0.0
+                {
+                    let fov_deg = sample_scalar(
+                        &camera_optics.fov_deg,
+                        frame_time,
+                        [0, self.scene.frames],
+                        self.scene.fps,
+                    )?;
+                    ops.push(OpV2::PostOp(PostOpV2::LensDistortion {
+                        k1: lens.lens_distortion_k1,
+                        k2: lens.lens_distortion_k2,
+                        cos4_vignette: lens.cos4_vignette,
+                        fov_deg,
+                    }));
+                }
             }
             ops.push(OpV2::PostOp(PostOpV2::Exposure {
                 ev: camera_optics.exposure_ev,
@@ -2832,6 +2849,21 @@ fn map_post_effect(effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
                 strength: *strength,
             })
         }
+        EffectSpec::TurbulentDisplace {
+            seed,
+            frequency,
+            octaves,
+            persistence,
+            amplitude_px,
+            speed,
+        } => Ok(PostOpV2::TurbulentDisplace {
+            seed: *seed,
+            frequency: *frequency,
+            octaves: *octaves,
+            persistence: *persistence,
+            amplitude_px: *amplitude_px,
+            speed: *speed,
+        }),
         EffectSpec::HslQualifier {
             qualifier,
             matte_mode,
@@ -3243,6 +3275,18 @@ impl MaskModeToken for crate::composite::MaskSpec {
             crate::composite::MaskMode::LumaInverted => "luma_inverted",
         }
     }
+}
+
+/// Maps a validated display-space [`EffectSpec`] into its undrawn
+/// [`PostOpV2`] instruction for project-level linking (`main.yaml`
+/// `post_effects`, applied after the composited group targets outside shutter
+/// accumulation).
+///
+/// Linearly-HDR-only effects (`primary_grade`, `lut3d`, `curves`,
+/// `custom_shader`) are rejected with an explicit [`CompileError::InvalidEffect`]
+/// because they cannot run as display-space post ops.
+pub fn effect_to_linked_post_op(effect: &EffectSpec) -> Result<PostOpV2, CompileError> {
+    map_post_effect(effect)
 }
 
 #[cfg(test)]
@@ -4283,6 +4327,307 @@ elements:
         assert_eq!(rastr_ir::v2::asm_v2(&text)?, program);
         let frame = rastr_backend::execute_frame_v2(&program, &pool)?;
         assert!(frame.chunks_exact(4).any(|px| px[0] > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn lens_distortion_and_vignette_emit_post_ops_and_plan_lines()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "\
+canvas:
+  width: 32
+  height: 32
+  fps: 30/1
+  frames: 1
+  background: \"#000000\"
+camera3d:
+  pos: [0, 0, 100]
+  target: [0, 0, 0]
+  up: [0, 1, 0]
+  fov_deg: 60
+  near: 0.1
+  far: 1000
+  lens: {focal_length_mm: 35.0, sensor_width_mm: 36.0, f_stop: 2.8, focus_mode: autofocus_center, max_coc_px: 4.0}
+elements:
+  - id: card
+    range: [0, 1]
+    is_3d: true
+    pos: [16, 16]
+    anchor: [8, 8]
+    dim: [16, 16]
+    fill: \"#ffffff\"
+";
+        // Defaults (absent lens_distortion / cos4_vignette) emit no new op.
+        let default_scene = compile_scene(base)?;
+        let (default_program, _) = compile_frame_to_v2(&default_scene, 0)?;
+        assert!(
+            !default_program
+                .ops
+                .iter()
+                .any(|op| matches!(op, OpV2::PostOp(PostOpV2::LensDistortion { .. }))),
+            "default lens must not emit lens_distortion: {:#?}",
+            default_program.ops
+        );
+        let default_plan = crate::plan_summary(&default_scene);
+        assert!(
+            !default_plan.contains("lens_distortion"),
+            "default plan must not mention lens_distortion:\n{default_plan}"
+        );
+        assert_eq!(
+            default_program,
+            compile_frame_to_v2(&default_scene, 0)?.0,
+            "default lens compilation must be deterministic"
+        );
+
+        // Distortion plus boolean vignette.
+        let with_bool = base.replace(
+            "max_coc_px: 4.0}",
+            "max_coc_px: 4.0, lens_distortion: {k1: 0.12, k2: -0.03}, cos4_vignette: true}",
+        );
+        let scene = compile_scene(&with_bool)?;
+        let plan = crate::plan_summary(&scene);
+        assert!(
+            plan.contains(
+                "lens_distortion k1 0.1200 k2 -0.0300 cos4_vignette 1.0000 fov_deg camera"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "dst_scale=1+k1*r_norm^2+k2*r_norm^4 cos4=1/(1+r_norm^2*tan^2(fov/2))^2 factor=1+s*(cos4-1)"
+            ),
+            "{plan}"
+        );
+        let (program, pool) = compile_frame_to_v2(&scene, 0)?;
+        let lens_ops: Vec<&PostOpV2> = program
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                OpV2::PostOp(post @ PostOpV2::LensDistortion { .. }) => Some(post),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lens_ops.len(), 1);
+        match lens_ops[0] {
+            PostOpV2::LensDistortion {
+                k1,
+                k2,
+                cos4_vignette,
+                fov_deg,
+            } => {
+                assert_eq!(*k1, 0.12);
+                assert_eq!(*k2, -0.03);
+                assert_eq!(*cos4_vignette, 1.0);
+                assert_eq!(*fov_deg, 60.0);
+            }
+            other => return Err(format!("unexpected op {other:?}").into()),
+        }
+        // Emitted after Dof and before Exposure/ToneMap in the linear-HDR chain.
+        let dof_index = program
+            .ops
+            .iter()
+            .position(|op| matches!(op, OpV2::PostOp(PostOpV2::Dof { .. })))
+            .ok_or("expected a dof post op")?;
+        let lens_index = program
+            .ops
+            .iter()
+            .position(|op| matches!(op, OpV2::PostOp(PostOpV2::LensDistortion { .. })))
+            .ok_or("expected a lens_distortion post op")?;
+        let exposure_index = program
+            .ops
+            .iter()
+            .position(|op| matches!(op, OpV2::PostOp(PostOpV2::Exposure { .. })))
+            .ok_or("expected an exposure post op")?;
+        let tonemap_index = program
+            .ops
+            .iter()
+            .position(|op| matches!(op, OpV2::PostOp(PostOpV2::ToneMap { .. })))
+            .ok_or("expected a tone_map post op")?;
+        assert!(
+            dof_index < lens_index && lens_index < exposure_index && exposure_index < tonemap_index,
+            "unexpected lens op order: {:#?}",
+            program.ops
+        );
+        let bytes = rastr_ir::v2::encode_rbc_v2(&program)?;
+        assert_eq!(rastr_ir::v2::decode_rbc_v2(&bytes)?, program);
+        let text = rastr_ir::v2::disasm_v2(&program);
+        assert!(
+            text.contains("postop lens_distortion 0.12 -0.03 1.0 60.0"),
+            "{text}"
+        );
+        assert_eq!(rastr_ir::v2::asm_v2(&text)?, program);
+        let frame = rastr_backend::execute_frame_v2(&program, &pool)?;
+        assert!(frame.chunks_exact(4).any(|px| px[0] > 0));
+
+        // Numeric vignette strength in [0, 1].
+        let with_number = base.replace("max_coc_px: 4.0}", "max_coc_px: 4.0, cos4_vignette: 0.6}");
+        let scene = compile_scene(&with_number)?;
+        let (program, _) = compile_frame_to_v2(&scene, 0)?;
+        assert!(program.ops.iter().any(|op| matches!(
+            op,
+            OpV2::PostOp(PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: 0.6,
+                fov_deg: 60.0,
+            })
+        )));
+        let zero_vignette = base.replace(
+            "max_coc_px: 4.0}",
+            "max_coc_px: 4.0, cos4_vignette: false, lens_distortion: {k1: 0.0, k2: 0.0}}",
+        );
+        let scene = compile_scene(&zero_vignette)?;
+        let (program, _) = compile_frame_to_v2(&scene, 0)?;
+        assert!(
+            !program
+                .ops
+                .iter()
+                .any(|op| matches!(op, OpV2::PostOp(PostOpV2::LensDistortion { .. }))),
+            "explicit zero distortion/vignette must emit no op"
+        );
+
+        // Invalid lens YAML fails loudly.
+        for (needle, replacement) in [
+            (
+                "lens_distortion: {k1: 0.12, k2: -0.03}",
+                "lens_distortion: {k1: 0.12, k2: -0.03, mystery: 1}",
+            ),
+            (
+                "lens_distortion: {k1: 0.12, k2: -0.03}",
+                "lens_distortion: {k1: 2.0, k2: 0.0}",
+            ),
+            (
+                "lens_distortion: {k1: 0.12, k2: -0.03}",
+                "lens_distortion: {k1: .nan, k2: 0.0}",
+            ),
+            ("cos4_vignette: true", "cos4_vignette: 1.5"),
+            ("cos4_vignette: true", "cos4_vignette: .inf"),
+            ("cos4_vignette: true", "cos4_vignette: \"yes\""),
+            ("max_coc_px: 4.0,", "mystery: 1, max_coc_px: 4.0,"),
+        ] {
+            let bad = with_bool.replace(needle, replacement);
+            assert_ne!(bad, with_bool, "replacement must change YAML");
+            assert!(
+                compile_scene(&bad).is_err(),
+                "invalid lens YAML must be rejected: {replacement}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn turbulent_displace_emits_display_post_op_and_plan_line()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "\
+canvas:
+  width: 32
+  height: 32
+  fps: 30/1
+  frames: 2
+  background: \"#000000\"
+post_effects:
+  - type: turbulent_displace
+    seed: 20261227
+    frequency: 2.5
+    octaves: 3
+    persistence: 0.4
+    amplitude_px: 8.0
+    speed: 0.5
+elements:
+  - id: box
+    range: [0, 2]
+    pos: [0, 0]
+    dim: [32, 32]
+    fill: \"#ff8000\"
+";
+        let scene = compile_scene(yaml)?;
+        let plan = crate::plan_summary(&scene);
+        assert!(
+            plan.contains(
+                "post_effect turbulent_displace display seed 20261227 frequency 2.5 octaves 3 persistence 0.4 amplitude_px 8 speed 0.5"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "cycles=frame_index*speed*rate.den/rate.num noise_hash=(mix32(mix32(mix32(x^0x9e3779b9)^y)^seed)&0x00ffffff)/16777215"
+            ),
+            "{plan}"
+        );
+        let (program, pool) = compile_frame_to_v2(&scene, 0)?;
+        let turbulent: Vec<&PostOpV2> = program
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                OpV2::PostOp(post @ PostOpV2::TurbulentDisplace { .. }) => Some(post),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turbulent.len(), 1);
+        assert_eq!(
+            *turbulent[0],
+            PostOpV2::TurbulentDisplace {
+                seed: 20_261_227,
+                frequency: 2.5,
+                octaves: 3,
+                persistence: 0.4,
+                amplitude_px: 8.0,
+                speed: 0.5,
+            }
+        );
+        let bytes = rastr_ir::v2::encode_rbc_v2(&program)?;
+        assert_eq!(rastr_ir::v2::decode_rbc_v2(&bytes)?, program);
+        let text = rastr_ir::v2::disasm_v2(&program);
+        assert!(
+            text.contains("postop turbulent_displace 20261227 2.5 3 0.4 8.0 0.5"),
+            "{text}"
+        );
+        assert_eq!(rastr_ir::v2::asm_v2(&text)?, program);
+        let frame = rastr_backend::execute_frame_v2(&program, &pool)?;
+        assert!(frame.chunks_exact(4).any(|px| px[0] > 0));
+
+        // Amplitude 0 is a no-op identity.
+        let zero_amp = yaml.replace("amplitude_px: 8.0", "amplitude_px: 0.0");
+        let zero_scene = compile_scene(&zero_amp)?;
+        assert!(
+            crate::effects::effects_are_noop(&zero_scene.post_effects),
+            "amplitude 0 must be a no-op"
+        );
+        let no_effect_scene = compile_scene(&yaml.replace(
+            "post_effects:\n  - type: turbulent_displace\n    seed: 20261227\n    frequency: 2.5\n    octaves: 3\n    persistence: 0.4\n    amplitude_px: 8.0\n    speed: 0.5\n",
+            "",
+        ))?;
+        let (no_effect_program, no_effect_pool) = compile_frame_to_v2(&no_effect_scene, 0)?;
+        let (zero_program, zero_pool) = compile_frame_to_v2(&zero_scene, 0)?;
+        assert_eq!(
+            rastr_backend::execute_frame_v2(&zero_program, &zero_pool)?,
+            rastr_backend::execute_frame_v2(&no_effect_program, &no_effect_pool)?,
+            "amplitude 0 must render bit-identical to no effect"
+        );
+
+        // Strict parsing rejects unknown keys and bad values loudly.
+        for (needle, replacement) in [
+            ("octaves: 3", "octaves: 3\n    mystery: 1"),
+            ("frequency: 2.5", "frequency: -2.5"),
+            ("frequency: 2.5", "frequency: 0.0"),
+            ("frequency: 2.5", "frequency: .nan"),
+            ("octaves: 3", "octaves: 0"),
+            ("octaves: 3", "octaves: -1"),
+            ("octaves: 3", "octaves: 9"),
+            ("seed: 20261227", "seed: -1"),
+            ("persistence: 0.4", "persistence: 1.5"),
+            ("amplitude_px: 8.0", "amplitude_px: -1.0"),
+            ("speed: 0.5", "speed: .inf"),
+        ] {
+            let bad = yaml.replace(needle, replacement);
+            assert_ne!(bad, yaml, "replacement must change YAML");
+            assert!(
+                compile_scene(&bad).is_err(),
+                "invalid turbulent_displace YAML must be rejected: {replacement}"
+            );
+        }
+        // Unknown effect name is rejected.
+        assert!(compile_scene(&yaml.replace("turbulent_displace", "turbulent_unknown")).is_err());
         Ok(())
     }
 

@@ -1720,3 +1720,327 @@ fn hdr_environment_ibl_metallic_mirror_reflects_and_is_deterministic()
     );
     Ok(())
 }
+
+fn lens_test_program(texture_id: u32, post: Option<PostOpV2>) -> ProgramV2 {
+    let mut ops = vec![
+        OpV2::BeginShutter {
+            samples: 1,
+            background: [0, 0, 0],
+        },
+        OpV2::SetCamera(CameraV2 {
+            pos: [0.0, 0.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 60.0,
+            near: 0.1,
+            far: 100.0,
+        }),
+        OpV2::DrawQuad3D(DrawQuad3DV2 {
+            corners: [
+                [-8.0, 8.0, 0.0],
+                [8.0, 8.0, 0.0],
+                [8.0, -8.0, 0.0],
+                [-8.0, -8.0, 0.0],
+            ],
+            texture: Some(texture_id),
+            tint: [255, 255, 255, 255],
+            opacity: 255,
+            blend: BlendMode::SrcOver,
+            mask: None,
+            mask_mode: MaskMode::Alpha,
+            depth_test: true,
+        }),
+        OpV2::EndShutterSample,
+    ];
+    if let Some(post) = post {
+        ops.push(OpV2::PostOp(post));
+    }
+    ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+        mode: ToneMapMode::None,
+    }));
+    ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index: 0,
+            rate: Rational { num: 30, den: 1 },
+        },
+        ops,
+    }
+}
+
+#[test]
+fn lens_distortion_and_vignette_cpu_golden() -> Result<(), Box<dyn std::error::Error>> {
+    let gradient = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::Srgb,
+        vec![
+            255, 32, 64, 255, 64, 255, 32, 255, 32, 64, 255, 255, 255, 255, 255, 255, //
+            96, 128, 160, 255, 20, 40, 60, 255, 200, 100, 50, 255, 10, 200, 10, 255, //
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, //
+            64, 64, 64, 255, 192, 192, 192, 255, 33, 66, 99, 255, 128, 128, 255, 255,
+        ],
+    )?;
+    let white = TextureV2::new(
+        1,
+        1,
+        1,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::Srgb,
+        vec![255, 255, 255, 255],
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![gradient, white],
+        ..ResourcePoolV2::default()
+    };
+
+    // Zero parameters are a bit-identical identity.
+    let base = execute_frame_v2(&lens_test_program(0, None), &pool)?;
+    for post in [
+        PostOpV2::LensDistortion {
+            k1: 0.0,
+            k2: 0.0,
+            cos4_vignette: 0.0,
+            fov_deg: 60.0,
+        },
+        PostOpV2::LensDistortion {
+            k1: 0.0,
+            k2: 0.0,
+            cos4_vignette: 0.0,
+            fov_deg: 45.0,
+        },
+    ] {
+        let out = execute_frame_v2(&lens_test_program(0, Some(post)), &pool)?;
+        assert_eq!(out, base, "zero lens distortion must be bit-identical");
+    }
+
+    // Nonzero radial distortion changes pixels deterministically.
+    let distort = PostOpV2::LensDistortion {
+        k1: 0.2,
+        k2: -0.05,
+        cos4_vignette: 0.0,
+        fov_deg: 60.0,
+    };
+    let distorted = execute_frame_v2(&lens_test_program(0, Some(distort.clone())), &pool)?;
+    let distorted_again = execute_frame_v2(&lens_test_program(0, Some(distort)), &pool)?;
+    assert_eq!(
+        distorted, distorted_again,
+        "lens distortion must be deterministic"
+    );
+    assert_ne!(
+        distorted, base,
+        "nonzero lens distortion must change pixels"
+    );
+
+    // Natural cos^4 vignette falls off radially from the center.
+    let vignette = execute_frame_v2(
+        &lens_test_program(
+            1,
+            Some(PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: 1.0,
+                fov_deg: 60.0,
+            }),
+        ),
+        &pool,
+    )?;
+    let center = rgba_at(&vignette, 48, 24, 24);
+    let mid = rgba_at(&vignette, 48, 36, 24);
+    let corner = rgba_at(&vignette, 48, 0, 0);
+    assert_eq!(center[3], 255);
+    assert_eq!(corner[3], 255, "vignette must preserve alpha");
+    assert!(
+        center[0] >= mid[0] && mid[0] > corner[0] && corner[0] > 0,
+        "vignette must fall off radially: center={center:?} mid={mid:?} corner={corner:?}"
+    );
+
+    // Lens distortion requires an active shutter accumulation.
+    let display_only = ProgramV2 {
+        header: header(8, 8),
+        ops: vec![
+            OpV2::Clear { rgb: [0, 0, 0] },
+            OpV2::PostOp(PostOpV2::LensDistortion {
+                k1: 0.1,
+                k2: 0.0,
+                cos4_vignette: 0.0,
+                fov_deg: 45.0,
+            }),
+        ],
+    };
+    assert!(
+        execute_frame_v2(&display_only, &pool).is_err(),
+        "lens_distortion on the display canvas must fail loudly"
+    );
+    Ok(())
+}
+
+#[test]
+fn turbulent_displace_cpu_golden() -> Result<(), Box<dyn std::error::Error>> {
+    let texture = TextureV2::new(
+        0,
+        4,
+        4,
+        PixelFormat::Rgba8Unorm,
+        ColorSpace::Srgb,
+        vec![
+            255, 32, 64, 255, 64, 255, 32, 255, 32, 64, 255, 255, 255, 255, 255, 255, //
+            96, 128, 160, 255, 20, 40, 60, 255, 200, 100, 50, 255, 10, 200, 10, 255, //
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, //
+            64, 64, 64, 255, 192, 192, 192, 255, 33, 66, 99, 255, 128, 128, 255, 255,
+        ],
+    )?;
+    let pool = ResourcePoolV2 {
+        textures: vec![texture],
+        ..ResourcePoolV2::default()
+    };
+    let camera = CameraV2 {
+        pos: [0.0, 0.0, 10.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let build = |posts: Vec<PostOpV2>, frame_index: u64, rate: Rational| ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index,
+            rate,
+        },
+        ops: {
+            let mut ops = vec![
+                OpV2::Clear { rgb: [20, 30, 40] },
+                OpV2::SetCamera(camera),
+                OpV2::DrawQuad3D(DrawQuad3DV2 {
+                    corners: [
+                        [-8.0, 8.0, 0.0],
+                        [8.0, 8.0, 0.0],
+                        [8.0, -8.0, 0.0],
+                        [-8.0, -8.0, 0.0],
+                    ],
+                    texture: Some(0),
+                    tint: [255, 255, 255, 255],
+                    opacity: 255,
+                    blend: BlendMode::SrcOver,
+                    mask: None,
+                    mask_mode: MaskMode::Alpha,
+                    depth_test: true,
+                }),
+            ];
+            ops.extend(posts.into_iter().map(OpV2::PostOp));
+            ops
+        },
+    };
+    let rate = Rational { num: 24, den: 1 };
+    let base = execute_frame_v2(&build(vec![], 0, rate), &pool)?;
+    assert_eq!(execute_frame_v2(&build(vec![], 5, rate), &pool)?, base);
+
+    // Amplitude 0 is a bit-identical identity.
+    for frame_index in [0_u64, 5] {
+        let out = execute_frame_v2(
+            &build(
+                vec![PostOpV2::TurbulentDisplace {
+                    seed: 4096,
+                    frequency: 2.0,
+                    octaves: 3,
+                    persistence: 0.5,
+                    amplitude_px: 0.0,
+                    speed: 4.0,
+                }],
+                frame_index,
+                rate,
+            ),
+            &pool,
+        )?;
+        assert_eq!(out, base, "amplitude 0 must be a bit-identical identity");
+    }
+
+    let turbulent = |seed: u64, speed: f64| PostOpV2::TurbulentDisplace {
+        seed,
+        frequency: 2.0,
+        octaves: 3,
+        persistence: 0.5,
+        amplitude_px: 6.0,
+        speed,
+    };
+    // Deterministic repeated calls and seed sensitivity.
+    let frame0 = execute_frame_v2(&build(vec![turbulent(4096, 4.0)], 0, rate), &pool)?;
+    let frame0_again = execute_frame_v2(&build(vec![turbulent(4096, 4.0)], 0, rate), &pool)?;
+    assert_eq!(
+        frame0, frame0_again,
+        "turbulent displacement must be deterministic"
+    );
+    assert_ne!(frame0, base, "nonzero amplitude must change pixels");
+    let other_seed = execute_frame_v2(&build(vec![turbulent(4097, 4.0)], 0, rate), &pool)?;
+    assert_ne!(
+        frame0, other_seed,
+        "different seeds must change noise fields"
+    );
+    // Animated evolution differs across frame indices only when speed > 0.
+    let frame5 = execute_frame_v2(&build(vec![turbulent(4096, 4.0)], 5, rate), &pool)?;
+    assert_ne!(frame0, frame5, "speed > 0 must animate across frames");
+    let static_frame0 = execute_frame_v2(&build(vec![turbulent(4096, 0.0)], 0, rate), &pool)?;
+    let static_frame5 = execute_frame_v2(&build(vec![turbulent(4096, 0.0)], 5, rate), &pool)?;
+    assert_eq!(
+        static_frame0, static_frame5,
+        "speed 0 must not depend on frame_index"
+    );
+
+    // Invalid parameters fail loudly at program validation.
+    for bad in [
+        PostOpV2::TurbulentDisplace {
+            seed: 1,
+            frequency: 0.0,
+            octaves: 2,
+            persistence: 0.5,
+            amplitude_px: 4.0,
+            speed: 0.0,
+        },
+        PostOpV2::TurbulentDisplace {
+            seed: 1,
+            frequency: 2.0,
+            octaves: 0,
+            persistence: 0.5,
+            amplitude_px: 4.0,
+            speed: 0.0,
+        },
+        PostOpV2::TurbulentDisplace {
+            seed: 1,
+            frequency: 2.0,
+            octaves: 2,
+            persistence: 1.5,
+            amplitude_px: 4.0,
+            speed: 0.0,
+        },
+        PostOpV2::TurbulentDisplace {
+            seed: 1,
+            frequency: 2.0,
+            octaves: 2,
+            persistence: 0.5,
+            amplitude_px: -1.0,
+            speed: 0.0,
+        },
+        PostOpV2::TurbulentDisplace {
+            seed: 1,
+            frequency: 2.0,
+            octaves: 2,
+            persistence: 0.5,
+            amplitude_px: 4.0,
+            speed: f64::NAN,
+        },
+    ] {
+        assert!(
+            execute_frame_v2(&build(vec![bad], 0, rate), &pool).is_err(),
+            "invalid turbulent_displace parameters must be rejected"
+        );
+    }
+    // Non-zero speed with a zero frame-rate numerator fails loudly at execution.
+    let zero_fps = build(vec![turbulent(4096, 1.0)], 0, Rational { num: 0, den: 1 });
+    assert!(execute_frame_v2(&zero_fps, &pool).is_err());
+    Ok(())
+}

@@ -31,6 +31,7 @@
 
 use crate::math::{exp_f64, ln_f64, pow_f64, sin_cos_rad, sqrt_f64};
 use crate::spec::CompileError;
+use rastr_ir::post::MAX_LENS_DISTORTION_COEFFICIENT;
 use serde::Deserialize;
 
 /// Camera autofocus mode for `camera3d.lens.focus_mode`.
@@ -207,6 +208,50 @@ impl ShutterSpec {
     }
 }
 
+/// Brown-Conrady radial lens distortion coefficients in YAML
+/// (`camera3d.lens.lens_distortion`).
+///
+/// Omitted fields default to `0.0`, meaning distortion is off. Unknown fields
+/// are rejected loudly.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensDistortionSpec {
+    /// Radial coefficient `k1` in `[-1, 1]` (default `0.0`, off).
+    #[serde(default)]
+    pub k1: f64,
+    /// Radial coefficient `k2` in `[-1, 1]` (default `0.0`, off).
+    #[serde(default)]
+    pub k2: f64,
+}
+
+fn deserialize_cos4_vignette<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    match value {
+        serde_yaml_ng::Value::Bool(true) => Ok(1.0),
+        serde_yaml_ng::Value::Bool(false) => Ok(0.0),
+        serde_yaml_ng::Value::Number(number) => {
+            let Some(strength) = number.as_f64() else {
+                return Err(D::Error::custom(
+                    "lens.cos4_vignette must be a finite number within [0, 1]",
+                ));
+            };
+            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+                return Err(D::Error::custom(format!(
+                    "lens.cos4_vignette strength must be finite and within [0, 1], found {strength}"
+                )));
+            }
+            Ok(strength)
+        }
+        _ => Err(D::Error::custom(
+            "lens.cos4_vignette must be a boolean or a number within [0, 1]",
+        )),
+    }
+}
+
 /// Thin-lens declaration in YAML (`camera3d.lens`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,6 +281,15 @@ pub struct LensSpec {
     /// cross-frame state, which breaks referential transparency.
     #[serde(default = "default_af_smoothing")]
     pub af_smoothing: f64,
+    /// Opt-in Brown-Conrady radial lens distortion (`k1`, `k2` each in
+    /// `[-1, 1]`, default all zeros / off).
+    #[serde(default)]
+    pub lens_distortion: LensDistortionSpec,
+    /// Opt-in natural `cos^4 theta` vignette: YAML boolean (`true` -> `1.0`,
+    /// `false` -> `0.0`) or a strength number in `[0, 1]` (default `0.0` /
+    /// off).
+    #[serde(default, deserialize_with = "deserialize_cos4_vignette")]
+    pub cos4_vignette: f64,
 }
 
 /// Number of pixels spanning the deterministic center window used by
@@ -314,6 +368,12 @@ pub struct NormalizedLens {
     /// Stateless focus smoothing in `[0, 1]`; always `0` after normalization
     /// because values `> 0` are rejected explicitly.
     pub af_smoothing: f64,
+    /// Brown-Conrady radial distortion `k1` in `[-1, 1]` (`0` = off).
+    pub lens_distortion_k1: f64,
+    /// Brown-Conrady radial distortion `k2` in `[-1, 1]` (`0` = off).
+    pub lens_distortion_k2: f64,
+    /// Natural `cos^4 theta` vignette strength in `[0, 1]` (`0` = off).
+    pub cos4_vignette: f64,
 }
 
 impl LensSpec {
@@ -395,6 +455,28 @@ impl LensSpec {
                 }
             }
         }
+        let k1 = self.lens_distortion.k1;
+        let k2 = self.lens_distortion.k2;
+        if !k1.is_finite()
+            || !(-MAX_LENS_DISTORTION_COEFFICIENT..=MAX_LENS_DISTORTION_COEFFICIENT).contains(&k1)
+        {
+            return Err(err(format!(
+                "lens.lens_distortion.k1 must be finite and within [-1, 1], found {k1}"
+            )));
+        }
+        if !k2.is_finite()
+            || !(-MAX_LENS_DISTORTION_COEFFICIENT..=MAX_LENS_DISTORTION_COEFFICIENT).contains(&k2)
+        {
+            return Err(err(format!(
+                "lens.lens_distortion.k2 must be finite and within [-1, 1], found {k2}"
+            )));
+        }
+        if !self.cos4_vignette.is_finite() || !(0.0..=1.0).contains(&self.cos4_vignette) {
+            return Err(err(format!(
+                "lens.cos4_vignette must be finite and within [0, 1], found {}",
+                self.cos4_vignette
+            )));
+        }
         Ok(NormalizedLens {
             focal_length_mm: self.focal_length_mm,
             sensor_width_mm: self.sensor_width_mm,
@@ -404,6 +486,9 @@ impl LensSpec {
             focus_mode: self.focus_mode,
             focus_target_id: self.focus_target_id.clone(),
             af_smoothing: 0.0,
+            lens_distortion_k1: k1,
+            lens_distortion_k2: k2,
+            cos4_vignette: self.cos4_vignette,
         })
     }
 }
@@ -1461,6 +1546,9 @@ mod tests {
             focus_mode: FocusMode::Manual,
             focus_target_id: None,
             af_smoothing: 0.0,
+            lens_distortion_k1: 0.0,
+            lens_distortion_k2: 0.0,
+            cos4_vignette: 0.0,
         }
     }
 
@@ -1808,44 +1896,38 @@ focus_mode: autofocus_center
 
     #[test]
     fn blade_validation_rejects_invalid_parameters() -> Result<(), Box<dyn std::error::Error>> {
+        let valid = LensSpec {
+            focal_length_mm: 35.0,
+            sensor_width_mm: 36.0,
+            f_stop: 2.8,
+            focus_distance: Some(crate::spec::AnimScalar::Static(1500.0)),
+            max_coc_px: 24.0,
+            focus_mode: FocusMode::Manual,
+            focus_target_id: None,
+            af_smoothing: 0.0,
+            lens_distortion: LensDistortionSpec::default(),
+            cos4_vignette: 0.0,
+        };
         assert!(
             LensSpec {
                 focal_length_mm: 0.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
-                focus_distance: Some(crate::spec::AnimScalar::Static(1500.0)),
-                max_coc_px: 24.0,
-                focus_mode: FocusMode::Manual,
-                focus_target_id: None,
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_err()
         );
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: Some(crate::spec::AnimScalar::Static(20.0)),
-                max_coc_px: 24.0,
-                focus_mode: FocusMode::Manual,
-                focus_target_id: None,
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_err()
         );
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
-                focus_distance: Some(crate::spec::AnimScalar::Static(20.0)),
-                max_coc_px: 24.0,
-                focus_mode: FocusMode::Manual,
                 focus_target_id: Some("invalid".to_string()),
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_err()
@@ -1853,14 +1935,10 @@ focus_mode: autofocus_center
         // autofocus_target requires a non-empty target id but not focus_distance.
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: None,
-                max_coc_px: 24.0,
                 focus_mode: FocusMode::AutofocusTarget,
                 focus_target_id: Some("valid".to_string()),
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_ok()
@@ -1868,14 +1946,10 @@ focus_mode: autofocus_center
         // autofocus_target with an empty target id is nonsensical.
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: None,
-                max_coc_px: 24.0,
                 focus_mode: FocusMode::AutofocusTarget,
-                focus_target_id: Some("".to_string()),
-                af_smoothing: 0.0,
+                focus_target_id: Some(String::new()),
+                ..valid.clone()
             }
             .normalize()
             .is_err()
@@ -1883,14 +1957,10 @@ focus_mode: autofocus_center
         // autofocus_center must not carry a target id.
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: None,
-                max_coc_px: 24.0,
                 focus_mode: FocusMode::AutofocusCenter,
                 focus_target_id: Some("x".to_string()),
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_err()
@@ -1899,14 +1969,10 @@ focus_mode: autofocus_center
         // needs cross-frame state and would break referential transparency.
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: None,
-                max_coc_px: 24.0,
                 focus_mode: FocusMode::AutofocusCenter,
-                focus_target_id: None,
                 af_smoothing: 0.5,
+                ..valid.clone()
             }
             .normalize()
             .is_err()
@@ -1914,42 +1980,83 @@ focus_mode: autofocus_center
         // af_smoothing == 0 is valid.
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: None,
-                max_coc_px: 24.0,
                 focus_mode: FocusMode::AutofocusCenter,
-                focus_target_id: None,
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_ok()
         );
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
                 focus_distance: Some(crate::spec::AnimScalar::Static(20.0)),
-                max_coc_px: 24.0,
                 focus_mode: FocusMode::AutofocusCenter,
-                focus_target_id: None,
-                af_smoothing: 0.0,
+                ..valid.clone()
             }
             .normalize()
             .is_err()
         );
         assert!(
             LensSpec {
-                focal_length_mm: 35.0,
-                sensor_width_mm: 36.0,
-                f_stop: 2.8,
-                focus_distance: Some(crate::spec::AnimScalar::Static(500.0)), // valid > 35
-                max_coc_px: 24.0,
+                focus_distance: Some(crate::spec::AnimScalar::Static(500.0)),
                 focus_mode: FocusMode::AutofocusTarget,
                 focus_target_id: Some("valid".to_string()),
-                af_smoothing: 0.0,
+                ..valid.clone()
+            }
+            .normalize()
+            .is_ok()
+        );
+        assert!(
+            LensSpec {
+                lens_distortion: LensDistortionSpec { k1: 1.5, k2: 0.0 },
+                ..valid.clone()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            LensSpec {
+                lens_distortion: LensDistortionSpec { k1: 0.0, k2: -1.5 },
+                ..valid.clone()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            LensSpec {
+                lens_distortion: LensDistortionSpec {
+                    k1: f64::NAN,
+                    k2: 0.0
+                },
+                ..valid.clone()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            LensSpec {
+                cos4_vignette: 1.5,
+                ..valid.clone()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            LensSpec {
+                cos4_vignette: -0.1,
+                ..valid.clone()
+            }
+            .normalize()
+            .is_err()
+        );
+        assert!(
+            LensSpec {
+                lens_distortion: LensDistortionSpec {
+                    k1: 0.12,
+                    k2: -0.03
+                },
+                cos4_vignette: 0.55,
+                ..valid.clone()
             }
             .normalize()
             .is_ok()

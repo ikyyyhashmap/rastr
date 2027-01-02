@@ -39,6 +39,7 @@ pub mod layers3d;
 pub mod lower;
 pub mod path_morph;
 pub mod precomp;
+pub mod project;
 pub mod scene3d;
 pub mod sim;
 pub mod skeletal;
@@ -79,6 +80,10 @@ pub use lower::{
     shutter_adaptive_sample_count,
 };
 pub use precomp::flatten_compositions;
+pub use project::{
+    BuildReport, DEFAULT_GROUP_CACHE_DIR, GroupBuildStatus, GroupCacheKey, LinkedProject,
+    ProjectBuild, ProjectError, build_project, compute_group_cache_key,
+};
 pub use scene3d::{
     AnimVec3, Camera3dSpec, FogSpec, LightSpec, Mat4, Material3d, NormalizedCamera3d,
     NormalizedFog, NormalizedLight, NormalizedTransform3d, ObjMesh, ObjTriangle, Shading,

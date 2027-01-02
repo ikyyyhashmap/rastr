@@ -2391,6 +2391,17 @@ pub fn plan_summary(scene: &NormalizedScene) -> String {
                     lens.focus_mode.as_str(),
                     lens.focus_target_id.as_deref().unwrap_or("none")
                 ));
+                if lens.lens_distortion_k1 != 0.0
+                    || lens.lens_distortion_k2 != 0.0
+                    || lens.cos4_vignette != 0.0
+                {
+                    out.push_str(&format!(
+                        "  lens_distortion k1 {:.4} k2 {:.4} cos4_vignette {:.4} fov_deg camera dst_scale=1+k1*r_norm^2+k2*r_norm^4 cos4=1/(1+r_norm^2*tan^2(fov/2))^2 factor=1+s*(cos4-1) filter=bilinear_clamped linear_hdr=true identity_at_zero=true\n",
+                        lens.lens_distortion_k1,
+                        lens.lens_distortion_k2,
+                        lens.cos4_vignette
+                    ));
+                }
             }
             if let Some(bloom) = &camera.bloom {
                 out.push_str(&format!(
@@ -2574,6 +2585,16 @@ pub fn post_effect_plan_lines(effects: &[EffectSpec]) -> String {
             )),
             EffectSpec::ChromaticAberration { strength } => out.push_str(&format!(
                 "  post_effect chromatic_aberration display strength {strength} radial_scale_r=1+strength*(r/max_r) radial_scale_b=1-strength*(r/max_r) filter=bilinear identity_at_zero=true\n"
+            )),
+            EffectSpec::TurbulentDisplace {
+                seed,
+                frequency,
+                octaves,
+                persistence,
+                amplitude_px,
+                speed,
+            } => out.push_str(&format!(
+                "  post_effect turbulent_displace display seed {seed} frequency {frequency} octaves {octaves} persistence {persistence} amplitude_px {amplitude_px} speed {speed} cycles=frame_index*speed*rate.den/rate.num noise_hash=(mix32(mix32(mix32(x^0x9e3779b9)^y)^seed)&0x00ffffff)/16777215 field_x=fbm(u,v+cycles,seed_x) field_y=fbm(u+cycles,v,seed_y) seed_x=seed.low32^(seed.high32*0x9e3779b9) seed_y=mix32(seed_x^0x68bc21eb) displacement=(n*2-1)*amplitude_px filter=bilinear_clamped identity_at_zero=true\n"
             )),
             EffectSpec::CustomShader { stage, path, params } => out.push_str(&format!(
                 "  post_effect custom_shader stage {} path {path:?} params {params:?} linear_hdr=true inputs=t_color,t_depth,t_velocity,s_input uniforms=[resolution,frame_index,fps,cam_pos,fov_deg,near,far,params[4]] gpu_only=true\n",

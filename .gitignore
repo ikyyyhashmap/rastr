@@ -18,3 +18,6 @@ Cargo.lock.orig
 *~
 .DS_Store
 Thumbs.db
+
+# Python bytecode caches
+**/__pycache__/

@@ -1113,7 +1113,9 @@ fn validate_effect_stack(
         if !allow_linear_hdr
             && matches!(
                 effect,
-                EffectSpec::FilmGrain { .. } | EffectSpec::ChromaticAberration { .. }
+                EffectSpec::FilmGrain { .. }
+                    | EffectSpec::ChromaticAberration { .. }
+                    | EffectSpec::TurbulentDisplace { .. }
             )
         {
             return Err(CompileError::InvalidEffect {

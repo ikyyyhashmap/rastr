@@ -212,6 +212,28 @@ pub enum EffectSpec {
         /// Lateral channel shift strength in `[0, 1]` (0 = identity).
         strength: f64,
     },
+    /// Deterministic display-space turbulent displacement VFX.
+    ///
+    /// Two decorrelated integer-hash value-noise FBM fields produce
+    /// `(dx, dy)` displacement in pixels, resampling premultiplied RGBA with
+    /// clamped bilinear filtering. Evolution is stateless:
+    /// `cycles = frame_index * speed / (rate.num / rate.den)`. `amplitude_px
+    /// == 0` is a bit-identical identity. Global `post_effects` only
+    /// (`--emit-v2`).
+    TurbulentDisplace {
+        /// Integer seed (`u64`).
+        seed: u64,
+        /// Noise frequency within `(0, 1024]`.
+        frequency: f64,
+        /// FBM octave count within `[1, 8]`.
+        octaves: u32,
+        /// FBM persistence within `[0, 1]`.
+        persistence: f64,
+        /// Peak displacement amplitude in pixels (`>= 0`).
+        amplitude_px: f64,
+        /// Evolution speed in noise cycles per second (finite).
+        speed: f64,
+    },
     /// User WGSL shader (`stage: camera` in `post_effects`; `stage: scene_3d`
     /// is declared on a `custom_shader_3d` element shape instead).
     CustomShader {
@@ -585,6 +607,21 @@ impl EffectSpec {
                 }
                 Ok(())
             }
+            Self::TurbulentDisplace {
+                frequency,
+                octaves,
+                persistence,
+                amplitude_px,
+                speed,
+                ..
+            } => rastr_ir::post::validate_turbulent_displace_params(
+                frequency,
+                octaves,
+                persistence,
+                amplitude_px,
+                speed,
+            )
+            .map_err(err),
             Self::CustomShader {
                 stage,
                 ref path,
@@ -639,6 +676,7 @@ impl EffectSpec {
             | Self::Stroke { .. }
             | Self::FilmGrain { .. }
             | Self::ChromaticAberration { .. }
+            | Self::TurbulentDisplace { .. }
             | Self::CustomShader { .. } => true,
         }
     }
@@ -994,6 +1032,33 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             };
             Ok(EffectSpec::ChromaticAberration { strength })
         }
+        "turbulent_displace" => {
+            reject_unknown(
+                map,
+                &[
+                    "seed",
+                    "frequency",
+                    "octaves",
+                    "persistence",
+                    "amplitude_px",
+                    "speed",
+                ],
+            )?;
+            let seed = required_u64_strict(map, "seed")?;
+            let frequency = required_f64_strict(map, "frequency")?;
+            let octaves = required_u32_strict(map, "octaves")?;
+            let persistence = optional_f64(map, "persistence")?.unwrap_or(0.5);
+            let amplitude_px = optional_f64(map, "amplitude_px")?.unwrap_or(12.0);
+            let speed = optional_f64(map, "speed")?.unwrap_or(0.0);
+            Ok(EffectSpec::TurbulentDisplace {
+                seed,
+                frequency,
+                octaves,
+                persistence,
+                amplitude_px,
+                speed,
+            })
+        }
         "sharpen" => {
             reject_unknown(map, &["amount"])?;
             Ok(EffectSpec::Sharpen {
@@ -1069,7 +1134,7 @@ fn parse_effect_fields(name: &str, map: &serde_yaml_ng::Mapping) -> Result<Effec
             })
         }
         other => Err(format!(
-            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hsl_qualifier, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, or chromatic_aberration"
+            "unknown effect `{other}`; expected box_blur, gaussian_blur, glow, color_grade, primary_grade, lut3d, curves, hsl_qualifier, hue_saturation, invert, sharpen, unsharp_mask, drop_shadow, stroke, motion_blur, film_grain, chromatic_aberration, or turbulent_displace"
         )),
     }
 }
@@ -1137,6 +1202,28 @@ fn required_u32(map: &serde_yaml_ng::Mapping, key: &str) -> Result<u32, String> 
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(|| format!("field `{key}` must be a u32"))
+}
+
+fn required_u64_strict(map: &serde_yaml_ng::Mapping, key: &str) -> Result<u64, String> {
+    get(map, key)
+        .ok_or_else(|| format!("missing required field `{key}`"))?
+        .as_u64()
+        .ok_or_else(|| format!("field `{key}` must be a non-negative integer (u64)"))
+}
+
+fn required_f64_strict(map: &serde_yaml_ng::Mapping, key: &str) -> Result<f64, String> {
+    match optional_f64(map, key)? {
+        Some(value) => Ok(value),
+        None => Err(format!("missing required field `{key}`")),
+    }
+}
+
+fn required_u32_strict(map: &serde_yaml_ng::Mapping, key: &str) -> Result<u32, String> {
+    let raw = get(map, key)
+        .ok_or_else(|| format!("missing required field `{key}`"))?
+        .as_u64()
+        .ok_or_else(|| format!("field `{key}` must be a non-negative integer (u32)"))?;
+    u32::try_from(raw).map_err(|_| format!("field `{key}` must be within u32 range"))
 }
 
 fn optional_f64(map: &serde_yaml_ng::Mapping, key: &str) -> Result<Option<f64>, String> {
@@ -1318,6 +1405,7 @@ pub fn effects_are_noop(effects: &[EffectSpec]) -> bool {
         EffectSpec::Stroke { width, opacity, .. } => *width <= 0.0 || *opacity <= 0.0,
         EffectSpec::FilmGrain { amount } => *amount <= 0.0,
         EffectSpec::ChromaticAberration { strength } => *strength <= 0.0,
+        EffectSpec::TurbulentDisplace { amplitude_px, .. } => *amplitude_px <= 0.0,
         EffectSpec::CustomShader { .. } => false,
     })
 }
@@ -1743,6 +1831,10 @@ pub fn apply_rgba_effect(
                 message: "film_grain and chromatic_aberration require the IR v0.2 display post pipeline; use `--emit-v2` and place them in global `post_effects`".to_string(),
             })
         }
+        EffectSpec::TurbulentDisplace { .. } => Err(CompileError::InvalidEffect {
+            id: "<buffer>".to_string(),
+            message: "turbulent_displace requires the IR v0.2 display post pipeline; use `--emit-v2` and place it in global `post_effects`".to_string(),
+        }),
         EffectSpec::CustomShader { .. } => Err(CompileError::InvalidEffect {
             id: "<buffer>".to_string(),
             message: "custom_shader requires the IR v0.2 GPU linear-HDR pipeline; use `--emit-v2 --gpu` and place it in global `post_effects`".to_string(),

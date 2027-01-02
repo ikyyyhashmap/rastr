@@ -749,6 +749,55 @@ pub enum PostOpV2 {
         /// Lateral aberration strength in `[0, 1]` (0 = identity).
         strength: f64,
     },
+    /// Opt-in physical Brown-Conrady radial lens distortion with natural
+    /// `cos^4 theta` vignette evaluated on the linear-HDR accumulation
+    /// buffer.
+    ///
+    /// For each destination pixel center offset `(dx, dy)` from the buffer
+    /// center with normalized radius
+    /// `r_norm = clamp(|(dx, dy)| / half_diagonal, 0, 1)`:
+    /// - radial distortion resamples premultiplied linear RGBA at
+    ///   `center + (dx, dy) * (1 + k1 * r_norm^2 + k2 * r_norm^4)` with
+    ///   clamped bilinear filtering;
+    /// - natural vignette defines `theta = atan(r_norm * tan(fov_deg / 2))`,
+    ///   `cos4 = 1 / (1 + r_norm^2 * tan^2(fov_deg / 2))^2`, and multiplies
+    ///   premultiplied linear RGB by `1 + cos4_vignette * (cos4 - 1)`,
+    ///   preserving alpha.
+    ///
+    /// Zero `k1`, `k2`, and `cos4_vignette` is a bit-identical identity.
+    /// Binary post-op tag `20`.
+    LensDistortion {
+        /// Brown-Conrady radial coefficient `k1` in `[-1, 1]`.
+        k1: f64,
+        /// Brown-Conrady radial coefficient `k2` in `[-1, 1]`.
+        k2: f64,
+        /// Natural `cos^4` vignette strength in `[0, 1]` (`0` = off).
+        cos4_vignette: f64,
+        /// Vertical field of view in degrees `(0, 180)` used to define
+        /// `theta = atan(r_norm * tan(fov/2))`.
+        fov_deg: f64,
+    },
+    /// Deterministic display-space turbulent displacement VFX.
+    ///
+    /// Two decorrelated integer-hash value-noise FBM fields produce
+    /// `(dx, dy)` displacement in pixels, resampling premultiplied RGBA with
+    /// clamped bilinear filtering. Evolution is stateless:
+    /// `cycles = frame_index * speed / (rate.num / rate.den)`. `amplitude_px
+    /// == 0` is a bit-identical identity. Binary post-op tag `21`.
+    TurbulentDisplace {
+        /// Integer seed (`u64`).
+        seed: u64,
+        /// Noise frequency within `(0, 1024]`.
+        frequency: f64,
+        /// FBM octave count within `[1, 8]`.
+        octaves: u32,
+        /// FBM persistence within `[0, 1]`.
+        persistence: f64,
+        /// Peak displacement amplitude in pixels (`>= 0`).
+        amplitude_px: f64,
+        /// Evolution speed in noise cycles per second (finite).
+        speed: f64,
+    },
     /// User WGSL shader in the `camera` stage operating on the linear-HDR
     /// accumulation buffer with 3D-aware G-buffer inputs (`t_color`,
     /// `t_depth`, `t_velocity`, `s_input`, `uniforms`).
@@ -2110,6 +2159,34 @@ fn validate_post_op(op_index: usize, post_op: &PostOpV2) -> Result<(), IrError> 
             }
             Vec::new()
         }
+        PostOpV2::LensDistortion {
+            k1,
+            k2,
+            cos4_vignette,
+            fov_deg,
+        } => {
+            crate::post::validate_lens_distortion_params(*k1, *k2, *cos4_vignette, *fov_deg)
+                .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
+        PostOpV2::TurbulentDisplace {
+            frequency,
+            octaves,
+            persistence,
+            amplitude_px,
+            speed,
+            ..
+        } => {
+            crate::post::validate_turbulent_displace_params(
+                *frequency,
+                *octaves,
+                *persistence,
+                *amplitude_px,
+                *speed,
+            )
+            .map_err(|message| IrError::InvalidOpV2 { op_index, message })?;
+            Vec::new()
+        }
     };
     for value in values {
         if !value.is_finite() {
@@ -2322,6 +2399,34 @@ fn encode_post_op(out: &mut Vec<u8>, post_op: &PostOpV2) {
                 write_f64(out, value);
             }
             out.push(matte_mode.to_u8());
+        }
+        PostOpV2::LensDistortion {
+            k1,
+            k2,
+            cos4_vignette,
+            fov_deg,
+        } => {
+            out.push(20);
+            write_f64(out, *k1);
+            write_f64(out, *k2);
+            write_f64(out, *cos4_vignette);
+            write_f64(out, *fov_deg);
+        }
+        PostOpV2::TurbulentDisplace {
+            seed,
+            frequency,
+            octaves,
+            persistence,
+            amplitude_px,
+            speed,
+        } => {
+            out.push(21);
+            write_u64(out, *seed);
+            write_f64(out, *frequency);
+            write_u32(out, *octaves);
+            write_f64(out, *persistence);
+            write_f64(out, *amplitude_px);
+            write_f64(out, *speed);
         }
     }
 }
@@ -2542,6 +2647,34 @@ fn decode_post_op(cursor: &mut Cursor<'_>, op_index: usize) -> Result<PostOpV2, 
                 luma_max,
                 softness,
                 matte_mode,
+            })
+        }
+        20 => {
+            let k1 = read_f(cursor, "lens_distortion k1")?;
+            let k2 = read_f(cursor, "lens_distortion k2")?;
+            let cos4_vignette = read_f(cursor, "lens_distortion cos4_vignette")?;
+            let fov_deg = read_f(cursor, "lens_distortion fov_deg")?;
+            Ok(PostOpV2::LensDistortion {
+                k1,
+                k2,
+                cos4_vignette,
+                fov_deg,
+            })
+        }
+        21 => {
+            let seed = cursor.read_u64("turbulent_displace seed")?;
+            let frequency = read_f(cursor, "turbulent_displace frequency")?;
+            let octaves = cursor.read_u32("turbulent_displace octaves")?;
+            let persistence = read_f(cursor, "turbulent_displace persistence")?;
+            let amplitude_px = read_f(cursor, "turbulent_displace amplitude_px")?;
+            let speed = read_f(cursor, "turbulent_displace speed")?;
+            Ok(PostOpV2::TurbulentDisplace {
+                seed,
+                frequency,
+                octaves,
+                persistence,
+                amplitude_px,
+                speed,
             })
         }
         other => Err(IrError::InvalidOpV2 {
@@ -5160,6 +5293,22 @@ fn format_post_op(post_op: &PostOpV2) -> String {
         PostOpV2::ChromaticAberration { strength } => {
             format!("postop chromatic_aberration {strength:?}")
         }
+        PostOpV2::LensDistortion {
+            k1,
+            k2,
+            cos4_vignette,
+            fov_deg,
+        } => format!("postop lens_distortion {k1:?} {k2:?} {cos4_vignette:?} {fov_deg:?}"),
+        PostOpV2::TurbulentDisplace {
+            seed,
+            frequency,
+            octaves,
+            persistence,
+            amplitude_px,
+            speed,
+        } => format!(
+            "postop turbulent_displace {seed} {frequency:?} {octaves} {persistence:?} {amplitude_px:?} {speed:?}"
+        ),
         PostOpV2::CustomShader { shader_id, params } => {
             let mut out = format!("postop custom_shader {shader_id}");
             for slot in params {
@@ -6182,6 +6331,36 @@ fn parse_post_op(tokens: &[&str], line: usize) -> Result<PostOpV2, IrError> {
             expect_token_count(tokens, 3, line, "postop chromatic_aberration <strength>")?;
             Ok(PostOpV2::ChromaticAberration {
                 strength: parse_f64(tokens[2], line, "chromatic_aberration strength")?,
+            })
+        }
+        "lens_distortion" => {
+            expect_token_count(
+                tokens,
+                6,
+                line,
+                "postop lens_distortion <k1> <k2> <cos4_vignette> <fov_deg>",
+            )?;
+            Ok(PostOpV2::LensDistortion {
+                k1: parse_f64(tokens[2], line, "lens_distortion k1")?,
+                k2: parse_f64(tokens[3], line, "lens_distortion k2")?,
+                cos4_vignette: parse_f64(tokens[4], line, "lens_distortion cos4_vignette")?,
+                fov_deg: parse_f64(tokens[5], line, "lens_distortion fov_deg")?,
+            })
+        }
+        "turbulent_displace" => {
+            expect_token_count(
+                tokens,
+                8,
+                line,
+                "postop turbulent_displace <seed> <frequency> <octaves> <persistence> <amplitude_px> <speed>",
+            )?;
+            Ok(PostOpV2::TurbulentDisplace {
+                seed: parse_u64(tokens[2], line, "turbulent_displace seed")?,
+                frequency: parse_f64(tokens[3], line, "turbulent_displace frequency")?,
+                octaves: parse_u32(tokens[4], line, "turbulent_displace octaves")?,
+                persistence: parse_f64(tokens[5], line, "turbulent_displace persistence")?,
+                amplitude_px: parse_f64(tokens[6], line, "turbulent_displace amplitude_px")?,
+                speed: parse_f64(tokens[7], line, "turbulent_displace speed")?,
             })
         }
         "custom_shader" => {
@@ -7856,5 +8035,229 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             })],
         };
         assert!(bad_qualifier.validate().is_err());
+    }
+
+    #[test]
+    fn lens_distortion_and_turbulent_displace_round_trip_binary_and_text() -> Result<(), IrError> {
+        let lens = PostOpV2::LensDistortion {
+            k1: 0.12,
+            k2: -0.03,
+            cos4_vignette: 0.55,
+            fov_deg: 42.0,
+        };
+        let turbulent = PostOpV2::TurbulentDisplace {
+            seed: 20_261_227,
+            frequency: 3.5,
+            octaves: 4,
+            persistence: 0.5,
+            amplitude_px: 12.0,
+            speed: 0.75,
+        };
+        let program = ProgramV2 {
+            header: header(16, 16),
+            ops: vec![
+                OpV2::BeginShutter {
+                    samples: 1,
+                    background: [0, 0, 0],
+                },
+                OpV2::SetCamera(camera()),
+                OpV2::EndShutterSample,
+                OpV2::PostOp(lens),
+                OpV2::PostOp(turbulent),
+            ],
+        };
+        program.validate()?;
+        let bytes = encode_rbc_v2(&program)?;
+        let decoded = decode_rbc_v2(&bytes)?;
+        assert_eq!(decoded, program);
+        let text = disasm_v2(&decoded);
+        assert!(
+            text.contains("postop lens_distortion 0.12 -0.03 0.55 42.0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("postop turbulent_displace 20261227 3.5 4 0.5 12.0 0.75"),
+            "{text}"
+        );
+        let assembled = asm_v2(&text)?;
+        assert_eq!(assembled, program);
+        assert_eq!(encode_rbc_v2(&assembled)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn lens_distortion_and_turbulent_displace_validation_rejects_bad_values() {
+        let validate_post = |post: PostOpV2| {
+            ProgramV2 {
+                header: header(8, 8),
+                ops: vec![OpV2::PostOp(post)],
+            }
+            .validate()
+        };
+        for post in [
+            PostOpV2::LensDistortion {
+                k1: 1.5,
+                k2: 0.0,
+                cos4_vignette: 0.0,
+                fov_deg: 45.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: -1.01,
+                cos4_vignette: 0.0,
+                fov_deg: 45.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: f64::NAN,
+                k2: 0.0,
+                cos4_vignette: 0.0,
+                fov_deg: 45.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: -0.01,
+                fov_deg: 45.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: 1.01,
+                fov_deg: 45.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: 0.0,
+                fov_deg: 0.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: 0.0,
+                fov_deg: 180.0,
+            },
+            PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: f64::INFINITY,
+                fov_deg: 45.0,
+            },
+        ] {
+            assert!(
+                validate_post(post.clone()).is_err(),
+                "invalid lens distortion must be rejected: {post:?}"
+            );
+        }
+        for post in [
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 0.0,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: -1.0,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: f64::NAN,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 1025.0,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 0,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 9,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 3,
+                persistence: 1.1,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 3,
+                persistence: -0.1,
+                amplitude_px: 12.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: -1.0,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: f64::INFINITY,
+                speed: 0.0,
+            },
+            PostOpV2::TurbulentDisplace {
+                seed: 7,
+                frequency: 2.0,
+                octaves: 3,
+                persistence: 0.5,
+                amplitude_px: 12.0,
+                speed: f64::INFINITY,
+            },
+        ] {
+            assert!(
+                validate_post(post.clone()).is_err(),
+                "invalid turbulent displace must be rejected: {post:?}"
+            );
+        }
+        let prefix = "rastr-ir 2\nframe 0\nrate 30/1\nsize 8x8\n";
+        for bad in [
+            "postop lens_distortion 0.1 0.2 0.3",
+            "postop lens_distortion nan 0 0 45",
+            "postop turbulent_displace -1 2.0 2 0.5 4 0",
+            "postop turbulent_displace 1 2.0 0 0.5 4 0",
+            "postop turbulent_displace 1 2.0 2 0.5 4",
+            "postop unknown_post_op 1",
+        ] {
+            let text = format!("{prefix}{bad}\n");
+            assert!(
+                asm_v2(&text).is_err(),
+                "malformed postop asm must be rejected: {bad}"
+            );
+        }
     }
 }

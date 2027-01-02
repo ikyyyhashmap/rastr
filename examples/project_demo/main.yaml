@@ -1,0 +1,37 @@
+# Project linker demo: two layered groups with a shared asset, a display-space
+# global post effect, and master audio. Both groups are 160x90 @ 24/1 scenes
+# compiled independently into content-addressed `.rseq` cache objects.
+canvas:
+  width: 160
+  height: 90
+  fps: 24/1
+  frames: 16
+  background: "#05070a"
+groups:
+  - name: group_a
+    path: groups/group_a
+    start_frame: 0
+  - name: group_b
+    path: groups/group_b/group.yaml
+    start_frame: 4
+    range: [4, 14]
+    blend: normal
+    opacity: 0.75
+post_effects:
+  - type: hue_saturation
+    hue: 0.0
+    saturation: 1.05
+    lightness: 0.0
+audio:
+  - range: [0, 16]
+    source:
+      type: sine
+      freq_hz: 440.0
+    gain: 0.12
+    pan: 0.0
+    fade_in_frames: 2
+    fade_out_frames: 2
+fx:
+  - type: soft_limiter
+    threshold: 0.8
+    ceiling: 0.95

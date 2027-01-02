@@ -78,6 +78,72 @@ to validated Layer 0 `FrameProgram`s (`Clear`, `FillSpan`, `BlitRect`,
   `path blit_rect|blit_pixels` and `sim gravity|particle_emitter`, sim count,
   and post-effect count.
 
+## Multi-file projects (`main.yaml`) and incremental linking (`project`)
+
+`rastr-compiler::project` implements the real compiler+linker workflow for
+multi-file projects; `rastr-backend` remains a dumb executor with zero
+knowledge of folders, groups, or manifests.
+
+```yaml
+# main.yaml (strict deny_unknown_fields)
+canvas:
+  width: 160
+  height: 90
+  fps: 24/1
+  frames: 16
+  background: "#05070a"
+groups:                     # required, non-empty; declaration order = composite order
+  - name: group_a           # optional (defaults to path directory/file stem)
+    path: groups/group_a    # directory containing group.yaml, or a YAML file
+    start_frame: 0          # global frame where local frame 0 plays (< frames)
+    range: [4, 14]          # optional global [start, end) active window
+    blend: normal           # optional blend mode (default normal)
+    opacity: 0.75           # optional finite value in [0, 1] (default 1)
+post_effects: [...]         # optional display-space EffectSpec list
+audio: [...]                # optional master rastr_audio AudioClipSpec list
+fx: [...]                   # optional master AudioFx chain (aliases audio_fx, master_fx)
+```
+
+- Each `groups/<name>/group.yaml` is a normal self-contained scene compiled at
+  local frames `0..N` into a content-addressed `.rseq` v2 object at
+  `<cache_dir>/<sha256>.rseq`. Default `cache_dir` is
+  `<project_dir>/.rastr-cache`.
+- **Strict cache key:** the SHA-256 key hashes a versioned domain separator,
+  the raw `group.yaml` bytes, and every referenced external asset file (YAML
+  string scalars resolving to existing regular files relative to the group
+  directory plus transitive `.gltf` `buffers[].uri` / `images[].uri`), over
+  sorted group-relative paths and file bytes. Editing a group YAML or any of
+  its referenced assets invalidates only that group's key; unchanged groups are
+  exact cache hits (no recompile, cache file bytes unchanged).
+- **Linking:** per-group `ResourcePoolV2` entries are merged by SHA-256 content
+  hash per resource category (deduplicating shared assets across groups) and
+  every local resource id in every `OpV2` is remapped to the merged pool slot.
+  Each active group frame is wrapped in `PushTarget` / group ops / `PopTarget`
+  / `CompositeTarget` at its declared timeline placement (`start_frame`,
+  optional `range`, `blend`, `opacity`), with group-internal target ids shifted
+  by the wrapper base. Linked programs are validated against the merged pool.
+- Group scenes must match the manifest canvas width/height/fps or fail loudly;
+  group-local `audio`/`fx` are rejected because master audio is declared only in
+  `main.yaml`. Project-level `post_effects` support display-space effects only
+  (linearly-HDR-only effects fail with an explicit error).
+- CLI entry point: `rastr build <main.yaml> [--gpu] [--render] [--out-dir DIR]
+  [--cache-dir DIR] [--stitch]` (see `docs/cli.md`).
+
+## Deterministic noise / turbulent displacement (`turbulent_displace`)
+
+Global `post_effects` may declare `type: turbulent_displace` with strict keys:
+`seed` (`u64`), `frequency` (finite in `(0, 1024]`), `octaves` (`1..=8`),
+optional `persistence` in `[0, 1]` (default `0.5`), `amplitude_px` finite
+`>= 0` (default `12.0`), and `speed` finite cycles/second (default `0.0`).
+Unknown keys, negative/non-integer seeds, negative/zero frequency, invalid
+ranges, and non-finite values fail loudly. The effect is emitted as
+`PostOpV2::TurbulentDisplace` (display post-op tag 21), evaluated in display
+space with two decorrelated integer-hash value-noise FBM fields (mirrored
+bit-for-bit in WGSL), clamped bilinear resampling, deterministic animation
+from the frame header's integer `frame_index` and rational `fps` (no float
+seconds are stored in IR), and a bit-identical identity at `amplitude_px == 0`.
+CPU golden and GPU parity are covered by deterministic tests (`MAE <= 1.0`).
+
 ## Reusable compositions / pre-comps
 
 ```yaml
@@ -186,6 +252,10 @@ camera3d:
     f_stop: 2.8
     focus_distance: 1500.0  # > focal_length_mm, animatable AnimScalar
     max_coc_px: 24.0
+    lens_distortion:        # opt-in Brown-Conrady radial distortion (default off)
+      k1: 0.0               # [-1, 1]
+      k2: 0.0               # [-1, 1]
+    cos4_vignette: false    # bool (true=1.0, false=0.0) or strength in [0, 1]
   bloom:                    # linear HDR optical bloom
     threshold: 1.0
     soft_knee: 0.5
@@ -211,6 +281,15 @@ camera3d:
   `width / sensor_width_mm`, clamped to `max_coc_px`; a deterministic
   Vogel-disk gather kernel (8/16/32 taps by radius) weights neighbors by their
   own CoC so foreground blur bleeds naturally without sharp-background haloing.
+- **Lens distortion & natural vignette (opt-in):** `lens.lens_distortion.k1`
+  and `k2` (each in `[-1, 1]`) resample the linear-HDR buffer around the
+  frame center with `scale = 1 + k1 * r_norm^2 + k2 * r_norm^4` and clamped
+  bilinear filtering; `lens.cos4_vignette` (boolean or strength in `[0, 1]`)
+  multiplies premultiplied linear RGB by
+  `1 + s * (cos^4(theta) - 1)` where
+  `theta = atan(r_norm * tan(fov/2))`, preserving alpha. Both default off,
+  emitting no new `PostOp`; only nonzero values emit `postop lens_distortion`
+  after `Dof` and before `Exposure`/`ToneMap`.
 - **Optical bloom:** soft-knee bright pass in linear HDR, multi-octave mip
   pyramid where downsample uses exact box-overlap resampling and each level is
   normalized Gaussian-blurred, then normalized weighted bilinear upsample and
@@ -221,7 +300,8 @@ camera3d:
 - Physical `shutter.samples > 1` conflicts explicitly with global
   `post_effects` `motion_blur`, and `lens` conflicts with legacy `dof`.
 - `plan_summary` prints `camera_optics` exposure/tone_map plus `shutter`,
-  `shutter_adaptive`, `lens`, and `bloom` lines when active.
+  `shutter_adaptive`, `lens`, `lens_distortion` (when active), and `bloom`
+  lines when active.
 - Resampling / sub-range rendering: `compile_scene_at_times(scene, times,
   fps)` evaluates full keyframe tracks at exact continuous times without
   slicing/clamping outer keys. `tools/convert_keyflow.py

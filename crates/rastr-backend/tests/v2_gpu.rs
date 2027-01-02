@@ -2444,3 +2444,189 @@ fn gpu_v2_wave_a_draw_path_fill_stroke_dash_trim_matches_cpu()
     assert_gpu_parity("wave-a-draw-path-fill-stroke-dash-trim", &program, &pool)?;
     Ok(())
 }
+
+fn gpu_gradient_pool() -> Result<ResourcePoolV2, Box<dyn std::error::Error>> {
+    let gradient = TextureV2::new(
+        0,
+        8,
+        8,
+        PixelFormat::Rgba8Unorm,
+        rastr_ir::v2::ColorSpace::Srgb,
+        (0..64)
+            .flat_map(|i| {
+                let x = i % 8;
+                let y = i / 8;
+                [
+                    20 + (x as u8) * 30,
+                    30 + (y as u8) * 28,
+                    240 - (x as u8) * 18 - (y as u8) * 12,
+                    255,
+                ]
+            })
+            .collect(),
+    )?;
+    Ok(ResourcePoolV2 {
+        textures: vec![gradient],
+        ..ResourcePoolV2::default()
+    })
+}
+
+fn gpu_gradient_quad(corners: [[f64; 3]; 4]) -> OpV2 {
+    OpV2::DrawQuad3D(DrawQuad3DV2 {
+        corners,
+        texture: Some(0),
+        tint: [255, 255, 255, 255],
+        opacity: 255,
+        blend: BlendMode::SrcOver,
+        mask: None,
+        mask_mode: MaskMode::Alpha,
+        depth_test: true,
+    })
+}
+
+fn lens_parity_fixture(
+    posts: Vec<PostOpV2>,
+    frame_index: u64,
+) -> Result<(ProgramV2, ResourcePoolV2), Box<dyn std::error::Error>> {
+    let pool = gpu_gradient_pool()?;
+    let mut ops = vec![
+        OpV2::BeginShutter {
+            samples: 1,
+            background: [8, 12, 18],
+        },
+        OpV2::SetCamera(CameraV2 {
+            pos: [0.0, 0.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 60.0,
+            near: 0.1,
+            far: 100.0,
+        }),
+        gpu_gradient_quad([
+            [-9.0, 9.0, 0.0],
+            [9.0, 9.0, 0.0],
+            [9.0, -9.0, 0.0],
+            [-9.0, -9.0, 0.0],
+        ]),
+        OpV2::EndShutterSample,
+        // Exposure pushes the linear-HDR scene above 1.0 before lens optics.
+        OpV2::PostOp(PostOpV2::Exposure { ev: 1.5 }),
+    ];
+    ops.extend(posts.into_iter().map(OpV2::PostOp));
+    ops.push(OpV2::PostOp(PostOpV2::ToneMap {
+        mode: rastr_ir::v2::ToneMapMode::Reinhard,
+    }));
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index,
+            rate: Rational { num: 24, den: 1 },
+        },
+        ops,
+    };
+    Ok((program, pool))
+}
+
+fn display_parity_fixture(
+    post: PostOpV2,
+    frame_index: u64,
+    rate: Rational,
+) -> Result<(ProgramV2, ResourcePoolV2), Box<dyn std::error::Error>> {
+    let pool = gpu_gradient_pool()?;
+    let program = ProgramV2 {
+        header: FrameHeader {
+            width: 48,
+            height: 48,
+            frame_index,
+            rate,
+        },
+        ops: vec![
+            OpV2::Clear { rgb: [12, 16, 22] },
+            OpV2::SetCamera(CameraV2 {
+                pos: [0.0, 0.0, 10.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 60.0,
+                near: 0.1,
+                far: 100.0,
+            }),
+            gpu_gradient_quad([
+                [-9.0, 9.0, 0.0],
+                [9.0, 9.0, 0.0],
+                [9.0, -9.0, 0.0],
+                [-9.0, -9.0, 0.0],
+            ]),
+            OpV2::PostOp(post),
+        ],
+    };
+    Ok((program, pool))
+}
+
+#[test]
+fn gpu_v2_lens_distortion_and_vignette_match_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    for (label, posts) in [
+        (
+            "lens distortion + vignette",
+            vec![PostOpV2::LensDistortion {
+                k1: 0.18,
+                k2: -0.04,
+                cos4_vignette: 0.8,
+                fov_deg: 60.0,
+            }],
+        ),
+        (
+            "lens vignette only",
+            vec![PostOpV2::LensDistortion {
+                k1: 0.0,
+                k2: 0.0,
+                cos4_vignette: 0.6,
+                fov_deg: 40.0,
+            }],
+        ),
+    ] {
+        let (program, pool) = lens_parity_fixture(posts, 0)?;
+        assert_gpu_parity(label, &program, &pool)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_v2_turbulent_displace_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = probe_gpu_adapter() {
+        println!("GPU test skipped: {error}");
+        return Ok(());
+    }
+    let rate = Rational { num: 24, den: 1 };
+    for (label, seed, frame_index, speed) in [
+        (
+            "turbulent_displace frame 0 seed 4096",
+            4096_u64,
+            0_u64,
+            4.0_f64,
+        ),
+        ("turbulent_displace frame 5 seed 4096", 4096, 5, 4.0),
+        ("turbulent_displace reverse frame 5", 4096, 5, -4.0),
+        ("turbulent_displace frame 3 seed 99", 99, 3, 2.5),
+        ("turbulent_displace static seed 1234", 1234, 7, 0.0),
+    ] {
+        let (program, pool) = display_parity_fixture(
+            PostOpV2::TurbulentDisplace {
+                seed,
+                frequency: 2.5,
+                octaves: 4,
+                persistence: 0.5,
+                amplitude_px: 7.0,
+                speed,
+            },
+            frame_index,
+            rate,
+        )?;
+        assert_gpu_parity(label, &program, &pool)?;
+    }
+    Ok(())
+}

@@ -6,10 +6,44 @@ explicit key whitelist in custom deserializers), and validation rejects invalid
 values with the offending element id and field path. There are no silent
 defaults for missing geometry, colors, or malformed assets.
 
-The working examples are [../examples/hello.yaml](../examples/hello.yaml) and
-[../examples/showcase.yaml](../examples/showcase.yaml). Normative pass-by-pass
-semantics are in [../specs/compiler.md](../specs/compiler.md) and
+The working examples are [../examples/hello.yaml](../examples/hello.yaml),
+[../examples/showcase.yaml](../examples/showcase.yaml), and the multi-file project
+[../examples/project_demo/main.yaml](../examples/project_demo/main.yaml). Normative
+pass-by-pass semantics are in [../specs/compiler.md](../specs/compiler.md) and
 [../specs/audio.md](../specs/audio.md).
+
+## Project manifests (`main.yaml`)
+
+`rastr build <main.yaml>` links a multi-file project. `main.yaml` is strict
+(`deny_unknown_fields`) and separate from scene YAML:
+
+| Key | Type | Required | Constraints |
+| --- | --- | --- | --- |
+| `canvas` | mapping `{width, height, fps, frames, background}` | yes | Global timeline canvas; every group scene must match `width`/`height`/`fps`. |
+| `groups` | list of group references | yes (non-empty) | Composited in declaration order (below). |
+| `post_effects` | list of display-space effects | no | Applied after composited group targets (outside shutter accumulation); linear-HDR-only effects (`primary_grade`, `lut3d`, `curves`, `custom_shader`) fail loudly. |
+| `audio` | list of audio clips | no | Master audio mixed via `rastr_audio` (`AudioClipSpec`). |
+| `fx` | list of audio effects | no | Master audio effect chain (aliases `audio_fx`, `master_fx`). |
+
+Each `groups` entry accepts:
+
+| Field | Type | Required / default | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | optional (derived from path) | Group identifier used in build output and diagnostics. |
+| `path` | string | yes | Group directory containing `group.yaml`, or a group YAML file; resolved relative to `main.yaml`. |
+| `start_frame` | `u64` | default `0` | Global frame where group local frame 0 plays (`< canvas.frames`). |
+| `range` | `[start, end)` | optional | Global timeline active window; `0 <= start < end <= canvas.frames`. |
+| `blend` | string | default `normal` | `normal`, `multiply`, `screen`, `add`, `overlay`, `difference`. |
+| `opacity` | number | default `1.0` | Finite value in `[0, 1]`. |
+
+Each group YAML is a normal self-contained scene compiled at local frames `0..N`
+into a content-addressed `.rseq` cache object `<cache_dir>/<sha256>.rseq`
+(default cache dir `<project_dir>/.rastr-cache`). The SHA-256 cache key covers
+the raw `group.yaml` bytes plus every referenced external asset (including
+transitive `.gltf` buffer/image URIs), so editing group A recompiles only group
+A while group B remains an exact cache hit. Group scenes must not declare their
+own `audio`/`fx`. Linked output deduplicates identical assets across groups by
+SHA-256 and validates against the merged `ResourcePoolV2`.
 
 ## Top-level document (`SceneSpec`)
 
@@ -567,6 +601,7 @@ in per-element `effects` (alias `post_effects`). Each effect is a mapping with
 | `stroke` | `width?`, `color?`, `opacity?` | Outer layer-style stroke via alpha dilation: width default `2` (max 32), color default `#ffffff`, opacity default `1`. |
 | `film_grain` | `amount?` | Display-space deterministic film grain seeded by `(frame_index, x, y)`; amount in `[0, 1]` (default `0.08`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
 | `chromatic_aberration` | `strength?` (alias `amount?`) | Display-space radial lateral chromatic aberration (red scaled out, blue scaled in, bilinear resample); strength in `[0, 1]` (default `0.012`, `0` = identity). Global `post_effects` only (`--emit-v2`). |
+| `turbulent_displace` | `seed`, `frequency`, `octaves`, `persistence?`, `amplitude_px?`, `speed?` | Deterministic display-space procedural turbulent displacement: two decorrelated integer-hash value-noise FBM fields displace premultiplied RGBA with clamped bilinear filtering. `seed` is a `u64` (negative/non-integer rejected); `frequency` in `(0, 1024]`; `octaves` in `[1, 8]`; `persistence` in `[0, 1]` (default `0.5`); `amplitude_px >= 0` (default `12.0`, `0` = bit-identical identity); `speed` finite cycles/second (default `0.0`), animated from header `frame_index` and rational `fps`. Global `post_effects` only (`--emit-v2`). |
 | `primary_grade` | `lift?`, `gamma?`, `gain?`, `offset?` | Linear-light Lift/Gamma/Gain/Offset color wheels (aliases `primary_color_grade`, `lift_gamma_gain`, `color_wheels`); global `post_effects` only (`--emit-v2`). |
 | `lut3d` | `path`, `strength?`, `interpolation?` | Linear-light `.cube` 3D LUT (`strength` in `[0, 1]`, default 1; `interpolation` = `trilinear` default or `tetrahedral`). Strict `.cube` parsing; global `post_effects` only (`--emit-v2`). |
 | `curves` | `rgb?`, `luma?`, `hue_vs_sat?`, `hue_vs_hue?` | Monotone cubic parametric curves baked into 1024-sample LUTs: `rgb`/`luma` map `[0,1]->[0,1]`; `hue_vs_sat` maps hue fraction to saturation multiplier in `[0,2]` (identity `1.0`); `hue_vs_hue` maps hue fraction to hue offset turns in `[-1,1]` (identity `0.0`). Global `post_effects` only (`--emit-v2`). |
@@ -583,6 +618,34 @@ post_effects:
       contrast: 1.05
       saturation: 1.08
       gamma: 1.0
+```
+
+Opt-in physical lens distortion / natural vignette (`camera3d.lens`, default
+off; zero values emit no new `PostOp` so existing output is bit-identical):
+
+```yaml
+camera3d:
+  pos: [0, 0, 5]
+  lens:
+    focal_length_mm: 35.0
+    sensor_width_mm: 36.0
+    f_stop: 2.8
+    focus_distance: 6.0
+    lens_distortion: {k1: 0.06, k2: -0.01}  # each in [-1, 1]
+    cos4_vignette: 0.5                      # bool (true=1.0/false=0.0) or [0,1]
+```
+
+Deterministic procedural displacement example:
+
+```yaml
+post_effects:
+  - type: turbulent_displace
+    seed: 20261227
+    frequency: 2.5
+    octaves: 3
+    persistence: 0.5
+    amplitude_px: 12.0
+    speed: 0.5          # cycles/second, animated from frame_index + rational fps
 ```
 
 ---
@@ -681,7 +744,7 @@ elements:
       scale: [1, 1, 1]
 ```
 
-- `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur; `shutter: {angle_deg, phase_deg, samples}` enables linear-HDR temporal shutter integration with stateless adaptive sample counts (static frames `<= 0.25 px` use one center sample bit-identical to `samples: 1`, larger motion scales in powers of two up to `samples` with target step `<= 0.5 px`); `lens`, `bloom`, `exposure_ev`, and `tone_map` enable the physical camera path. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
+- `camera3d`: `pos`, `target`, `up` accept `[x, y, z]` (or scalar), `{from, to, curve/ease}`, or `{keyframes: [...]}`; `fov_deg`, `near`, `far` accept `AnimScalar`. Optional `dof: {focus_distance, near_range, far_range, max_blur}` adds deterministic depth-of-field blur; `shutter: {angle_deg, phase_deg, samples}` enables linear-HDR temporal shutter integration with stateless adaptive sample counts (static frames `<= 0.25 px` use one center sample bit-identical to `samples: 1`, larger motion scales in powers of two up to `samples` with target step `<= 0.5 px`); `lens: {focal_length_mm, sensor_width_mm, f_stop, focus_distance, max_coc_px, focus_mode, focus_target_id, af_smoothing, lens_distortion: {k1, k2}, cos4_vignette}` enables physical thin-lens DOF and opt-in Brown-Conrady radial lens distortion (`k1`, `k2` each finite in `[-1, 1]`, default `0.0`) plus natural `cos^4 theta` vignette (`cos4_vignette`: boolean `true` = `1.0` / `false` = `0.0`, or strength number in `[0, 1]`; default `0.0` / off). Both default off so scenes without them emit no new `PostOp` and stay bit-identical; `bloom`, `exposure_ev`, and `tone_map` also enable the physical camera path. Defaults: `pos [0,0,5]`, `target [0,0,0]`, `up [0,1,0]`, `fov_deg 45`, `near 0.1`, `far 100`. Validation rejects degenerate camera axes, `fov_deg` outside `(0, 180)`, `near <= 0`, and `far <= near`.
 - **Unified 3D layers:** Any element with `is_3d: true` (or nonzero `z`/`rotate_x`/`rotate_y`/`rotate_z`) or any scene with `camera3d` renders through the shared 3D world: 2D layers become perspective-correct textured quads rasterized into the same deterministic `f64` Z-buffer as `.obj` meshes, with full 3D parent hierarchies, opaque geometry first, then back-to-front depth-sorted alpha-blended quads. Pure 2D scenes (no 3D flags/camera) keep the fast 2D path byte-for-byte.
 - `lights`: each has `type: directional | point | spot | ambient | environment`, optional `color` (`#rrggbb`, default `#ffffff`) and `intensity` (default `1.0`, finite `>= 0`). If no lights are declared, the v0.1 3D renderer uses full ambient white; IR v0.2 PBR mesh elements fail loudly when no directional/point/spot/ambient/environment light is declared. Directional lights accept optional `cast_shadow` (default `false`) and `shadow_map_size` (`32..=2048`, default `512`). Point lights accept optional `range` (finite `> 0`, default `10.0`) and contribute inverse-square attenuation with a smooth range cutoff. Spot lights require `pos` and `target` (must differ) and accept `color`, `intensity`, `range` (default `10.0`), `inner_angle_deg` (default `20.0`), and `outer_angle_deg` (default `35.0`) with `0 < inner <= outer <= 180`; shading uses the same range attenuation multiplied by a smoothstep cone falloff. Local point/spot lights add to directional and ambient/IBL shading and are implemented identically on CPU and GPU.
 - `fog`: linear depth fog on camera distance between `near` and `far` with `0 <= near < far`; blends model pixels toward `color`.
